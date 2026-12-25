@@ -112,7 +112,9 @@ Typed errors added with the method:
 
 `1.27.0` (#495) carries out the receiver's controlled phone-session restart in managed mode, keeping the `StartSession` selection. No D-Bus member changes. See [Controlled restart in managed mode](../INTEGRATION-CONTRACT.md#controlled-restart-in-managed-mode).
 
-`ContractSemVer` is `1.27.0`. The major version is carried in the interface
+`1.28.0` (#392) lets the settings setters answer before a stalled disk has saved the change, and adds the `save` key to the settings getters and the `settings_save_failed` `DiagnosticEvent`. No signature changes. See [Saving on a slow disk](../INTEGRATION-CONTRACT.md#saving-on-a-slow-disk).
+
+`ContractSemVer` is `1.28.0`. The major version is carried in the interface
 name (`org.custom.AndroidAutoReceiver1`); the minor version grows when methods,
 signals, capability keys, or typed errors are added compatibly. `1.1.0` added
 `GetPairingCandidate` and the two errors above; `1.2.0` added `ListPhones`,

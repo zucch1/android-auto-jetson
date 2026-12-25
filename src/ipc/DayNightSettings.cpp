@@ -9,7 +9,9 @@ namespace {
 constexpr std::size_t kMaxFileBytes = 64;
 } // namespace
 
-DayNightSettings::DayNightSettings(std::optional<std::filesystem::path> file) : file_(std::move(file)) {}
+DayNightSettings::DayNightSettings(std::optional<std::filesystem::path> file) {
+    if (file) writer_.emplace(std::move(*file));
+}
 
 std::optional<DayNightSettings::Mode> DayNightSettings::parse(std::string_view mode) noexcept {
     if (mode == "day") return Mode::day;
@@ -27,8 +29,8 @@ void DayNightSettings::set_default(Mode mode) {
 }
 
 core::Result<void> DayNightSettings::load() {
-    if (!file_) return {};
-    const auto read = read_state_file(*file_, kMaxFileBytes);
+    if (!writer_) return {};
+    const auto read = read_state_file(writer_->file(), kMaxFileBytes);
     if (!read) return read.error();
     if (!read.value()) return {};
     // One line: "mode=day\n" or "mode=night\n".
@@ -49,14 +51,15 @@ core::Result<void> DayNightSettings::load() {
 core::Result<void> DayNightSettings::set(std::string_view mode) {
     const auto parsed = parse(mode);
     if (!parsed) return Error{ErrorCode::invalid_argument};
-    // Writes are serialized with the update so the file always holds the
-    // mode readers see.
-    std::lock_guard lock{mutex_};
+    // Saves are serialized with the update so the file ends up with the mode
+    // readers see.
+    std::lock_guard setting{set_mutex_};
     core::Result<void> written{};
-    if (file_) {
-        written = write_state_file(*file_, "mode=" + std::string{to_string(*parsed)} + "\n");
+    if (writer_) {
+        written = writer_->save("mode=" + std::string{to_string(*parsed)} + "\n");
         if (!written && written.error().code() != ErrorCode::trust_store_not_durable) return written;
     }
+    std::lock_guard lock{mutex_};
     mode_ = *parsed;
     chosen_ = true;
     ++generation_;
@@ -65,9 +68,11 @@ core::Result<void> DayNightSettings::set(std::string_view mode) {
 
 std::map<std::string, std::string> DayNightSettings::status() const {
     std::lock_guard lock{mutex_};
-    return {{"mode", std::string{to_string(mode_)}},
-            {"takes_effect", "live"},
-            {"source", chosen_ ? "consumer" : "default"}};
+    std::map<std::string, std::string> out{{"mode", std::string{to_string(mode_)}},
+                                           {"takes_effect", "live"},
+                                           {"source", chosen_ ? "consumer" : "default"}};
+    if (writer_) out.emplace("save", std::string{ipc::to_string(writer_->state())});
+    return out;
 }
 
 DayNightSettings::Mode DayNightSettings::mode() const {

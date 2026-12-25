@@ -53,7 +53,7 @@ void put_screen(DisplayFields& out, std::string_view prefix, const config::Scree
 
 DisplaySettings::DisplaySettings(std::filesystem::path file, config::Screen defaults, bool experimental_geometry,
                                  config::ContentMargins& margins)
-    : file_(std::move(file)), defaults_(std::move(defaults)), experimental_geometry_(experimental_geometry),
+    : writer_(std::move(file)), defaults_(std::move(defaults)), experimental_geometry_(experimental_geometry),
       margins_(margins) {}
 
 std::uint32_t DisplaySettings::automatic_density(std::uint32_t dpi) noexcept {
@@ -206,7 +206,7 @@ config::Screen DisplaySettings::planned(std::optional<Viewport> viewport) const 
 }
 
 core::Result<void> DisplaySettings::load() {
-    const auto read = read_state_file(file_, kMaxFileBytes);
+    const auto read = read_state_file(writer_.file(), kMaxFileBytes);
     if (!read) return read.error();
     if (!read.value()) return {};
     std::string_view text{*read.value()};
@@ -238,7 +238,7 @@ core::Result<void> DisplaySettings::set(const DisplayFields& fields, std::option
     if (!margins_.check_baseline(candidate)) return Error{ErrorCode::invalid_argument};
     std::string data;
     for (const auto& [key, value] : canonical(parsed.value())) data += key + "=" + value + "\n";
-    const auto written = write_state_file(file_, data);
+    const auto written = writer_.save(std::move(data));
     if (!written && written.error().code() != ErrorCode::trust_store_not_durable) return written;
     request_ = parsed.value();
     saved_ = !clear;
@@ -275,6 +275,7 @@ DisplayFields DisplaySettings::status(std::optional<Viewport> viewport) {
     out.emplace("request.status", !saved_ ? "none" : active_ ? "active" : "not_applicable");
     // The last session start was refused: its screen missed the pane floor.
     if (margins_.refused()) out.emplace("reason", "offer_refused");
+    out.emplace("save", std::string{to_string(writer_.state())});
     if (saved_) {
         for (const auto& [key, value] : canonical(request_)) out.emplace("requested." + key, value);
     }

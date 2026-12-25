@@ -1,13 +1,13 @@
 <!-- SPDX-License-Identifier: GPL-3.0-or-later -->
 # Android Auto Infotainment Integration Contract
 
-- **Contract version:** `1.22.0`
-- **Receiver D-Bus contract:** `org.custom.AndroidAutoReceiver1` (`1.27.0`)
+- **Contract version:** `1.23.0`
+- **Receiver D-Bus contract:** `org.custom.AndroidAutoReceiver1` (`1.28.0`)
 - **System helper D-Bus contract:** `org.custom.AndroidAutoSystemHelper1` (`1.9.0`)
 - **Video socket ABI:** `AF_UNIX` `SOCK_SEQPACKET`, protocol version `1` (data header v1 / v2 profile-bearing)
 - **Input socket ABI:** `AF_UNIX` `SOCK_SEQPACKET`, protocol version `1`
 
-Document version `1.22.0` covers receiver `1.27.0` and helper `1.9.0`, including the [controlled restart in managed mode](#controlled-restart-in-managed-mode) (#495), [automatic GPU video](#automatic-video) (#186), the 1080p60 offer for [`nvdec_cpu`](#1080p60-with-nvdec_cpu) (#483), [touch scaling in the receiver](#display-geometry-and-input-mapping) (#486), [managed wired approval](#managed-wired-approval) (#455), [managed sleep](#managed-sleep), [token-bound managed input admission](#managed-screen-gate-and-two-consumers) (#441) and [managed Bluetooth](#managed-bluetooth) (#269).
+Document version `1.23.0` covers receiver `1.28.0` and helper `1.9.0`, including [saving on a slow disk](#saving-on-a-slow-disk) (#392), the [controlled restart in managed mode](#controlled-restart-in-managed-mode) (#495), [automatic GPU video](#automatic-video) (#186), the 1080p60 offer for [`nvdec_cpu`](#1080p60-with-nvdec_cpu) (#483), [touch scaling in the receiver](#display-geometry-and-input-mapping) (#486), [managed wired approval](#managed-wired-approval) (#455), [managed sleep](#managed-sleep), [token-bound managed input admission](#managed-screen-gate-and-two-consumers) (#441) and [managed Bluetooth](#managed-bluetooth) (#269).
 
 This document is the versioned integration boundary between `zucch1/android-auto-jetson` (Android Auto receiver, AA) and `zucch1/infotainment` (Mazda6 head unit, on the Jetson at `~/Desktop/infotainment`). `tools/contract/check_integration.py` enforces agreement between this document and the in-tree source for the contract SemVer and section structure, receiver and system-helper D-Bus XML and C++ identity constants (`Contract.hpp`, `BusService.hpp`), custom receiver error names and max D-Bus message size, AF_UNIX video/input framing constants, the documented field offsets in the video-frame, input and limits encoders plus the video-frame decoder's timestamp read, and socket paths; for the helper's `aa-system-helper.service` it enforces the single-valued `[Service]`/`[Unit]`/`[Install]` directives it names (service user/group, `ExecStart`, `StateDirectory`, `LimitCORE`, `NoNewPrivileges`, `Requires=`/`After=dbus.service`, `WantedBy=multi-user.target`) and the **effective** `UnsetEnvironment=` list (a later empty assignment resets it); for `aa-receiver.service` it checks the documented session and restart directives in Section 5; for `org.custom.AndroidAutoSystemHelper.conf` it enforces the **effective** policy — evaluated in document order, last matching rule wins — as default-deny for reference plus a root-only `own` allow, and fails closed on any policy shape it does not model; and it requires every in-tree backticked file path to exist. It does not verify every decoder field offset or the ordering of decoder reads (the encode/decode round trip is covered by the video codec and input socket unit tests under tests/, not by this checker), wildcard D-Bus rules or top-level directives other than `<policy>` such as `<include>`/`<includedir>` (both rejected as unsupported), the unit hardening directives outside the checks above, D-Bus policy rules outside that modelled shape or bus-name scope, or any behavioural prose, runtime sequence, or external `zucch1/infotainment` checklist item — those are reviewed manually.
 
@@ -47,7 +47,7 @@ Control and status only. Audio, video, and every other high-rate stream stay off
 | Service name | `org.custom.AndroidAutoReceiver` |
 | Object path | `/org/custom/AndroidAutoReceiver` |
 | Interface | `org.custom.AndroidAutoReceiver1` |
-| Contract SemVer | `1.27.0` |
+| Contract SemVer | `1.28.0` |
 | Authority XML | `docs/dbus/org.custom.AndroidAutoReceiver1.xml` |
 | Schema validator | `tools/ipc/dbus_contract.py` (`tools/ipc/dbus_contract_schema.py`) |
 | Max message bytes | `65536` (`64 KiB`, `kMaxMessageBytes` in `src/ipc/dbus_adapter/BusWire.hpp`) |
@@ -76,6 +76,8 @@ Receiver `1.25.0` (#186) adds `ReportVideoSupport` and the extended capability `
 Receiver `1.26.0` (#483) lets `ReportVideoSupport` take `nvdec_cpu`, under the extended capability `video.support.nvdec_cpu`. A display that reports it and has that path chosen explicitly gets the 1080p60 offer from the `automatic` profile. See [1080p60 with `nvdec_cpu`](#1080p60-with-nvdec_cpu). Method signatures are unchanged, and without the new report nothing changes.
 
 Receiver `1.27.0` (#495) carries out the [controlled restart in managed mode](#controlled-restart-in-managed-mode). Earlier versions accepted it there and kept the old phone session running. No method, signal, error or capability key is added, and standalone is unchanged.
+
+Receiver `1.28.0` (#392) answers a settings setter within about 250 ms when the disk stalls, instead of holding the call and every other call until the disk recovers. The getters gain a `save` key, and `settings_save_failed` reports a save that fails after the reply. See [Saving on a slow disk](#saving-on-a-slow-disk). Release note for `1.28.0`: a successful reply no longer always means the change is on disk. Read `save` when that matters. Method signatures are unchanged.
 - The **patch** version fixes behavior or wording without changing wire shape.
 
 ### Receiver Methods
@@ -196,7 +198,7 @@ Since `1.12.0` (#424), the registered consumer can call `SetScreenVisible(false)
 
 ### Video preferences
 
-The active registered consumer can list, read, set and report video settings. The packaged supervisor saves the path and profile in a separate file in its state directory. Both start at `automatic`. Successful setters persist across receiver restarts and leave the current session running. A write failure before replacement keeps the old choice. If replacement succeeds and directory sync fails, the new choice is visible and the reply is `Error.NotDurable`. Re-read to see the saved value. There is no change signal.
+The active registered consumer can list, read, set and report video settings. The packaged supervisor saves the path and profile in a separate file in its state directory. Both start at `automatic`. Successful setters persist across receiver restarts and leave the current session running. A write failure before replacement keeps the old choice. If replacement succeeds and directory sync fails, the new choice is visible and the reply is `Error.NotDurable`. Re-read to see the saved value. On a stalled disk the reply can come before the write ends, see [Saving on a slow disk](#saving-on-a-slow-disk). There is no change signal.
 
 - **Path.** `automatic`, `gpu_zero_copy` (hardware direct), `nvdec_cpu` (hardware decode with a copy to system memory), or `software` (CPU). The plan is fixed at the next successful `StartProjection`. The reference display applies it before opening a decoder. `automatic` plans `gpu_zero_copy` when the display reported it usable, and `software` otherwise ([automatic video](#automatic-video)). The hardware routes can also be requested explicitly and need display support. A selected route that cannot run reports a cause. The UI can offer the recommendation and let the user change the saved choice.
 - **Profile.** `automatic` or one configured `WxH@FPS:CODEC` token. The receiver takes the choice when it prepares the next phone session. A wired link recovery inside the same worker keeps that session's offer. Explicit selection offers exactly one index. Automatic offers 1080p60 H.264 first when the automatic path is `gpu_zero_copy`, or `nvdec_cpu` is chosen and the display reported it usable ([automatic video](#automatic-video)), then the 720p30 and 480p30 H.264 baseline, highest fitting the reported viewport first. If neither fits it offers the smallest baseline. Without a viewport it offers 720p30 first. AAP lets the phone select an advertised index. It supplies no full phone profile list. A selection proves acceptance for that phone session. Other options remain unknown, and a timeout records the absence of a selection. This contract has no panel refresh rate. The 1080p60 automatic offer is an owner decision, not a qualification. No live 1080p60 qualification run is recorded.
@@ -214,12 +216,32 @@ The active registered consumer can list, read, set and report video settings. Th
 | `session.profile`, `offered.profile`, `effective.profile` | Choice for the phone session, first offered index and observed phone selection. Empty values mean there is no observation for that field. |
 | `profile.status`, `profile.cause` | `idle`, `profile_unavailable`, `awaiting_phone`, `selection_timeout` or `selected`. The cause is `phone_selected_alternate` when the phone selects a later index. |
 | `recommended.path`, `preferred.profile`, `profile.operator_list` | The route `automatic` resolves to now, the first profile of the automatic offer in panel order and whether receiver profile flags set the automatic list. Use option rows for recommendations informed by the current phone selection. |
+| `save` | Since `1.28.0`: whether the saved values are on disk, see [Saving on a slow disk](#saving-on-a-slow-disk). |
 | `automatic.cause` | Since `1.25.0`: why `automatic` does not use `gpu_zero_copy`. Empty when it does, or when the display has reported nothing. |
 | `apply_class.path`, `apply_class.profile` | Since `1.10.0`: `live_gap` and `reconnect`, how `ApplySettingsNow` applies each choice. |
 
 `ReportVideoPath` takes the active projection token, the effective route (empty for failure), a cause token and the override flag. Cause tokens are empty on success, or `not_built`, `runtime_missing`, `layout_unqualified`, `codec_unsupported`, `colour_unsupported`, `crop_unsupported`, `decode_failed`, `restart_required`, `import_failed` or `hardware_unavailable`. The receiver rejects stale tokens and route mismatches without an operator override. A display may fall back only when its own path choice is automatic. See [automatic video](#automatic-video) for that fallback. The legacy automatic CLI backend can select software when hardware is unavailable and reports that cause.
 
 Invalid option tokens and out-of-list profiles return `org.freedesktop.DBus.Error.InvalidArgs`. The reference display reads the plan when it opens a decoder and offers F10 for path and F12 for profile. While it is projecting without a decoder it reads `GetVideoSettings` every 2 s and, on `profile_unavailable`, shows the saved profile, the recommended profile and the F12 hint.
+
+#### Saving on a slow disk
+
+Since `1.28.0` (#392) this holds for every setter that saves a file: `SetVideoPath`, `SetVideoProfile`, `SetDisplayDescription`, `SetDayNight`, `SetRuntimeSetting` and `ResetRuntimeSetting`. Detect it with `ContractSemVer >= 1.28.0`.
+
+- **Normal disk.** The reply gives the result of the write: success means the change is on disk, `org.freedesktop.DBus.Error.Failed` means nothing changed, and `Error.NotDurable` is as above.
+- **Stalled disk.** When the write takes longer than 250 ms the setter returns success. The change is in force and the receiver finishes the write in the background. Other calls are served meanwhile. Further setters for the same file return at once, and the newest value is written last.
+- **Shutdown.** The receiver finishes these writes before it exits. A power loss or a kill before that loses them, and the file keeps its older complete content.
+
+The matching getter reports the state in `save`:
+
+| `save` | Meaning |
+| --- | --- |
+| `saved` | The values are on disk, or nothing has been set since the receiver started. |
+| `pending` | The last change is in force but still being written. |
+| `failed` | The write failed after the setter had returned success. The values stay in force until the receiver exits, but the file holds older ones. |
+| `not_durable` | The values were written, but the directory sync failed, so a power loss can undo them. |
+
+When a write ends as `failed` or `not_durable` after its setter returned success, the receiver emits `DiagnosticEvent("error", "settings_save_failed", consumer_id)` once. Read `save` in the getters to find which settings are affected. The receiver does not retry: set any value of that group again to write the whole file again. A standalone wired receiver saves no day/night mode and leaves `save` out of `GetDayNight`.
 
 #### Automatic video
 
@@ -319,6 +341,7 @@ The supervisor saves the request in `display-description` in its state directory
 | `takes_effect` | `next_session`. |
 | `apply_class`, `apply_class.*` | Since `1.10.0`, how `ApplySettingsNow` applies the description: `apply_class` is `reconnect` (a new phone session), and `apply_class.density`, `.real_density`, `.pixel_aspect_ratio_e4`, `.width_margin`, `.height_margin`, `.content_insets` and `.stable_content_insets` give each field's class: `live` for the two insets, `reconnect` for the rest. |
 | `experimental_geometry` | Same as the capability key. |
+| `save` | Since `1.28.0`: whether the saved request is on disk, see [Saving on a slow disk](#saving-on-a-slow-disk). |
 | `request.status` | `none`, `active` or `not_applicable`. |
 | `reason` | `offer_refused` when the last session start was refused, as in `GetContentMarginsStatus`. Absent otherwise. |
 | `requested.*` | The saved request exactly as accepted (present only when one is saved). |
@@ -723,7 +746,7 @@ Since `1.9.0` the active registered consumer chooses the phone's day or night th
 - **At session start** the stored mode is the first night-mode report, answering the phone's sensor request. A choice made while nothing projects, or before the phone has opened the sensor channel and asked for night mode, is stored and answers that request. The receiver never sends a sensor report on a channel the phone has not opened.
 - Pending calls coalesce: the receiver reports only the latest accepted mode, so calls superseded before it reports (for example while a session is busy or before the phone asks) are not reported one by one. A call with the current mode re-arms delivery: unless a newer call supersedes it, the mode is reported again once the phone has asked. Anything other than `day` or `night` returns `org.freedesktop.DBus.Error.InvalidArgs` and changes nothing. A receiver without the capability returns `Error.IllegalTransition`.
 
-There is no `auto` mode: the receiver has no light sensor, clock policy or vehicle signal. The infotainment host owns those (#86 phase 5, #269) and calls `SetDayNight` when its own policy changes. `GetDayNight` returns `mode`, `takes_effect` (always `live`) and `source` (`default` until a consumer sets it, then `consumer`).
+There is no `auto` mode: the receiver has no light sensor, clock policy or vehicle signal. The infotainment host owns those (#86 phase 5, #269) and calls `SetDayNight` when its own policy changes. `GetDayNight` returns `mode`, `takes_effect` (always `live`) and `source` (`default` until a consumer sets it, then `consumer`). Since `1.28.0` the packaged supervisor adds `save` ([Saving on a slow disk](#saving-on-a-slow-disk)).
 
 The packaged supervisor saves the mode in `day-night` in its state directory, with the same write and `Error.NotDurable` rules as video preferences (`Error.NotDurable`: the mode is applied, but saving it may not survive a power loss). A malformed file is ignored and the mode is day. Its wired worker receives the mode at launch and each later change over its handoff channel. The standalone wired receiver with the bus keeps the mode for the process only; its `--night-mode` flag sets the default that `GetDayNight` reports (`source` `default`) until a consumer chooses. There is no change signal.
 
@@ -802,6 +825,7 @@ A fixed video hold above 0 needs an audio playout buffer: `SetRuntimeSetting("wi
 | `saved` | Only with `not_applicable`: the saved value the flags refuse. |
 | `takes_effect` | `live`, `next_session` or `next_projection`. |
 | `apply_class` | `live` or `reconnect`: what `ApplySettingsNow` does for it. |
+| `save` | Since `1.28.0`: whether the choices are on disk, see [Saving on a slow disk](#saving-on-a-slow-disk). One file holds them all, so every row reads the same. |
 | `pending` | Only for a non-live setting of the transport that is running a session: `true` when the session runs with another value (`ApplySettingsNow` would restart it). |
 
 `SetRuntimeSetting(name, value)` returns `org.freedesktop.DBus.Error.InvalidArgs` for an unknown name or a value outside the setting's type and bounds, and changes nothing. A choice is matched exactly (lower case, no spaces). Integers are canonical unsigned decimal: no sign, no leading zero except `0` itself. A saved file with any other spelling is ignored as malformed. The supervisor saves the choices in `runtime-settings` in its state directory with the same write and `Error.NotDurable` rules as video preferences, and keeps them across restarts. A malformed file is ignored. There is no change signal: re-read `GetRuntimeSettings` after a change. The receiver logs a `runtime_settings` line with every value after each accepted change, and `idr_recovery_strategy` / `idr_recovery_forwarded` when a live strategy reaches a session.
@@ -883,7 +907,7 @@ never preempted.
 
 | Property | Type | Access | Value |
 | --- | --- | --- | --- |
-| `ContractSemVer` | `s` | `read` | `1.27.0` |
+| `ContractSemVer` | `s` | `read` | `1.28.0` |
 
 ### Receiver Errors
 
@@ -1169,7 +1193,7 @@ Only the uninstalled host fixture in `tests/managed_audio/main.cpp` implements t
 experiment. The production gate in [resource handoff §7](resource-handoff.md#7-migration-in-small-prs-p)
 still requires rows 8 and 10 (rows 2–7 and 9 have landed). The packaged receivers,
 their local focus policy, mixed Pulse output, frozen base capability map and
-production receiver `1.27.0` XML remain unchanged by this fixture.
+production receiver `1.28.0` XML remain unchanged by this fixture.
 The replay target has no audio router or output backend. It never falls back
 to Pulse, including on denial, socket failure or registration loss.
 

@@ -105,9 +105,11 @@ namespace {
 } // namespace
 
 RuntimeSettings::RuntimeSettings(Defaults defaults, std::optional<std::filesystem::path> file)
-    : defaults_(defaults), file_(std::move(file)) {}
+    : defaults_(defaults) {
+    if (file) writer_.emplace(std::move(*file));
+}
 
-bool RuntimeSettings::applicable_locked(const Spec& spec, std::string_view value) const {
+bool RuntimeSettings::applicable(const Spec& spec, std::string_view value) const {
     if (spec.kind != Kind::match_or_integer || value == "match") return true;
     // A fixed video hold without a playout buffer only skews A/V
     // (validate_playout_options): needs the transport's audio playout > 0.
@@ -120,15 +122,15 @@ bool RuntimeSettings::applicable_locked(const Spec& spec, std::string_view value
 
 std::string RuntimeSettings::effective_locked(const Spec& spec) const {
     if (const auto it = chosen_.find(std::string{spec.name});
-        it != chosen_.end() && applicable_locked(spec, it->second)) {
+        it != chosen_.end() && applicable(spec, it->second)) {
         return it->second;
     }
     return spec.default_value(defaults_);
 }
 
 core::Result<void> RuntimeSettings::load() {
-    if (!file_) return {};
-    const auto read = read_state_file(*file_, kMaxFileBytes);
+    if (!writer_) return {};
+    const auto read = read_state_file(writer_->file(), kMaxFileBytes);
     if (!read) return read.error();
     if (!read.value()) return {};
     // Lines "name=value\n", each known name at most once.
@@ -158,43 +160,41 @@ core::Result<void> RuntimeSettings::load() {
     return {};
 }
 
-core::Result<void> RuntimeSettings::persist_locked(const std::map<std::string, std::string>& chosen) const {
-    if (!file_) return {};
-    std::string data;
-    for (const auto& [name, value] : chosen) data += name + "=" + value + "\n";
-    return write_state_file(*file_, data);
-}
-
 core::Result<void> RuntimeSettings::set(std::string_view name, std::string_view value) {
     const auto* spec = find(name);
-    if (!spec || !well_formed(spec->kind, spec->choices, spec->min, spec->max, value)) {
+    // A value the operator's flags make unsafe is refused, not saved.
+    if (!spec || !well_formed(spec->kind, spec->choices, spec->min, spec->max, value) || !applicable(*spec, value)) {
         return Error{ErrorCode::invalid_argument};
     }
-    core::Result<void> written{};
-    {
-        std::lock_guard lock{mutex_};
-        // A value the operator's flags make unsafe is refused, not saved.
-        if (!applicable_locked(*spec, value)) return Error{ErrorCode::invalid_argument};
-        auto next = chosen_;
-        next[std::string{name}] = std::string{value};
-        written = persist_locked(next);
-        if (!written && written.error().code() != ErrorCode::trust_store_not_durable) return written;
-        chosen_ = std::move(next);
-        ++generation_;
-    }
-    changed();
-    return written;
+    return replace(name, value);
 }
 
 core::Result<void> RuntimeSettings::reset(std::string_view name) {
     if (!find(name)) return Error{ErrorCode::invalid_argument};
+    return replace(name, std::nullopt);
+}
+
+core::Result<void> RuntimeSettings::replace(std::string_view name, std::optional<std::string_view> value) {
     core::Result<void> written{};
     {
+        std::lock_guard setting{set_mutex_};
+        std::map<std::string, std::string> next;
+        {
+            std::lock_guard lock{mutex_};
+            next = chosen_;
+        }
+        if (value) {
+            next[std::string{name}] = std::string{*value};
+        } else {
+            next.erase(std::string{name});
+        }
+        if (writer_) {
+            std::string data;
+            for (const auto& [key, saved] : next) data += key + "=" + saved + "\n";
+            written = writer_->save(std::move(data));
+            if (!written && written.error().code() != ErrorCode::trust_store_not_durable) return written;
+        }
         std::lock_guard lock{mutex_};
-        auto next = chosen_;
-        next.erase(std::string{name});
-        written = persist_locked(next);
-        if (!written && written.error().code() != ErrorCode::trust_store_not_durable) return written;
         chosen_ = std::move(next);
         ++generation_;
     }
@@ -219,6 +219,7 @@ void RuntimeSettings::set_observer(std::function<void()> observer) {
 std::vector<std::map<std::string, std::string>> RuntimeSettings::rows() const {
     std::lock_guard lock{mutex_};
     std::vector<std::map<std::string, std::string>> result;
+    const auto save = writer_ ? to_string(writer_->state()) : std::string_view{};
     for (std::size_t i = 0; i < kCount; ++i) {
         const auto& spec = table()[i];
         std::map<std::string, std::string> row{
@@ -249,7 +250,7 @@ std::vector<std::map<std::string, std::string>> RuntimeSettings::rows() const {
         const auto it = chosen_.find(std::string{spec.name});
         if (it == chosen_.end()) {
             row.emplace("source", "default");
-        } else if (applicable_locked(spec, it->second)) {
+        } else if (applicable(spec, it->second)) {
             row.emplace("source", "consumer");
         } else {
             row.emplace("source", "not_applicable");
@@ -260,6 +261,8 @@ std::vector<std::map<std::string, std::string>> RuntimeSettings::rows() const {
             row.emplace("pending", running != session_values_.end() && running->second != row["value"] ? "true"
                                                                                                           : "false");
         }
+        // One file holds every choice, so each row reports the same state.
+        if (writer_) row.emplace("save", std::string{save});
         result.push_back(std::move(row));
     }
     return result;
@@ -306,7 +309,7 @@ std::vector<std::string> RuntimeSettings::wired_worker_arguments() const {
         const auto& spec = table()[i];
         if (spec.transport != Transport::wired) continue;
         const auto it = chosen_.find(std::string{spec.name});
-        if (it == chosen_.end() || !applicable_locked(spec, it->second)) continue;
+        if (it == chosen_.end() || !applicable(spec, it->second)) continue;
         arguments.emplace_back(spec.worker_flag);
         arguments.push_back(it->second);
     }

@@ -2,6 +2,7 @@
 #pragma once
 
 #include <aa/core/Result.hpp>
+#include <aa/ipc/StateFile.hpp>
 
 #include <cstdint>
 #include <filesystem>
@@ -43,12 +44,16 @@ public:
     // `day` or `night`; anything else is invalid_argument and changes
     // nothing. transport_io: the file could not be written, nothing changed.
     // trust_store_not_durable: saved and applied, but the directory sync
-    // failed. Readers see only the latest accepted value (take() coalesces
-    // pending calls); a call with the current mode re-arms delivery.
+    // failed. On a stalled disk it succeeds before the save ends
+    // (StateFileWriter). Readers see only the latest accepted value (take()
+    // coalesces pending calls); a call with the current mode re-arms delivery.
     [[nodiscard]] core::Result<void> set(std::string_view mode);
-    // mode (day|night), takes_effect (live), source (default|consumer).
+    // mode (day|night), takes_effect (live), source (default|consumer), and
+    // with a file: save (SaveState).
     [[nodiscard]] std::map<std::string, std::string> status() const;
 
+    // Where the saved choice stands on disk (StateFileWriter); null without a file.
+    [[nodiscard]] StateFileWriter* writer() noexcept { return writer_ ? &*writer_ : nullptr; }
     [[nodiscard]] Mode mode() const;
     [[nodiscard]] bool night() const { return mode() == Mode::night; }
     // Bumped by every accepted set().
@@ -61,7 +66,8 @@ public:
     [[nodiscard]] static std::string_view to_string(Mode mode) noexcept;
 
 private:
-    const std::optional<std::filesystem::path> file_;
+    std::optional<StateFileWriter> writer_;
+    std::mutex set_mutex_;  // one set() at a time; readers never wait for the disk
     mutable std::mutex mutex_;
     Mode mode_{Mode::day};
     bool chosen_{};

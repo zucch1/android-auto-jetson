@@ -9,6 +9,8 @@
 #include "fakes.hpp"
 #include "../trust/syscall_faults.hpp"
 
+#include <algorithm>
+#include <chrono>
 #include <cstdint>
 #include <cstdlib>
 #include <filesystem>
@@ -17,6 +19,9 @@
 #include <map>
 #include <string>
 #include <system_error>
+#include <tuple>
+#include <utility>
+#include <variant>
 #include <vector>
 
 #include <gtest/gtest.h>
@@ -32,6 +37,8 @@ using aa::ipc::DayNightSettings;
 namespace faults = aa::trust::test::faults;
 
 constexpr std::uint32_t kSessionUid = 1000;
+// Wait for the write itself, even when other work stalls this disk.
+constexpr std::chrono::milliseconds kAnyDisk{60000};
 
 struct TempDir final {
     std::filesystem::path path;
@@ -195,7 +202,9 @@ TEST(DayNightSettings, FailedWriteKeepsOldFileAndRemovesTemporaryFile) {
         ASSERT_FALSE(dir.path.empty());
         const auto file = dir.path / "day-night";
         DayNightSettings settings{file};
+        settings.writer()->set_patience(kAnyDisk);
         ASSERT_TRUE(settings.set("day"));
+        ASSERT_TRUE(settings.writer()->flush());
 
         {
             const faults::ScopedFault fault{phase};
@@ -222,6 +231,7 @@ TEST(DayNightSettings, WriteRefusesSymlinkedParent) {
     write(real / "day-night", "mode=day\n");
 
     DayNightSettings settings{alias / "day-night"};
+    settings.writer()->set_patience(kAnyDisk);
     const auto set = settings.set("night");
     ASSERT_FALSE(set);
     EXPECT_EQ(set.error().code(), ErrorCode::transport_io);
@@ -235,7 +245,9 @@ TEST(DayNightSettings, DirectorySyncFailureKeepsCommittedValue) {
     ASSERT_FALSE(dir.path.empty());
     const auto file = dir.path / "day-night";
     DayNightSettings settings{file};
+    settings.writer()->set_patience(kAnyDisk);
     ASSERT_TRUE(settings.set("day"));
+    ASSERT_TRUE(settings.writer()->flush());
     auto seen = settings.generation();
     {
         const faults::ScopedFault fault{faults::Fault::dir_fsync};
@@ -253,20 +265,105 @@ TEST(DayNightSettings, RetriesInterruptedFileAndDirectorySync) {
     ASSERT_FALSE(dir.path.empty());
     const auto file = dir.path / "day-night";
     DayNightSettings settings{file};
+    settings.writer()->set_patience(kAnyDisk);
     for (const auto phase : {faults::Fault::temp_fsync_eintr_once, faults::Fault::dir_fsync_eintr_once}) {
         SCOPED_TRACE(static_cast<int>(phase));
         ASSERT_TRUE(settings.set("day"));
+        ASSERT_TRUE(settings.writer()->flush());
         const faults::ScopedFault fault{phase};
         ASSERT_TRUE(settings.set("night"));
+        ASSERT_TRUE(settings.writer()->flush());
         EXPECT_TRUE(settings.night());
         EXPECT_EQ(read(file), "mode=night\n");
     }
+}
+
+// #392: the disk stalls, the setter succeeds, and only then does the write fail.
+TEST(DayNightSettings, FailureAfterAStallIsVisibleUntilTheNextSave) {
+    TempDir dir;
+    ASSERT_FALSE(dir.path.empty());
+    const auto file = dir.path / "day-night";
+    aa::ipc::test::FakePeerCredentials credentials;
+    aa::ipc::test::RecordingEventSink events;
+    aa::ipc::test::SequencePairingIds ids;
+    aa::ipc::test::RecordingPhoneDirectory phones;
+    DayNightSettings settings{file};
+    ControlServiceDeps deps{credentials, events, ids, phones};
+    deps.day_night = &settings;
+    ControlService service{ControlServiceConfig{kSessionUid}, std::move(deps)};
+    const BusName consumer{":1.10"};
+    const BusName name{"org.custom.ConsumerA"};
+    credentials.add_connection(consumer, kSessionUid);
+    credentials.set_owner(name, consumer);
+    ASSERT_TRUE(service.register_consumer(consumer, name));
+    const auto reported = [&] {
+        service.refresh_consumer_owner();
+        return std::count_if(events.events.begin(), events.events.end(), [](const auto& event) {
+            const auto* diagnostic = std::get_if<aa::ipc::DiagnosticEmitted>(&event);
+            return diagnostic && diagnostic->event == "settings_save_failed";
+        });
+    };
+    const auto save_state = [&] { return service.day_night_status(consumer).value().at("save"); };
+    EXPECT_EQ(save_state(), "saved");
+    ASSERT_TRUE(service.set_day_night(consumer, "day"));
+    ASSERT_TRUE(settings.writer()->flush());
+
+    int expected = 0;
+    for (const auto& [phase, state, code, content] :
+         {std::tuple{faults::Fault::temp_fsync, "failed", ErrorCode::transport_io, "mode=day\n"},
+          std::tuple{faults::Fault::dir_fsync, "not_durable", ErrorCode::trust_store_not_durable,
+                     "mode=night\n"}}) {
+        SCOPED_TRACE(state);
+        const faults::ScopedFault fault{phase};
+        {
+            faults::ScopedStall stall;
+            ASSERT_TRUE(service.set_day_night(consumer, "night"));
+            EXPECT_EQ(save_state(), "pending");
+            EXPECT_EQ(reported(), expected);
+        }
+        const auto flushed = settings.writer()->flush();
+        ASSERT_FALSE(flushed);
+        EXPECT_EQ(flushed.error().code(), code);
+        // The accepted value stays in force; the getter and one signal say it is not saved.
+        EXPECT_TRUE(settings.night());
+        EXPECT_EQ(save_state(), state);
+        EXPECT_EQ(read(file), content);
+        ++expected;
+        EXPECT_EQ(reported(), expected);
+        EXPECT_EQ(reported(), expected);
+    }
+    // A change refused in time changes nothing, so the older problem still shows.
+    {
+        settings.writer()->set_patience(kAnyDisk);
+        const faults::ScopedFault fault{faults::Fault::temp_fsync};
+        EXPECT_FALSE(service.set_day_night(consumer, "day"));
+    }
+    EXPECT_EQ(save_state(), "not_durable");
+    ASSERT_TRUE(service.set_day_night(consumer, "night"));
+    ASSERT_TRUE(settings.writer()->flush());
+    EXPECT_EQ(save_state(), "saved");
+    EXPECT_EQ(reported(), expected);
+}
+
+TEST(StateFileWriter, NewestValueWinsAndTheDestructorFinishesIt) {
+    TempDir dir;
+    ASSERT_FALSE(dir.path.empty());
+    const auto file = dir.path / "state";
+    {
+        aa::ipc::StateFileWriter writer{file, std::chrono::milliseconds{20}};
+        faults::ScopedStall stall;
+        for (const auto* text : {"one", "two", "three"}) ASSERT_TRUE(writer.save(text));
+        EXPECT_EQ(writer.state(), aa::ipc::SaveState::pending);
+        EXPECT_FALSE(std::filesystem::exists(file));
+    }
+    EXPECT_EQ(read(file), "three");
 }
 
 TEST(DayNightSettings, UnwritableFileChangesNothing) {
     TempDir dir;
     ASSERT_FALSE(dir.path.empty());
     DayNightSettings settings{dir.path / "missing" / "day-night"};
+    settings.writer()->set_patience(kAnyDisk);
     const auto refused = settings.set("night");
     ASSERT_FALSE(refused);
     EXPECT_NE(refused.error().code(), ErrorCode::invalid_argument);

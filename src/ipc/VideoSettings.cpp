@@ -57,10 +57,10 @@ bool valid_cause(std::string_view cause) {
 
 VideoSettings::VideoSettings(std::filesystem::path file, std::vector<protocol::VideoProfile> profiles,
                              bool operator_profiles)
-    : file_(std::move(file)), profiles_(std::move(profiles)), operator_profiles_(operator_profiles) {}
+    : writer_(std::move(file)), profiles_(std::move(profiles)), operator_profiles_(operator_profiles) {}
 
 core::Result<void> VideoSettings::load() {
-    const auto read = read_state_file(file_, 128);
+    const auto read = read_state_file(writer_.file(), 128);
     if (!read) return read.error();
     if (!read.value()) return {};
     const std::string_view state{*read.value()};
@@ -76,7 +76,7 @@ core::Result<void> VideoSettings::load() {
 }
 
 core::Result<void> VideoSettings::save(std::string_view path, std::string_view profile) {
-    const auto written = write_state_file(file_, std::string{path} + "\n" + std::string{profile} + "\n");
+    const auto written = writer_.save(std::string{path} + "\n" + std::string{profile} + "\n");
     if (!written && written.error().code() != ErrorCode::trust_store_not_durable) return written;
     path_ = path;
     profile_ = profile;
@@ -287,6 +287,8 @@ VideoOption VideoSettings::status(std::optional<Viewport> viewport, bool project
             : selected_ ? "selected" : selection_timeout_ ? "selection_timeout" : "awaiting_phone"},
         {"profile.cause", selected_ && *selected_ != offered_.front() ? "phone_selected_alternate" : ""},
         {"projection", projecting ? std::to_string(projection_) : "0"},
+        // 1.28.0: whether the requested values are on disk.
+        {"save", std::string{to_string(writer_.state())}},
         // 1.10.0: how ApplySettingsNow applies each choice.
         {"apply_class.path", std::string{to_string(ApplyClass::live_gap)}},
         {"apply_class.profile", std::string{to_string(ApplyClass::reconnect)}},

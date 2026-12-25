@@ -41,6 +41,32 @@ void observe() {
     }
 }
 
+ScopedStall::ScopedStall() {
+    set_observer([this] {
+        std::unique_lock lock(mutex_);
+        released_cv_.wait(lock, [this] { return released_; });
+    });
+}
+
+ScopedStall::~ScopedStall() {
+    release();
+    if (timer_.joinable()) timer_.join();
+    set_observer({});
+}
+
+void ScopedStall::release() {
+    const std::lock_guard lock(mutex_);
+    released_ = true;
+    released_cv_.notify_all();
+}
+
+void ScopedStall::release_after(std::chrono::milliseconds delay) {
+    timer_ = std::thread([this, delay] {
+        std::this_thread::sleep_for(delay);
+        release();
+    });
+}
+
 [[nodiscard]] Fault current() noexcept { return armed; }
 
 [[nodiscard]] bool consume_eintr_once() noexcept {

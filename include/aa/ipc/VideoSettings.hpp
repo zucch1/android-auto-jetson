@@ -3,6 +3,7 @@
 
 #include <aa/config/ContentMargins.hpp>
 #include <aa/ipc/Control.hpp>
+#include <aa/ipc/StateFile.hpp>
 #include <aa/protocol/Messages.hpp>
 
 #include <filesystem>
@@ -28,8 +29,13 @@ public:
                   bool operator_profiles);
 
     [[nodiscard]] core::Result<void> load();
+    // transport_io: not saved, nothing changed. trust_store_not_durable: saved
+    // and applied, but the directory sync failed. On a stalled disk they succeed
+    // before the save ends (StateFileWriter).
     [[nodiscard]] core::Result<void> set_path(std::string_view path);
     [[nodiscard]] core::Result<void> set_profile(std::string_view profile);
+    // Where the saved choices stand on disk (StateFileWriter).
+    [[nodiscard]] StateFileWriter& writer() noexcept { return writer_; }
     [[nodiscard]] VideoOption status(std::optional<Viewport> viewport, bool projecting) const;
     [[nodiscard]] std::vector<VideoOption> options(std::optional<Viewport> viewport) const;
     [[nodiscard]] core::Result<void> report_path(std::uint64_t projection, std::string_view effective,
@@ -128,7 +134,7 @@ private:
         [[nodiscard]] bool usable() const { return support && support->empty() && failure.empty(); }
     };
 
-    std::filesystem::path file_;
+    StateFileWriter writer_;
     std::vector<protocol::VideoProfile> profiles_;
     bool operator_profiles_;
     std::string path_{kAutomaticVideo};

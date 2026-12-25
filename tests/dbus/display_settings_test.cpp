@@ -154,6 +154,7 @@ TEST(DisplaySettings, ConsumerFieldsReplaceOperatorFieldsOneByOne) {
     ASSERT_TRUE(settings.set({}, {}));
     EXPECT_EQ(settings.planned({}), operator_screen);
     EXPECT_EQ(settings.status({}).at("request.status"), "none");
+    ASSERT_TRUE(settings.writer().flush());
     EXPECT_EQ(read_all(dir.file()), "");
 }
 
@@ -209,6 +210,7 @@ TEST(DisplaySettings, RefusesDescriptionsBelowThePaneFloorOrForUnofferedStreams)
               ErrorCode::invalid_argument);
     // A refusal leaves the saved request and the baseline unchanged.
     EXPECT_EQ(settings.planned({}).density, 320U);
+    ASSERT_TRUE(settings.writer().flush());
     EXPECT_EQ(read_all(dir.file()), "density=320\n");
 
     // The floor counts stored content margins together with stream margins,

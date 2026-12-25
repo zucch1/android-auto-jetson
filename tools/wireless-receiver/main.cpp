@@ -17,6 +17,7 @@
 #include <aa/tls/Credentials.hpp>
 #include <aa/trust/PairingPolicy.hpp>
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
@@ -26,6 +27,7 @@
 #include <system_error>
 #include <thread>
 #include <unistd.h>
+#include <utility>
 #include <variant>
 #include <vector>
 
@@ -346,6 +348,19 @@ int run_managed(const Options& options, trust::ApprovedPhoneStore& store, helper
         log_runtime_settings();
     });
     policy.runtime = &runtime_settings;
+    // After the bus is gone, on every way out: finish the saves a slow disk held
+    // up, and report any that failed (#392).
+    struct FinishSaves {
+        std::array<std::pair<const char*, ipc::StateFileWriter*>, 4> writers;
+        ~FinishSaves() {
+            for (const auto& [what, writer] : writers) {
+                if (auto saved = writer->flush(); !saved) report(what, saved.error().code());
+            }
+        }
+    } finish_saves{{{{"video settings save", &video_settings.writer()},
+                     {"display description save", &display.writer()},
+                     {"day/night save", day_night.writer()},
+                     {"runtime settings save", runtime_settings.writer()}}}};
     // The wired IDR strategy the running worker last received.
     std::optional<ipc::IdrRecoveryStrategy> wired_idr;
     WiredWorker wired;

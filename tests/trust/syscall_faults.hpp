@@ -1,6 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
+
+#include <chrono>
+#include <condition_variable>
 #include <functional>
+#include <mutex>
+#include <thread>
 
 // Test-only fault injection for the trust-store replacement protocol. The
 // native trust test executable links with `-Wl,--wrap=fsync -Wl,--wrap=renameat`
@@ -34,6 +39,26 @@ public:
     ScopedFault& operator=(const ScopedFault&) = delete;
     ScopedFault(ScopedFault&&) = delete;
     ScopedFault& operator=(ScopedFault&&) = delete;
+};
+
+// Holds every fsync() and renameat() until released, like a stalled disk.
+// Uses the observer slot. The destructor releases, and waits for the held calls
+// to leave, so a failed test cannot hang.
+class ScopedStall final {
+public:
+    ScopedStall();
+    ~ScopedStall();
+    ScopedStall(const ScopedStall&) = delete;
+    ScopedStall& operator=(const ScopedStall&) = delete;
+    void release();
+    // Releases from another thread after `delay`.
+    void release_after(std::chrono::milliseconds delay);
+
+private:
+    std::mutex mutex_;
+    std::condition_variable released_cv_;
+    bool released_{false};
+    std::thread timer_;
 };
 
 } // namespace aa::trust::test::faults
