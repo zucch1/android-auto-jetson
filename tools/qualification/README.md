@@ -58,7 +58,8 @@ private raw paths are not exported. Never invent missing historical bytes.
 - Task31 requires the exact live phase/task, full matrix (not a subset), no
   blocker, all six executable scenarios exactly once, PASS with their native
   observation tokens, nonnegative recovery strictly below the recorded budget
-  (budget integer 1..5000 ms), elapsed time at least recovery time, nonnegative
+  (`budget_ms` 1..5000; `restart_budget_ms` 1..10000 for the receiver, display and
+  Android Auto restarts), elapsed time at least recovery time, nonnegative
   integer retries and frame baseline for media recovery. Unknown-phone rejection
   requires `attributed_rejection`; its native retry count may be null.
   `malformed_input` must be the explicit host-covered N/A row from the runbook;
