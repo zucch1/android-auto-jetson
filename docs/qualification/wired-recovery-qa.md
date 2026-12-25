@@ -85,8 +85,8 @@ the bus looks healthy. An active USB session therefore pings the phone every
 arrives from it ends the link as `transport_peer_silent`, also while a write is
 blocked because the dead app no longer reads. Any received byte counts as life,
 and time in which the receiver itself was not listening does not count. The
-standalone receiver then reconnects as after a link loss, including the one USB
-reset. A managed worker ends, and the supervisor can start another. The
+standalone receiver then reconnects as after a link loss, including the USB
+resets. A managed worker ends, and the supervisor can start another. The
 receiver's `stopping` record gives the longest wait for a ping answer in the
 run as `slowest_ping_ms` (`-1`: none was answered); compare it with 1500 ms.
 
