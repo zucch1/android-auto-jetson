@@ -27,6 +27,8 @@ tools/perf/
   aa_av_same_content.py            same-content A/V evaluator (shared with the drive smoke)
   aa_moving_map.py                 moving-map workload (shared with the drive smoke)
   aa_soak_chain.py                 the 1800 s + 7200 s soak chain
+  aa_synthetic_matrix.py           #85's synthetic matrix: a generated clip on every
+                                   video path of the test display, no phone
   aa_remote_stop.sh                stops a collector run on the target and confirms
                                    its cleanup (phone restore fallback)
   audio-write-completed.schema.json receiver audio_write_completed event schema

@@ -1186,6 +1186,12 @@ investigate if the owner prefers a reported layout. **The owner decides:**
   before B, C or D qualifies. 1080p60 live is added when the phone is offered it and accepts it.
 - **Who runs it.** PR 9 fills the synthetic rows; PR 10 fills the live rows. Their results and the recommendation go to
   #85 as one table. #79's further profiles add rows; they remove none.
+- **The synthetic rows' tool.** `tools/perf/aa_synthetic_matrix.py` runs them on the Jetson, and with `--targets PATH`
+  the 60 fps targets above; its header lists the gates. A 30 fps cell is gated on the correctness the telemetry can
+  show, on 59.5/60 of its own rate in every 60 s window, on at most 1.5% of frames not presented, on #85's RSS
+  growth, and on a GPU path on an observed fence for every presented frame. Latency, CPU and power are recorded there
+  and gated only at 60 fps. Pixels, driver-level copies, injected faults, stalls and reopens stay with the hardware
+  suites.
 
 **Live gates (#79).** The existing signed A/V contract (`tools/perf/aa_av_contract.py`) applies unchanged, on the
 approved endpoint (§11):
