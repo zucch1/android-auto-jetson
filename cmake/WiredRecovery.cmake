@@ -62,6 +62,8 @@ if(NOT CMAKE_CROSSCOMPILING)
         COMMAND aa_wired_recovery_test --gtest_filter=WiredRecoveryUnknownPhone.*)
     add_test(NAME wired_recovery_lock_unlock
         COMMAND aa_wired_recovery_test --gtest_filter=WiredRecoveryPhoneLockUnlock.*)
+    add_test(NAME wired_recovery_silent_phone
+        COMMAND aa_wired_recovery_test --gtest_filter=WiredRecoverySilentPhone.*)
     add_test(NAME wired_recovery_real_clock
         COMMAND aa_wired_recovery_test --gtest_filter=WiredRecoveryRealClock.*)
     foreach(shard RANGE 1 4)
@@ -78,7 +80,7 @@ if(NOT CMAKE_CROSSCOMPILING)
         wired_recovery_unplug_replug wired_recovery_receiver_restart
         wired_recovery_consumer_restart wired_recovery_malformed
         wired_recovery_unknown_phone wired_recovery_lock_unlock
-        wired_recovery_real_clock
+        wired_recovery_silent_phone wired_recovery_real_clock
         PROPERTIES TIMEOUT 120)
 endif()
 

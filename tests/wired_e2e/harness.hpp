@@ -241,7 +241,8 @@ inline std::vector<std::byte> service_frame(std::uint8_t channel, std::vector<st
 // The fake phone's AAP authentication control progression: version_response ->
 // exchange encapsulated_ssl handshake chunks -> HU sends auth_complete. Drives the
 // session over the scripted transport exactly as a real phone would.
-inline void walk_auth(aa::app::WiredSession &session, ScriptedTransport &transport) {
+template <typename Phone>
+void walk_auth(aa::app::WiredSession &session, Phone &transport) {
     transport.push_inbound(
         control_frame(aa::protocol::encode(aa::protocol::VersionResponse{1, 6, 0}).value()));
     (void)session.poll_transport();

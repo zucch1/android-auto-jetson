@@ -1396,6 +1396,7 @@ std::atomic<bool> runtime_open_wait_cancelled{false};
 std::chrono::milliseconds runtime_reenumeration_delay{0};
 std::chrono::steady_clock::time_point runtime_link_lost_at;
 bool runtime_quiet = false;
+aa::ErrorCode runtime_drop_code = aa::ErrorCode::transport_closed; // how the first link is lost
 // Every open attempt gets a fresh link (resumed sessions, #240 review P2-1).
 bool runtime_links_every_attempt = false;
 std::atomic<bool> runtime_waiting{false};
@@ -1613,7 +1614,7 @@ class RuntimeTransport final : public aa::transport::Transport {
                 aa::protocol::encode(aa::protocol::PingRequest{1, {}}).value());
         }
         if (drops_ && !runtime_quiet) {
-            return aa::Error{aa::ErrorCode::transport_closed};
+            return aa::Error{runtime_drop_code};
         }
         while (runtime_pcm_source && runtime_pcm_source->arrivals.size() < runtime_pcm_source->chunks) {
             if (checkpoint_) { checkpoint_(); }
@@ -1722,6 +1723,7 @@ struct AdmissionState final {
     std::size_t served = 0;
     bool created = false;
     bool closed = false;
+    aa::ErrorCode closed_code = aa::ErrorCode::transport_closed;
     // False: the owner thread stays inside the wait for input (no checkpoint,
     // no poll return), so held video can leave only through the outlet's timer.
     bool checkpoints = true;
@@ -1753,7 +1755,7 @@ class AdmissionTransport final : public aa::transport::Transport {
         std::unique_lock lock(state_->mutex);
         for (;;) {
             if (state_->closed) {
-                return aa::Error{aa::ErrorCode::transport_closed};
+                return aa::Error{state_->closed_code};
             }
             if (state_->served < state_->inbound.size()) {
                 auto frame = state_->inbound[state_->served];
@@ -1778,7 +1780,7 @@ class AdmissionTransport final : public aa::transport::Transport {
     poll_receive(aa::core::Deadline::Clock::time_point until) override {
         std::unique_lock lock(state_->mutex);
         for (;;) {
-            if (state_->closed) { return aa::Error{aa::ErrorCode::transport_closed}; }
+            if (state_->closed) { return aa::Error{state_->closed_code}; }
             if (token_.stop_requested()) { return aa::Error{aa::ErrorCode::cancelled}; }
             if (state_->served < state_->inbound.size()) {
                 auto frame = state_->inbound[state_->served];
@@ -2676,6 +2678,16 @@ TEST(WiredReceiver, TransientLinkLossRetriesUntilFreshSessionRecovers) {
     ASSERT_NE(active, std::string::npos) << result.output;
     EXPECT_NE(result.output.find("\"to_state\":\"active\"", active + 1), std::string::npos)
         << result.output;
+}
+
+TEST(WiredReceiver, SilentPhoneIsReconnectedLikeALostLink) {
+    runtime_drop_code = aa::ErrorCode::transport_peer_silent;
+    const auto result = run_runtime(true);
+    runtime_drop_code = aa::ErrorCode::transport_closed;
+    EXPECT_EQ(result.code, 0) << result.output;
+    EXPECT_EQ(runtime_ciphers.load(), 2);
+    EXPECT_NE(result.output.find("\"code\":\"transport_peer_silent\""), std::string::npos) << result.output;
+    EXPECT_NE(result.output.find("\"slowest_ping_ms\":-1"), std::string::npos) << result.output;
 }
 
 TEST(WiredReceiver, DefaultReconnectWindowSurvivesSlowUsbReenumeration) {
@@ -11765,13 +11777,13 @@ TEST(WiredReceiver, StdoutLogFinishAbandonsStalledSinkWithParkedRecords) {
     EXPECT_EQ(finished_probe->bytes.find("log_complete"), std::string::npos);
 }
 
-enum class ManagedWiredCase { replace, truncated, hidden, navigation_failure, eof_first, signal_first, link_loss };
+enum class ManagedWiredCase { replace, truncated, hidden, navigation_failure, eof_first, signal_first, link_loss, peer_silent };
 
 static void verify_managed_wired_video(const char* test_name, ManagedWiredCase scenario) {
     const bool start_hidden = scenario == ManagedWiredCase::hidden;
-    const bool managed_stop = scenario == ManagedWiredCase::eof_first ||
-                              scenario == ManagedWiredCase::signal_first ||
-                              scenario == ManagedWiredCase::link_loss;
+    const bool link_ends = scenario == ManagedWiredCase::link_loss || scenario == ManagedWiredCase::peer_silent;
+    const bool managed_stop = link_ends || scenario == ManagedWiredCase::eof_first ||
+                              scenario == ManagedWiredCase::signal_first;
     // Exercise the REAL production wired_receiver_main managed dispatch path
     // (fd 3 video handoff + fd 4 input listener + --managed-by + fake USB):
     // 1. Deliver a 32 KiB+ fragmented IDR under unequal negotiated limits.
@@ -12049,8 +12061,11 @@ static void verify_managed_wired_video(const char* test_name, ManagedWiredCase s
             if (!wait_for(p::encode(p::VideoFocusNotification{p::VideoFocusMode::native, true}).value()))
                 fail_child(56);
             if (managed_stop) {
-                if (scenario == ManagedWiredCase::link_loss) {
+                if (link_ends) {
                     std::lock_guard lock(state->mutex);
+                    if (scenario == ManagedWiredCase::peer_silent) {
+                        state->closed_code = aa::ErrorCode::transport_peer_silent;
+                    }
                     state->closed = true;
                     state->cv.notify_all();
                 } else {
@@ -12068,7 +12083,7 @@ static void verify_managed_wired_video(const char* test_name, ManagedWiredCase s
                 }
                 receiver.join();
                 if (runtime_connects.load() != 1) fail_child(71);
-                if (receiver_code != (scenario == ManagedWiredCase::link_loss ? 1 : 0)) fail_child(72);
+                if (receiver_code != (link_ends ? 1 : 0)) fail_child(72);
                 finish_child(0);
             }
             // Navigation still works while hidden. Check both directions of
@@ -12298,6 +12313,10 @@ TEST(WiredReceiver, ManagedSleepSignalFirst) {
 
 TEST(WiredReceiver, ManagedLinkLossDoesNotReopenUsb) {
     verify_managed_wired_video("ManagedLinkLossDoesNotReopenUsb", ManagedWiredCase::link_loss);
+}
+
+TEST(WiredReceiver, ManagedSilentPhoneEndsTheWorkerWithoutReopeningUsb) {
+    verify_managed_wired_video("ManagedSilentPhoneEndsTheWorkerWithoutReopeningUsb", ManagedWiredCase::peer_silent);
 }
 
 TEST(WiredReceiver, ManagedNavigationSendTimeoutRetiresIntentBeforeReopen) {
