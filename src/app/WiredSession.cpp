@@ -607,7 +607,7 @@ core::Result<bool> WiredSession::poll_transport_impl(
 }
 
 core::Result<void> WiredSession::service_ping() {
-    if (state() != session::State::active && state() != session::State::degraded) { return {}; }
+    if (!authenticated() || (state() != session::State::active && state() != session::State::degraded)) { return {}; }
     const auto now = core::Deadline::Clock::now();
     if (!ping_due_) {
         // A link that cannot watch for silence (Wi-Fi watches TCP instead) gets no pings.
