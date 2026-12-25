@@ -4,6 +4,7 @@
 #include <aa/config/ContentMargins.hpp>
 #include <aa/config/Screen.hpp>
 #include <aa/ipc/Control.hpp>
+#include <aa/ipc/StateFile.hpp>
 
 #include <cstdint>
 #include <filesystem>
@@ -52,6 +53,7 @@ public:
     // Replaces the whole consumer request; an empty map returns every field to
     // the operator value. invalid_argument leaves everything unchanged.
     // trust_store_not_durable: saved and applied, but the directory sync failed.
+    // On a stalled disk it succeeds before the save ends (StateFileWriter).
     [[nodiscard]] core::Result<void> set(const DisplayFields& request, std::optional<Viewport> viewport);
     [[nodiscard]] DisplayFields status(std::optional<Viewport> viewport);
     // Called as a phone session's offer is prepared: refreshes the baseline the
@@ -59,6 +61,8 @@ public:
     void begin_phone(std::optional<Viewport> viewport);
     [[nodiscard]] bool experimental_geometry() const noexcept { return experimental_geometry_; }
 
+    // Where the saved request stands on disk (StateFileWriter).
+    [[nodiscard]] StateFileWriter& writer() noexcept { return writer_; }
     // The baseline the next session starts from, for tests and logging.
     [[nodiscard]] config::Screen planned(std::optional<Viewport> viewport) const;
 
@@ -81,7 +85,7 @@ private:
     [[nodiscard]] config::Screen compose(const Request&, std::optional<Viewport>) const;
     [[nodiscard]] bool allowed(const Request&) const;
 
-    std::filesystem::path file_;
+    StateFileWriter writer_;
     config::Screen defaults_;
     bool experimental_geometry_;
     config::ContentMargins& margins_;

@@ -155,6 +155,7 @@ void ControlService::refresh_consumer_owner(core::PhoneId skip_phone) {
     if (!owner.has_value() || !(owner.value() == registered_->connection)) {
         teardown("consumer_owner_lost", DiagnosticSeverity::warning);
     }
+    if (registered_) report_failed_saves();
     if (registered_) {
         advance_enrolment();
         if (!registered_) return;
@@ -636,6 +637,20 @@ core::Result<void> ControlService::push_location(const BusName& caller,
         return Error{ErrorCode::invalid_argument};
     }
     return {};
+}
+
+void ControlService::report_failed_saves() {
+    // The setter already answered, so tell the consumer to re-read `save` (#392).
+    auto* video = video_policy();
+    auto* display = display_policy();
+    auto* runtime = runtime_settings_policy();
+    for (auto* writer : {video ? &video->writer() : nullptr, display ? &display->writer() : nullptr,
+                         runtime ? runtime->writer() : nullptr, day_night_ ? day_night_->writer() : nullptr}) {
+        if (writer && writer->take_failure()) {
+            events_.emit(DiagnosticEmitted{DiagnosticSeverity::error, "settings_save_failed",
+                                           registered_->consumer.value});
+        }
+    }
 }
 
 core::Result<void> ControlService::set_day_night(const BusName& caller, std::string_view mode) {

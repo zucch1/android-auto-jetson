@@ -3,6 +3,7 @@
 
 #include <aa/core/Result.hpp>
 #include <aa/ipc/IdrRecovery.hpp>
+#include <aa/ipc/StateFile.hpp>
 
 #include <cstddef>
 #include <cstdint>
@@ -76,11 +77,15 @@ public:
     // invalid_argument: unknown name or a value outside the setting's type or
     // bounds (nothing changes). transport_io: not saved, nothing changed.
     // trust_store_not_durable: saved and applied, directory sync failed.
+    // On a stalled disk it succeeds before the save ends (StateFileWriter).
     [[nodiscard]] core::Result<void> set(std::string_view name, std::string_view value);
     // Back to the operator default. invalid_argument: unknown name.
     [[nodiscard]] core::Result<void> reset(std::string_view name);
     // One row per setting (GetRuntimeSettings), in a fixed order.
     [[nodiscard]] std::vector<std::map<std::string, std::string>> rows() const;
+
+    // Where the saved choices stand on disk (StateFileWriter); null without a file.
+    [[nodiscard]] StateFileWriter* writer() noexcept { return writer_ ? &*writer_ : nullptr; }
 
     // Effective values (the consumer's applicable choice, else the default).
     [[nodiscard]] bool diagnostics() const;
@@ -112,14 +117,17 @@ private:
     static constexpr std::size_t kCount = 8;
     [[nodiscard]] static const Spec* table() noexcept;
     [[nodiscard]] static const Spec* find(std::string_view name) noexcept;
-    [[nodiscard]] bool applicable_locked(const Spec&, std::string_view value) const;
+    [[nodiscard]] bool applicable(const Spec&, std::string_view value) const;
     [[nodiscard]] std::string effective_locked(const Spec&) const;
     [[nodiscard]] std::map<std::string, std::string> session_values_locked(Transport) const;
-    [[nodiscard]] core::Result<void> persist_locked(const std::map<std::string, std::string>& chosen) const;
+    // set() and reset(): save the choices with `name` set to `value`, or
+    // without it, then make them current.
+    [[nodiscard]] core::Result<void> replace(std::string_view name, std::optional<std::string_view> value);
     void changed();
 
     const Defaults defaults_;
-    const std::optional<std::filesystem::path> file_;
+    std::optional<StateFileWriter> writer_;
+    std::mutex set_mutex_;  // one set() or reset() at a time; readers never wait for the disk
     mutable std::mutex mutex_;
     std::map<std::string, std::string> chosen_{};
     std::uint64_t generation_{};

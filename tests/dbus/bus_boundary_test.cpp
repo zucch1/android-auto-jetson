@@ -21,12 +21,14 @@
 #include "../../src/ipc/dbus_adapter/BusConnection.hpp"
 #include "../../src/ipc/dbus_adapter/BusIo.hpp"
 #include "fakes.hpp"
+#include "../trust/syscall_faults.hpp"
 #include "../../src/ipc/dbus_adapter/DropDiagnostic.hpp"
 
 #include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <csignal>
 #include <cstdlib>
 #include <filesystem>
@@ -41,6 +43,7 @@
 #include <cstdint>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <vector>
@@ -483,7 +486,7 @@ TEST(BusBoundary, PropertiesGetUsesVariantWireEncoding) {
     ASSERT_EQ(reply.value().type, bus::MessageType::method_return);
     ASSERT_EQ(reply.value().signature, "v");
     const std::vector<std::uint8_t> expected{0x01, 0x73, 0x00, 0x00, 0x06, 0x00, 0x00, 0x00,
-                                             0x31, 0x2e, 0x32, 0x37, 0x2e, 0x30, 0x00};
+                                             0x31, 0x2e, 0x32, 0x38, 0x2e, 0x30, 0x00};
     EXPECT_EQ(reply.value().body, expected);
     bus::Cursor cursor(reply.value().body);
     const auto contained = cursor.read_signature();
@@ -491,7 +494,7 @@ TEST(BusBoundary, PropertiesGetUsesVariantWireEncoding) {
     ASSERT_TRUE(contained.has_value());
     EXPECT_EQ(contained.value(), "s");
     ASSERT_TRUE(value.has_value());
-    EXPECT_EQ(value.value(), "1.27.0");
+    EXPECT_EQ(value.value(), "1.28.0");
     EXPECT_TRUE(cursor.done());
 }
 
@@ -516,7 +519,7 @@ TEST(BusBoundary, PropertiesGetAllUsesVariantDictionaryEncoding) {
         0x23, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x0e, 0x00, 0x00, 0x00, 0x43,
         0x6f, 0x6e, 0x74, 0x72, 0x61, 0x63, 0x74, 0x53, 0x65, 0x6d, 0x56, 0x65, 0x72,
         0x00, 0x01, 0x73, 0x00, 0x00, 0x00, 0x06, 0x00, 0x00, 0x00, 0x31, 0x2e, 0x32,
-        0x37, 0x2e, 0x30, 0x00};
+        0x38, 0x2e, 0x30, 0x00};
     EXPECT_EQ(reply.value().body, expected);
     bus::Cursor cursor(reply.value().body);
     const auto array_length = cursor.read_u32();
@@ -533,7 +536,7 @@ TEST(BusBoundary, PropertiesGetAllUsesVariantDictionaryEncoding) {
     EXPECT_EQ(contained.value(), "s");
     const auto value = cursor.read_string();
     ASSERT_TRUE(value.has_value());
-    EXPECT_EQ(value.value(), "1.27.0");
+    EXPECT_EQ(value.value(), "1.28.0");
     EXPECT_TRUE(cursor.done());
 }
 
@@ -556,7 +559,7 @@ TEST(BusBoundary, PropertiesSetReturnsPropertyReadOnly) {
     ASSERT_TRUE(reply.has_value());
     EXPECT_EQ(reply.value().type, bus::MessageType::error_reply);
     EXPECT_EQ(reply.value().error_name, "org.freedesktop.DBus.Error.PropertyReadOnly");
-    EXPECT_EQ(bus_state.service->capabilities().at("contract.semver"), "1.27.0");
+    EXPECT_EQ(bus_state.service->capabilities().at("contract.semver"), "1.28.0");
 }
 
 TEST(BusBoundary, OversizeCallIsDrainedAndTheNextCallSurvives) {
@@ -768,7 +771,7 @@ TEST(BusBoundary, ListPhonesAndPairingOutcomeRoundTripOverRealSessionBus) {
 
     const auto caps = client.value().get_capabilities();
     ASSERT_TRUE(caps.has_value());
-    EXPECT_EQ(caps.value().at("contract.semver"), "1.27.0");
+    EXPECT_EQ(caps.value().at("contract.semver"), "1.28.0");
     EXPECT_EQ(caps.value().at("phones.list"), "true");
     EXPECT_EQ(caps.value().at("pairing.outcomes"), "true");
 
@@ -1433,6 +1436,7 @@ TEST(BusBoundary, VideoSettingsPersistAndReportsAreBoundToTheRegisteredProjectio
     ASSERT_TRUE(client.value().start_projection());
     EXPECT_FALSE(client.value().report_video_path(projection, "gpu_zero_copy", "", false));
 
+    ASSERT_TRUE(settings.writer().flush());
     aa::ipc::VideoSettings reopened(file, aa::config::default_video_profiles(), false);
     ASSERT_TRUE(reopened.load());
     const auto persisted = reopened.status({}, false);
@@ -1588,7 +1592,8 @@ TEST(BusBoundary, DayNightRoundTripsOverTheBusAndPersists) {
     EXPECT_EQ(outsider.value().set_day_night("night").error().code(), ErrorCode::ipc_peer_unauthorized);
     EXPECT_EQ(outsider.value().get_day_night().error().code(), ErrorCode::ipc_peer_unauthorized);
     EXPECT_EQ(client.value().get_day_night().value(),
-              (std::map<std::string, std::string>{{"mode", "day"}, {"takes_effect", "live"}, {"source", "default"}}));
+              (std::map<std::string, std::string>{
+                  {"mode", "day"}, {"takes_effect", "live"}, {"source", "default"}, {"save", "saved"}}));
     EXPECT_EQ(client.value().set_day_night("auto").error().code(), ErrorCode::invalid_argument);
     {
         const auto start = std::chrono::steady_clock::now();
@@ -1603,6 +1608,7 @@ TEST(BusBoundary, DayNightRoundTripsOverTheBusAndPersists) {
     EXPECT_EQ(settings.take(session_seen), std::optional<bool>{true});
     pump.request_stop();
     pump.join();
+    ASSERT_TRUE(settings.writer()->flush());
     aa::ipc::DayNightSettings restarted{file};
     ASSERT_TRUE(restarted.load());
     EXPECT_TRUE(restarted.night());
@@ -1668,6 +1674,7 @@ TEST(BusBoundary, RuntimeSettingsRoundTripOverTheBusAndPersist) {
     }
     pump.request_stop();
     pump.join();
+    ASSERT_TRUE(settings.writer()->flush());
     aa::ipc::RuntimeSettings restarted{{}, file};
     ASSERT_TRUE(restarted.load());
     EXPECT_EQ(restarted.idr_recovery(aa::ipc::RuntimeSettings::Transport::wired),
@@ -1744,11 +1751,95 @@ TEST(BusBoundary, DisplayDescriptionRoundTripsOverTheBusAndPersists) {
     EXPECT_EQ(saved.value().at("planned.stable_content_insets.left"), "16");
 
     aa::config::ContentMargins reopened_margins{operator_screen, {{{1280, 720}, {800, 480}}}};
+    ASSERT_TRUE(settings.writer().flush());
     aa::ipc::DisplaySettings reopened(file, operator_screen, false, reopened_margins);
     ASSERT_TRUE(reopened.load());
     const auto advertised = reopened_margins.begin(std::array<aa::config::ScreenExtent, 2>{{{1280, 720}, {800, 480}}});
     EXPECT_EQ(advertised->content_insets, (aa::config::ScreenInsets{8, 8, 16, 16}));
     EXPECT_EQ(advertised->real_density, 200U);
+}
+
+// #392: a disk that stalls inside fsync. Every setter must still answer inside
+// the client's 2 s reply deadline, other calls must keep being served, and the
+// changes must be on disk once the disk recovers and the settings are gone.
+TEST(BusBoundary, StalledDiskNeitherFailsSettersNorBlocksOtherCalls) {
+    namespace faults = aa::trust::test::faults;
+    using namespace std::chrono_literals;
+    auto directory = (std::filesystem::temp_directory_path() / "aa-stall-XXXXXX").string();
+    ASSERT_NE(::mkdtemp(directory.data()), nullptr);
+    struct Cleanup {
+        const std::string& path;
+        ~Cleanup() { std::error_code ignored; std::filesystem::remove_all(path, ignored); }
+    } cleanup{directory};
+    const std::filesystem::path root{directory};
+    const std::vector<aa::config::ContentMargins::Offer> offers{{{1280, 720}, {800, 480}}};
+    {
+        aa::ipc::VideoSettings video(root / "video-settings", aa::config::default_video_profiles(), false);
+        aa::config::ContentMargins margins{{}, offers};
+        aa::ipc::DisplaySettings display(root / "display-description", {}, false, margins);
+        aa::ipc::RuntimeSettings runtime{{}, root / "runtime-settings"};
+        aa::ipc::DayNightSettings day_night{root / "day-night"};
+        aa::ipc::ProjectionPolicy policy{.ready = true, .video = &video, .display = &display, .runtime = &runtime};
+        aa::ipc::test::SequencePairingIds ids;
+        aa::ipc::test::RecordingPhoneDirectory phones;
+        aa::ipc::ControlBusService::Deps deps{ids, phones};
+        deps.projection_policy = &policy;
+        deps.content_margins = &margins;
+        deps.day_night = &day_night;
+        auto service = aa::ipc::ControlBusService::start({static_cast<std::uint32_t>(::getuid())}, std::move(deps));
+        ASSERT_TRUE(service);
+        std::jthread pump([&](std::stop_token stop) {
+            while (!stop.stop_requested() && service.value().cycle(aa::core::Milliseconds{10})) {}
+        });
+        auto client = aa::ipc::ControlBusClient::connect();
+        auto other = aa::ipc::ControlBusClient::connect();
+        ASSERT_TRUE(client && other);
+        ASSERT_TRUE(client.value().register_consumer(BusName{kConsumerName}));
+
+        faults::ScopedStall stall;
+        const auto timed = [](const char* name, auto&& call) {
+            const auto start = std::chrono::steady_clock::now();
+            const auto result = call();
+            const auto elapsed = std::chrono::steady_clock::now() - start;
+            EXPECT_TRUE(result) << name << " error=" << aa::to_string(result.error().code());
+            EXPECT_LT(elapsed, 1s) << name;
+        };
+        auto& bus = client.value();
+        timed("SetDayNight", [&] { return bus.set_day_night("night"); });
+        timed("Ping", [&] { return other.value().ping(); });
+        timed("SetVideoPath", [&] { return bus.set_video_path("software"); });
+        timed("SetVideoProfile", [&] { return bus.set_video_profile("800x480@30:h264"); });
+        timed("SetDisplayDescription", [&] { return bus.set_display_description({{"density", "240"}}); });
+        timed("SetRuntimeSetting", [&] { return bus.set_runtime_setting("wired.idr_recovery", "nudge"); });
+        timed("SetRuntimeSetting again", [&] { return bus.set_runtime_setting("wireless.diagnostics", "on"); });
+        timed("ResetRuntimeSetting", [&] { return bus.reset_runtime_setting("wireless.diagnostics"); });
+        timed("GetDayNight", [&] { return bus.get_day_night(); });
+        EXPECT_EQ(bus.get_day_night().value().at("save"), "pending");
+        EXPECT_EQ(bus.get_video_settings().value().at("save"), "pending");
+        EXPECT_EQ(bus.get_display_description().value().at("save"), "pending");
+        EXPECT_EQ(bus.get_runtime_settings().value().front().at("save"), "pending");
+        EXPECT_FALSE(std::filesystem::exists(root / "day-night"));
+        // The disk recovers during shutdown, after the last call.
+        stall.release_after(300ms);
+        pump.request_stop();
+        pump.join();
+        service.value().close();
+    }
+    aa::ipc::VideoSettings video(root / "video-settings", aa::config::default_video_profiles(), false);
+    ASSERT_TRUE(video.load());
+    EXPECT_EQ(video.requested_path(), "software");
+    EXPECT_EQ(video.requested_profile(), "800x480@30:h264");
+    aa::config::ContentMargins margins{{}, offers};
+    aa::ipc::DisplaySettings display(root / "display-description", {}, false, margins);
+    ASSERT_TRUE(display.load());
+    EXPECT_EQ(display.planned(std::nullopt).density, 240U);
+    aa::ipc::RuntimeSettings runtime{{}, root / "runtime-settings"};
+    ASSERT_TRUE(runtime.load());
+    EXPECT_EQ(runtime.wired_worker_arguments(), (std::vector<std::string>{"--idr-recovery", "nudge"}));
+    EXPECT_FALSE(runtime.diagnostics());
+    aa::ipc::DayNightSettings day_night{root / "day-night"};
+    ASSERT_TRUE(day_night.load());
+    EXPECT_TRUE(day_night.night());
 }
 
 // Review of #351: GetCapabilities must stay readable by unchanged 1.4-1.6
@@ -1787,7 +1878,7 @@ TEST(BusBoundary, LegacyCapabilitiesFitA16ClientUnderTheFullPackagedPolicy) {
     const auto legacy = client.value().get_capabilities();
     ASSERT_TRUE(legacy) << static_cast<int>(legacy.error().code());
     EXPECT_LE(legacy.value().size(), 16U);
-    EXPECT_EQ(legacy.value().at("contract.semver"), "1.27.0");
+    EXPECT_EQ(legacy.value().at("contract.semver"), "1.28.0");
     EXPECT_EQ(legacy.value().at("projection.mode.current"), "pairing_only");
     EXPECT_EQ(legacy.value().at("video.settings"), "true");
     EXPECT_EQ(legacy.value().at("display.live_margins"), "true");

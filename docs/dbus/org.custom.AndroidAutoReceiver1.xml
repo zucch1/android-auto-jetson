@@ -21,7 +21,7 @@
 -->
 <node name="/org/custom/AndroidAutoReceiver">
   <interface name="org.custom.AndroidAutoReceiver1">
-    <annotation name="org.custom.AndroidAutoReceiver1.ContractSemVer" value="1.27.0"/>
+    <annotation name="org.custom.AndroidAutoReceiver1.ContractSemVer" value="1.28.0"/>
 
     <!-- Registers caller as THE session consumer. Caller must own
          consumer_name and match the active session user; only one consumer
@@ -165,6 +165,12 @@
          display route and carry no media data. -->
     <!-- 1.7.0 adds the "available" key to profile rows and a saved profile row
          with available=false when the receiver's flags no longer offer it. -->
+    <!-- 1.28.0 (#392), every setter that saves a file (video, display
+         description, day/night, runtime settings): when the write takes longer
+         than 250 ms the setter succeeds, the change is in force and the write
+         ends in the background. The getters report it as "save" (saved|pending|
+         failed|not_durable), and DiagnosticEvent "settings_save_failed" tells
+         of a write that went wrong after the reply. -->
     <method name="ListVideoOptions">
       <arg name="options" type="aa{ss}" direction="out"/>
     </method>

@@ -559,6 +559,7 @@ private:
     void teardown(std::string_view reason, DiagnosticSeverity severity);
 
     void refresh_consumer_owner(core::PhoneId skip_phone);
+    void report_failed_saves();
     [[nodiscard]] core::Result<Registered> require_consumer(core::PhoneId skip_phone = {});
     [[nodiscard]] core::Result<void> admit(const BusName& caller, const Registered& active);
     // durable (optional out): false when the approval landed only as a committed-but-not-durable
