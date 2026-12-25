@@ -257,8 +257,8 @@ struct VideoServerOptions final {
     bool prepare_shared_state{false};
 };
 
-// `timeout` bounds each phase independently: the connect attempt (backlog
-// wait) and the limits-exchange read; expiry is typed `timeout`; a
+// `timeout` bounds the whole call: the connect attempt (backlog wait) and the
+// limits exchange, which gets at most 2 s of it; expiry is typed `timeout`; a
 // missing/refused endpoint fails immediately `transport_unavailable`.
 struct VideoClientOptions final {
     NegotiatedLimits local_limits{};

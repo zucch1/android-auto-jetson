@@ -21,12 +21,13 @@ import aa_av_same_content
 import aa_audio_gate
 
 RECOVERY: Final = {
-    'usb_unplug_replug': 'dip+frames+pump+input',
-    'receiver_restart': 'process_dip+active+frames+pump+input',
-    'consumer_restart': 'process_dip+frames+pump+input',
-    'phone_lock_unlock': 'dip+frames+pump+input',
-    'phone_aa_restart': 'dip+frames+pump+input',
-    'unknown_phone': 'attributed_rejection',
+    'usb_unplug_replug': ('dip+frames+pump+input',),
+    'receiver_restart': ('process_dip+active+frames+pump+input',),
+    'consumer_restart': ('process_dip+frames+pump+input',),
+    # A session that keeps running while the phone's screen is off needs no recovery.
+    'phone_lock_unlock': ('dip+frames+pump+input', 'phone_slept+frames+pump+input'),
+    'phone_aa_restart': ('dip+frames+pump+input',),
+    'unknown_phone': ('attributed_rejection',),
 }
 # Historical v2 results keep the contract they were measured under.
 GATES: Final = {
@@ -108,7 +109,7 @@ def recovery(doc: Document) -> None:
             continue
         require(name in RECOVERY, 'UNKNOWN_SCENARIO')
         row.equal('status', 'PASS')
-        row.equal('evidence', RECOVERY[name])
+        require(row.text('evidence') in RECOVERY[name], 'RECOVERY_EVIDENCE')
         require(0 <= row.number('recovery_ms') < budget, 'RECOVERY_DEADLINE')
         require(row.number('elapsed_ms') >= row.number('recovery_ms'), 'RECOVERY_ELAPSED')
         if name != 'unknown_phone':

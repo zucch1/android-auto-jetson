@@ -23,7 +23,8 @@ per-scenario recovery time and retry counts.
 
 ## Prerequisites (once per target)
 
-1. Task-29 udev policy installed: `sudo -n bash tools/usb-policy/install.sh`
+1. Task-29 udev policy installed, by the Debian package or by
+   `sudo -n bash tools/usb-policy/install.sh`
    (verify installation at run time; historical installation state is not proof).
 2. Approved phone on the qualified port (default `1-2.1`), phone mode before the
    AOA switch, and the approved-phone trust store loaded (task 27).
@@ -42,7 +43,8 @@ From the development checkout (bounded ssh, fail-closed), first create a private
 durable evidence directory outside disposable worktrees. Use its absolute path
 as `CAPTURE_DIR`. Retain sanitized results and command logs there with SHA-256
 hashes. Set `AA_TARGET_PHONE_STORE` to the absolute path of the approved-phone
-store on the Jetson.
+store on the Jetson. Set `AA_DISPLAY` (default `:1`) and `AA_XAUTHORITY` to the
+target's desktop session.
 
 `--out` is required, including for readiness-only runs. A bare invocation exits
 with usage status 2 and never writes a default result under `/tmp`.
@@ -106,24 +108,39 @@ normal operation.
   dip; unobservable stimuli record `BLOCKED` `dip_unobserved`, never `PASS`),
   session re-activation (the receiver's `active` event), and real media delivery
   after recovery - all three classes:
-  - **painted frames**: `frames_painted` growth with `render_ok` from the
+  - **painted frames**: `frames_painted` (new pictures only, not repaints of
+    the last one) growth with `render_ok` from the
     shipped dummy display's test-only status channel (`video_sent` alone only
     proves units crossed the channel, not that anything painted);
     all five media-recovery scenarios require a successfully probed, nonnegative
     integer baseline before disturbance. Missing/empty/malformed status or a
     failed probe records `FAILED` `frames_baseline_unavailable`, with
     `frames_painted_baseline: null` (never a fallback `0`) and no recovery-time
-    claim. A parsed `0` is valid. Consumer restart also requires a fresh baseline
-    from the new display process. Post-recovery status must come from a successful
+    claim. A parsed `0` is valid. Every scenario then takes the baseline again
+    after the disturbance, because playback goes on until it; consumer restart
+    takes it from the new display process. Post-recovery status must come from a successful
     probe and contain an integer counter strictly greater than that baseline,
     greater than zero, with JSON boolean `render_ok: true`; unchanged counters,
     negative values, numeric prefixes, and non-integer values cannot pass;
-  - **successful audio pump**: BOTH `audio_chunks` and `media_timing` records
+  - **successful audio pump**: an `audio_write_completed` record with a playback
+    time (`presented_ns`) that lies after the disturbance and has already passed, or BOTH `audio_chunks` and `media_timing` records
     in the post-disturbance byte window. The current receiver emits
     `audio_chunks` only after a successful pump writes frames; timing alone
     can also appear at final flush after a failed pump and cannot pass;
   - **delivered input**: an `input_forwarded` record with `"ok":"true"` - the
     bare event is not proof (`"ok":"false"` means the send failed).
+
+  Each scenario starts after 12 s of undisturbed projection (`SETTLE_MS`). For
+  about 10 s after it enters accessory mode, Android ignores a brief USB
+  disconnect (#505), so an earlier disturbance would measure that phone state.
+  The wait is outside the recovery budget.
+
+  Locking the phone does not have to interrupt projection. When the receiver
+  reports no dip, `phone_lock_unlock` passes with `phone_slept+frames+pump+input`:
+  the phone itself reported its screen off (`screenState` in `dumpsys window policy`), and pictures, sound
+  and input were delivered after the unlock. A phone whose screen
+  never went off is `BLOCKED`. The script cannot pass a secure lock screen, so on
+  such a phone this covers screen off and on.
 
   `GetState=projecting` with no media is NON-PASS
   (`no_media_evidence_after_recovery`). `unknown_phone` likewise requires an
@@ -187,6 +204,8 @@ Device serials/MACs/IPs must not enter committed content or the receipt. The
 harness exports a host hash and pseudonymous identity/port evidence. Keep raw
 captures private, sanitize exported logs, and retain the sanitized evidence in a
 mode-0700 durable directory outside disposable worktrees with a SHA-256 manifest.
+The harness keeps its live logs in `/dev/shm` on the target, where a disk stall
+cannot delay them; copy them out before a reboot and delete them there.
 Do not bind receipts solely to `/tmp`: missing historical bytes must be disclosed
 as unavailable, not replaced by their recorded hashes. Local harness coverage,
 integrated receiver-boundary coverage, and live/soak acceptance are separate.

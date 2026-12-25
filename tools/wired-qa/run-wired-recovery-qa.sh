@@ -51,6 +51,9 @@
 # Environment overrides: HOST (jetson.local), PORT (1-2.1), BUDGET_MS (5000),
 # EVIDENCE_WAIT_MS (8000, per-scenario media/rejection evidence window; the
 # gate-test seam, kept env-only so the CLI contract stays stable).
+# SETTLE_MS (12000): undisturbed projection before each scenario. For about 10 s
+# after entering accessory mode Android ignores a brief USB disconnect, so an
+# earlier disturbance measures that phone state, not the receiver's recovery.
 # A --only run is recorded as a SUBSET in the JSON (`only` + `subset` fields and
 # the verdict text) - a subset PASS is never mistakable for a full-matrix PASS.
 
@@ -74,6 +77,7 @@ ADB_SERIAL=""
 OUT=""
 BUDGET_MS="${BUDGET_MS:-5000}"
 EVIDENCE_WAIT_MS="${EVIDENCE_WAIT_MS:-8000}"
+SETTLE_MS="${SETTLE_MS:-12000}"
 READINESS_ONLY=0
 ONLY=""
 ONLY_SEEN=0
@@ -115,6 +119,9 @@ if [[ "${BASH_SOURCE[0]}" == "$0" && -z "$OUT" ]]; then
 fi
 RESULTS_DIR="$(mktemp -d)"
 RESULTS_TSV="${RESULTS_DIR}/results.tsv"
+# One shared connection: a login per probe costs about 0.4 s, and a scenario
+# makes about ten probes inside its 5 s budget.
+SSH_OPTS+=(-o ControlMaster=auto -o "ControlPath=${RESULTS_DIR}/ssh" -o ControlPersist=60)
 : > "${RESULTS_TSV}"
 
 # Hostile-argument neutralization (gate P3): a leading-dash HOST would be read
@@ -138,6 +145,11 @@ BUDGET_MS="$(python3 -c 'import sys; n=int(sys.argv[1]); print(n); sys.exit(not 
 }
 if ! [[ "$EVIDENCE_WAIT_MS" =~ ^[0-9]+$ ]]; then
     echo "refusing hostile EVIDENCE_WAIT_MS value: must be a plain integer" >&2
+    exit 2
+fi
+
+if ! [[ "$SETTLE_MS" =~ ^[0-9]{1,5}$ ]]; then
+    echo "refusing hostile SETTLE_MS value: must be an integer of at most 5 digits" >&2
     exit 2
 fi
 
@@ -166,6 +178,15 @@ if (( ONLY_SEEN )); then
     fi
 fi
 
+# Desktop session on the target: AA_DISPLAY (default :1) and, when set, AA_XAUTHORITY.
+for value in "${AA_DISPLAY:=:1}" "${AA_XAUTHORITY:=}"; do
+    if [[ ! "$value" =~ ^[A-Za-z0-9_:./-]*$ ]]; then
+        echo "refusing AA_DISPLAY/AA_XAUTHORITY: not a plain display or path value" >&2
+        exit 2
+    fi
+done
+REMOTE_X_ENV="export DISPLAY=${AA_DISPLAY};${AA_XAUTHORITY:+ export XAUTHORITY=${AA_XAUTHORITY};}"
+
 shq() { printf '%q' "$1"; }
 
 # Bounded remote command (hung_commands class): 30 s hard ceiling per ssh.
@@ -183,7 +204,7 @@ remote() {
         printf -v limit '%d.%09d' "$(( remaining / 1000000000 ))" "$(( remaining % 1000000000 ))"
     fi
     timeout "$limit" ssh "${SSH_OPTS[@]}" -- "$HOST" \
-        "export DBUS_SESSION_BUS_ADDRESS=\"unix:path=/run/user/\$(id -u)/bus\"; export DISPLAY=:1; $*" || rc=$?
+        "export DBUS_SESSION_BUS_ADDRESS=\"unix:path=/run/user/\$(id -u)/bus\"; ${REMOTE_X_ENV} $*" || rc=$?
     if [[ -n "${STIMULUS_NS:-}" && "${CLEANING:-0}" == 0 && -z "${TERMINAL_NS:-}" ]]; then
         now="$(monotonic_ns)" || { printf timing_error > "$TIMING_FAULT"; return 125; }
         (( now < DEADLINE_NS )) || return 124
@@ -234,11 +255,20 @@ complete_scenario() {
     TERMINAL_NS="$(monotonic_ns)" || { printf timing_error_clock > "$TIMING_FAULT"; return 1; }
 }
 
+# Not part of any scenario's budget: no stimulus has been sent yet. A session
+# that is not projecting is left to the scenario, which records the failure.
+settle_session() {
+    [[ "$1" == malformed_input || "$1" == unknown_phone ]] && return 0
+    wait_projecting "$BUDGET_MS" || return 0
+    sleep "$(printf '%d.%03d' "$((10#$SETTLE_MS / 1000))" "$((10#$SETTLE_MS % 1000))")"
+}
+
 run_scenario() {
     local combined_results="$RESULTS_TSV"
     RESULTS_TSV="${RESULTS_DIR}/scenario.tsv"
     : > "$RESULTS_TSV"
     reset_scenario "$1"
+    settle_session "$1"
     "scenario_$1"
     if (( RECORDED != 1 )); then
         : > "$RESULTS_TSV"
@@ -339,7 +369,7 @@ wait_not_projecting() {
 # backpressure released after the offset can never pass as fresh evidence.
 log_offset() {
     local out size ns
-    out="$(remote "n=\$(python3 -c 'import time; print(time.monotonic_ns())') && s=\$(wc -c < /tmp/aa-wired-receiver.log 2>/dev/null) && echo boundary \$n \$s")" || return 1
+    out="$(remote "n=\$(python3 -c 'import time; print(time.monotonic_ns())') && s=\$(wc -c < /dev/shm/aa-wired-receiver.log 2>/dev/null) && echo boundary \$n \$s")" || return 1
     [[ "$out" =~ ^boundary\ (0|[1-9][0-9]{0,17})\ +(0|[1-9][0-9]{0,17})[[:blank:]]*$ ]] || return 1
     ns="${BASH_REMATCH[1]}" size="${BASH_REMATCH[2]}"
     printf '%s@%s\n' "$size" "$ns"
@@ -369,7 +399,7 @@ fresh_awk_remote() { # ns -> a remote pipeline stage (the ns was validated as di
 
 # Receiver-log content written after the given boundary's byte offset.
 log_since() {
-    remote "tail -c +$(( $(boundary_bytes "$1") + 1 )) /tmp/aa-wired-receiver.log 2>/dev/null" || true
+    remote "tail -c +$(( $(boundary_bytes "$1") + 1 )) /dev/shm/aa-wired-receiver.log 2>/dev/null" || true
 }
 
 # Of that content, the records emitted after the boundary (stamped, fresh).
@@ -393,9 +423,9 @@ receiver_log_audit() {
     # each log's last JSON record so log_complete must be its terminal record.
     for entry in "${RECEIVER_LOGS[@]}"; do entries+=" $(shq "$entry")"; done
     if (( RECEIVER_GENERATION > 0 )); then
-        entries+=" $(shq "gen${RECEIVER_GENERATION}:/tmp/aa-wired-receiver.log")"
+        entries+=" $(shq "gen${RECEIVER_GENERATION}:/dev/shm/aa-wired-receiver.log")"
     fi
-    (( ATTEMPT_LAUNCHED )) && entries+=" $(shq "attempt:/tmp/aa-wired-receiver-attempt.log")"
+    (( ATTEMPT_LAUNCHED )) && entries+=" $(shq "attempt:/dev/shm/aa-wired-receiver-attempt.log")"
     stream="$(remote "for e in ${entries}; do l=\"\${e%%:*}\"; f=\"\${e#*:}\"; echo \"### \$l\"; if [ ! -e \"\$f\" ]; then echo '### missing'; continue; fi; grep -E '\"event\":\"(log_complete|runtime_log_dropped|media_telemetry_dropped)\"' \"\$f\"; [ \$? -le 1 ] || { echo '### unreadable'; continue; }; echo '### last'; grep '^{' \"\$f\" | tail -n 1; done; echo '### end'" 2>/dev/null)" ||
         stream="### unreadable"
     # The trailing end marker proves the listing itself completed.
@@ -414,7 +444,7 @@ stop_receiver_for_audit() {
 
 # The receiver's run-cumulative reconnect-attempt counter ("retries":N).
 retries_total() {
-    remote "grep -o '\"retries\":[0-9]*' /tmp/aa-wired-receiver.log 2>/dev/null | grep -o '[0-9]*' | sort -n | tail -1" || true
+    remote "grep -o '\"retries\":[0-9]*' /dev/shm/aa-wired-receiver.log 2>/dev/null | grep -o '[0-9]*' | sort -n | tail -1" || true
 }
 
 # Per-disturbance retry delta (item 7): the attempts attributed to THIS
@@ -441,8 +471,10 @@ retry_delta() {
 # - a stuck counter is not post-recovery painting (video_sent alone only proves
 # units crossed the channel, not that anything painted).
 painted_frame_probe() {
-    local line
-    line="$(remote "printf 'status\n' > /tmp/aa-disp.in 2>/dev/null && sleep 0.3 && grep '\"event\":\"status\"' /tmp/aa-wired-display.log 2>/dev/null | tail -1" 2>/dev/null)" || return 1
+    # Only the reply to this request counts: a display that is busy reconnecting
+    # answers late, and its previous line would name an older count.
+    local line id="f${EPOCHREALTIME//[!0-9]/}-${RANDOM}"
+    line="$(remote "printf 'status ${id}\n' > /dev/shm/aa-disp.in 2>/dev/null && for n in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do sleep 0.05; grep -m1 '\"event\":\"status\".*\"request\":\"${id}\"}' /dev/shm/aa-wired-display.log 2>/dev/null && exit 0; done; exit 1" 2>/dev/null)" || return 1
     # Parse the whole JSON value, never an integer prefix; compare in Python so
     # unsigned display counters cannot overflow Bash's signed arithmetic.
     python3 -c '
@@ -468,20 +500,35 @@ frames_painted_baseline() {
     painted_frame_probe
 }
 
+# The baseline once more after the disturbance, from the first display that answers.
+frames_rebaseline() {
+    until FRAMES_BASELINE="$(frames_painted_baseline)"; do
+        before_deadline "$DEADLINE_NS" || { FRAMES_BASELINE=""; return 1; }
+        sleep 0.1
+    done
+}
+
 painted_frames_grew() {
     local baseline="${1:-}"
     [[ "$baseline" =~ ^(0|[1-9][0-9]{0,19})$ ]] || return 1
     painted_frame_probe "$baseline" >/dev/null
 }
 
-# Timing can be emitted at final flush after a failed pump; require the
-# current receiver's nonempty post-success audio_chunks record in this window.
+# A sink write names when its sound starts playing, which can still be ahead.
+# Keep only writes that have started since t (string-safe integer compares).
+PLAYED_AWK_PROGRAM='function le(a, b) { return length(a) < length(b) || (length(a) == length(b) && a "" <= b "") } match($0, /"presented_ns":[0-9]+/) { v = substr($0, RSTART + 15, RLENGTH - 15); if (le(t, v) && le(v, now)) print }'
+
+# Sound evidence in this window: one sink write whose sound has started playing,
+# or the periodic pair. Timing can be emitted at final flush after a failed
+# pump, so the pair needs the nonempty post-success audio_chunks record too; it
+# is written every 2 s, which is too coarse for the 5 s budget on its own.
 audio_pumped() {
     local since="${1:-0}" bytes ns fresh
     bytes="$(boundary_bytes "$since")" ns="$(boundary_ns "$since")"
     [[ "$ns" =~ ^[0-9]+$ ]] || return 1
     fresh="$(fresh_awk_remote "$ns")"
-    remote "tail -c +$(( bytes + 1 )) /tmp/aa-wired-receiver.log 2>/dev/null | grep '\"event\":\"media_timing\"' | ${fresh} | grep -q . && tail -c +$(( bytes + 1 )) /tmp/aa-wired-receiver.log 2>/dev/null | grep '\"event\":\"audio_chunks\"' | ${fresh} | grep -q . && echo ok" >/dev/null 2>&1
+    remote "tail -c +$(( bytes + 1 )) /dev/shm/aa-wired-receiver.log 2>/dev/null | grep '\"event\":\"audio_write_completed\"' | ${fresh} | awk -v t=${ns} -v now=\$(python3 -c 'import time; print(time.monotonic_ns())') $(shq "$PLAYED_AWK_PROGRAM") | grep -q . && echo ok" >/dev/null 2>&1 && return 0
+    remote "tail -c +$(( bytes + 1 )) /dev/shm/aa-wired-receiver.log 2>/dev/null | grep '\"event\":\"media_timing\"' | ${fresh} | grep -q . && tail -c +$(( bytes + 1 )) /dev/shm/aa-wired-receiver.log 2>/dev/null | grep '\"event\":\"audio_chunks\"' | ${fresh} | grep -q . && echo ok" >/dev/null 2>&1
 }
 
 # Input delivery evidence: input_forwarded presence alone is not a delivery
@@ -490,13 +537,13 @@ input_ok() {
     local since="${1:-0}" bytes ns
     bytes="$(boundary_bytes "$since")" ns="$(boundary_ns "$since")"
     [[ "$ns" =~ ^[0-9]+$ ]] || return 1
-    remote "tail -c +$(( bytes + 1 )) /tmp/aa-wired-receiver.log 2>/dev/null | grep '\"event\":\"input_forwarded\",\"ok\":\"true\"' | $(fresh_awk_remote "$ns") | grep -q . && echo ok" >/dev/null 2>&1
+    remote "tail -c +$(( bytes + 1 )) /dev/shm/aa-wired-receiver.log 2>/dev/null | grep '\"event\":\"input_forwarded\",\"ok\":\"true\"' | $(fresh_awk_remote "$ns") | grep -q . && echo ok" >/dev/null 2>&1
 }
 
 # Drive one real display key event through the shipped testcontrol seam so the
 # input path produces an observable input_forwarded record.
 stimulate_input() {
-    remote "printf 'key a press\nkey a release\n' > /tmp/aa-disp.in 2>/dev/null" >/dev/null 2>&1 || true
+    remote "printf 'key a press\nkey a release\n' > /dev/shm/aa-disp.in 2>/dev/null" >/dev/null 2>&1 || true
 }
 
 # Observed disturbance in the scenario's log window: the session's own
@@ -509,6 +556,20 @@ dip_observed() {
     # Only records emitted after the boundary (unstamped text never counts).
     window="$(fresh_since "${since}")"
     [[ "$window" == *'"kind":"reconnect"'* ]] && return 0
+    return 1
+}
+
+# The dip can come after the stimulus returns (a phone whose app died is only
+# noticed once it stays silent), while GetState still says projecting. $2 bounds
+# the wait, in ms, inside the scenario budget.
+wait_dip() {
+    dip_observed "$1" && return 0
+    probe_deadline "$2" || return 1
+    local deadline="$PROBE_DEADLINE_NS"
+    while before_deadline "$deadline"; do
+        sleep 0.2
+        dip_observed "$1" && return 0
+    done
     return 1
 }
 
@@ -581,18 +642,24 @@ attempt_startup_port() {
 # input event (stimulated here).
 media_evidence() {
     local since="${1:-0}" frames_baseline="${2:-}"
-    stimulate_input
     probe_deadline "$EVIDENCE_WAIT_MS" || return 1
-    local deadline="$PROBE_DEADLINE_NS"
+    local deadline="$PROBE_DEADLINE_NS" frames=0 audio=0 input=0
     while before_deadline "$deadline"; do
-        if painted_frames_grew "${frames_baseline}" && audio_pumped "${since}" && input_ok "${since}"; then
+        # An event sent before the new session is active is refused, so repeat it.
+        (( input )) || stimulate_input
+        (( frames )) || { painted_frames_grew "${frames_baseline}" && frames=1; }
+        (( audio )) || { audio_pumped "${since}" && audio=1; }
+        (( input )) || { input_ok "${since}" && input=1; }
+        if (( frames && audio && input )); then
             before_deadline "$deadline"; return $?
         fi
-        sleep 0.5
+        sleep 0.2
     done
     return 1
 }
 
+# Live logs stay in the target's RAM: a disk stall there delays log writes by
+# seconds (#90), and a late record blocks the row.
 RECEIVER_PID=""
 CONSUMER_PID=""
 RECEIVER_GENERATION=0
@@ -608,14 +675,14 @@ start_receiver() {
     # Each receiver generation keeps its own log (#90 review): a restart must
     # never erase the previous generation's loss evidence or completion record.
     if (( RECEIVER_GENERATION > 0 )); then
-        local archive="/tmp/aa-wired-receiver.${RUN_TAG}.gen${RECEIVER_GENERATION}.log"
+        local archive="/dev/shm/aa-wired-receiver.${RUN_TAG}.gen${RECEIVER_GENERATION}.log"
         # A failed rename leaves this generation missing in the audit (the
         # next receiver truncates the live log): incomplete, never skipped.
-        remote "mv -f /tmp/aa-wired-receiver.log ${archive} 2>/dev/null; true" >/dev/null 2>&1 || true
+        remote "mv -f /dev/shm/aa-wired-receiver.log ${archive} 2>/dev/null; true" >/dev/null 2>&1 || true
         RECEIVER_LOGS+=("gen${RECEIVER_GENERATION}:${archive}")
     fi
     RECEIVER_GENERATION=$(( RECEIVER_GENERATION + 1 ))
-    RECEIVER_PID="$(remote "nohup $(shq "$RECEIVER") ${args} > /tmp/aa-wired-receiver.log 2>&1 & echo \$!" 2>/dev/null | tr -dc '0-9')"
+    RECEIVER_PID="$(remote "nohup $(shq "$RECEIVER") ${args} > /dev/shm/aa-wired-receiver.log 2>&1 & echo \$!" 2>/dev/null | tr -dc '0-9')"
     [[ -n "${RECEIVER_PID}" ]]
 }
 
@@ -624,7 +691,7 @@ start_consumer() {
     # The display runs with the shipped test-only stdin control channel open on
     # a FIFO (<> keeps the open non-blocking): it is the painted-frames and
     # input-stimulation evidence source for the PASS gates.
-    CONSUMER_PID="$(remote "mkfifo /tmp/aa-disp.in 2>/dev/null || true; nohup $(shq "$DISPLAY") --test-only-autostart --test-only-control-stdin <>/tmp/aa-disp.in > /tmp/aa-wired-display.log 2>&1 & echo \$!" 2>/dev/null | tr -dc '0-9')"
+    CONSUMER_PID="$(remote "mkfifo /dev/shm/aa-disp.in 2>/dev/null || true; nohup $(shq "$DISPLAY") --test-only-autostart --test-only-control-stdin <>/dev/shm/aa-disp.in > /dev/shm/aa-wired-display.log 2>&1 & echo \$!" 2>/dev/null | tr -dc '0-9')"
     [[ -n "${CONSUMER_PID}" ]]
 }
 
@@ -639,6 +706,16 @@ proc_alive() {
 # that failed or reported anything else is NOT death evidence (fail closed).
 proc_state() {
     remote "kill -0 $1 2>/dev/null && echo alive || echo gone" 2>/dev/null | tr -dc 'a-z'
+}
+
+# Waits up to 3 s for the tracked child to be observed gone.
+wait_gone() {
+    local tries
+    for (( tries = 0; tries < 30; tries++ )); do
+        [[ "$(proc_state "$1")" == "gone" ]] && return 0
+        sleep 0.1
+    done
+    return 1
 }
 
 scenario_selected() {
@@ -673,12 +750,12 @@ drive_admission_attempt() {
     ATTEMPT_RC=0
     ATTEMPT_LAUNCHED=1 SCENARIO_ATTEMPT=1
     # A stale attempt log from an earlier run must never be audited as this one.
-    remote "rm -f /tmp/aa-wired-receiver-attempt.log; true" >/dev/null 2>&1 || true
-    remote "$(shq "$RECEIVER") ${args} --no-bus --duration-ms 3000 --video-socket /tmp/aa-attempt-video.sock --input-socket /tmp/aa-attempt-input.sock > /tmp/aa-wired-receiver-attempt.log 2>&1" >/dev/null 2>&1 || ATTEMPT_RC=$?
+    remote "rm -f /dev/shm/aa-wired-receiver-attempt.log; true" >/dev/null 2>&1 || true
+    remote "$(shq "$RECEIVER") ${args} --no-bus --duration-ms 3000 --video-socket /dev/shm/aa-attempt-video.sock --input-socket /dev/shm/aa-attempt-input.sock > /dev/shm/aa-wired-receiver-attempt.log 2>&1" >/dev/null 2>&1 || ATTEMPT_RC=$?
 }
 
 attempt_window() {
-    remote "tail -c +1 /tmp/aa-wired-receiver-attempt.log 2>/dev/null" || true
+    remote "tail -c +1 /dev/shm/aa-wired-receiver-attempt.log 2>/dev/null" || true
 }
 
 # The intended stimulus device: the approved phone selected through the same
@@ -706,6 +783,12 @@ adb_stimulus() {
     local serial="$1"
     shift
     remote "adb -s $(shq "$serial") $*"
+}
+
+# The phone's own word that its screen is off. Not mWakefulness: while Android
+# Auto projects, that stays Awake for the car's display.
+phone_screen_off() {
+    [[ "$(adb_stimulus "$1" "shell dumpsys window policy" 2>/dev/null)" == *"screenState=SCREEN_STATE_OFF"* ]]
 }
 
 # The intended device's attribution label: the first phone_id the receiver
@@ -760,9 +843,8 @@ scenario_receiver_restart() {
     arm_scenario || { record receiver_restart FAILED "" "" "" timing_error_clock; return; }
     remote "kill ${RECEIVER_PID} 2>/dev/null || true" >/dev/null 2>&1 ||
         { record receiver_restart FAILED "" "" "" stimulus_failed; return; }
-    sleep 1
     # The receiver's process death is the observed state dip (gate P2).
-    if [[ "$(proc_state "${RECEIVER_PID}")" != "gone" ]]; then
+    if ! wait_gone "${RECEIVER_PID}"; then
         record receiver_restart FAILED "" "" "dip_unobserved" "receiver_did_not_stop"
         return
     fi
@@ -771,17 +853,21 @@ scenario_receiver_restart() {
     restart_ns="$(target_now_ns)" ||
         { record receiver_restart FAILED "" "" "" media_boundary_unavailable; return; }
     start_receiver || { record receiver_restart FAILED "" "" "" "restart_failed"; return; }
+    # The display keeps its counter, and playback went on until the kill. Only
+    # pictures after the old session has ended may count.
+    frames_rebaseline ||
+        { record receiver_restart FAILED "" "" "" frames_baseline_unavailable; return; }
     # From here every log record this row reads comes from the restarted
     # generation (the dip was observed by PID): only it can taint the row.
     SCENARIO_GEN_LO="$RECEIVER_GENERATION"
-    # start_receiver launches with `> /tmp/aa-wired-receiver.log` (truncate):
+    # start_receiver launches with `> /dev/shm/aa-wired-receiver.log` (truncate):
     # the pre-restart offset points past EOF in the fresh log and would miss
     # genuine post-recovery media. The evidence window is the fresh log from
     # byte 0 (N4) and the retry baseline restarts with it (item 7); only
     # records emitted after the relaunch count (#90 review 4).
     offset="0@${restart_ns}"
     if wait_projecting "${BUDGET_MS}"; then
-        if ! remote "grep -q '\"event\":\"active\"' /tmp/aa-wired-receiver.log 2>/dev/null && echo ok" >/dev/null 2>&1; then
+        if ! remote "grep -q '\"event\":\"active\"' /dev/shm/aa-wired-receiver.log 2>/dev/null && echo ok" >/dev/null 2>&1; then
             record receiver_restart FAILED "${recovery}" "$(retry_delta "${retries_before}")" "session_active_not_observed" "no_active_event"
             return
         fi
@@ -808,9 +894,8 @@ scenario_consumer_restart() {
     arm_scenario || { record consumer_restart FAILED "" "" "" timing_error_clock; return; }
     remote "kill ${CONSUMER_PID} 2>/dev/null || true" >/dev/null 2>&1 ||
         { record consumer_restart FAILED "" "" "" stimulus_failed; return; }
-    sleep 1
     # The consumer's process death is the observed state dip (gate P2).
-    if [[ "$(proc_state "${CONSUMER_PID}")" != "gone" ]]; then
+    if ! wait_gone "${CONSUMER_PID}"; then
         record consumer_restart FAILED "" "" "dip_unobserved" "display_did_not_stop"
         return
     fi
@@ -820,7 +905,7 @@ scenario_consumer_restart() {
         { record consumer_restart FAILED "" "" "" media_boundary_unavailable; return; }
     # The restarted display owns a new counter: require an observed baseline
     # again, not a fabricated zero or the previous process's counter.
-    FRAMES_BASELINE="$(frames_painted_baseline)" ||
+    frames_rebaseline ||
         { record consumer_restart FAILED "" "" "" frames_baseline_unavailable; return; }
     if wait_projecting "${BUDGET_MS}"; then
         if media_evidence "${media_offset}" "${FRAMES_BASELINE}"; then
@@ -849,13 +934,18 @@ scenario_usb_unplug_replug() {
         return
     fi
     sleep 1
-    if ! remote "sudo -n sh -c 'echo -n ${PORT_Q} > /sys/bus/usb/drivers/usb/bind'" >/dev/null 2>&1; then
+    # The receiver's own USB reset can bring the device back before this bind,
+    # which then fails although the port is bound.
+    if ! remote "sudo -n sh -c 'echo -n ${PORT_Q} > /sys/bus/usb/drivers/usb/bind' || for n in 1 2 3 4 5 6 7 8 9 10; do test -e /sys/bus/usb/devices/${PORT_Q}/driver && exit 0; sleep 0.1; done; test -e /sys/bus/usb/devices/${PORT_Q}/driver" >/dev/null 2>&1; then
         record usb_unplug_replug FAILED "" "" "" "sysfs_bind_requires_passwordless_sudo"
         return
     fi
     UNBOUND_PORT=""
     media_offset="$(log_offset)" ||
         { record usb_unplug_replug FAILED "" "" "" media_boundary_unavailable; return; }
+    # Playback went on until the unbind, a second ago: count from here.
+    frames_rebaseline ||
+        { record usb_unplug_replug FAILED "" "" "" frames_baseline_unavailable; return; }
     if wait_projecting "${BUDGET_MS}"; then
         if ! dip_observed "${offset}"; then
             record usb_unplug_replug BLOCKED "${recovery}" "$(retry_delta "${retries_before}")" "dip_unobserved" "no_state_or_flow_dip_observed"
@@ -885,16 +975,33 @@ scenario_phone_lock_unlock() {
     arm_scenario || { record phone_lock_unlock FAILED "" "" "" timing_error_clock; return; }
     adb_stimulus "${serial}" "shell input keyevent 26" >/dev/null 2>&1 ||
         { record phone_lock_unlock FAILED "" "" "" "stimulus_failed"; return; }
-    sleep 2
+    # The screen being off is the disturbance: the session itself should survive
+    # it, so the phone's own state is what proves the stimulus landed.
+    local asleep=0 tries
+    for (( tries = 0; tries < 10; tries++ )); do
+        phone_screen_off "${serial}" && { asleep=1; break; }
+        sleep 0.1
+    done
+    sleep 1
     adb_stimulus "${serial}" "shell input keyevent 224" >/dev/null 2>&1 ||
         { record phone_lock_unlock FAILED "" "" "" "stimulus_failed"; return; }
     adb_stimulus "${serial}" "shell input swipe 540 1600 540 400" >/dev/null 2>&1 ||
         { record phone_lock_unlock FAILED "" "" "" "stimulus_failed"; return; }
     media_offset="$(log_offset)" ||
         { record phone_lock_unlock FAILED "" "" "" media_boundary_unavailable; return; }
+    # Pictures painted before or during the lock say nothing about the unlock.
+    frames_rebaseline ||
+        { record phone_lock_unlock FAILED "" "" "" frames_baseline_unavailable; return; }
     if wait_projecting "${BUDGET_MS}"; then
         if ! dip_observed "${offset}"; then
-            record phone_lock_unlock BLOCKED "${recovery}" "$(retry_delta "${retries_before}")" "dip_unobserved" "no_state_or_flow_dip_observed"
+            if (( ! asleep )); then
+                record phone_lock_unlock BLOCKED "${recovery}" "$(retry_delta "${retries_before}")" "dip_unobserved" "no_state_or_flow_dip_observed"
+            elif media_evidence "${media_offset}" "${FRAMES_BASELINE}"; then
+                complete_scenario || true
+                record phone_lock_unlock PASS "" "$(retry_delta "${retries_before}")" "phone_slept+frames+pump+input" "projection_continued"
+            else
+                record phone_lock_unlock FAILED "${recovery}" "$(retry_delta "${retries_before}")" "phone_slept+media_unobserved" "no_media_evidence_after_recovery"
+            fi
             return
         fi
         if ! dip_attributed "${offset}" "${label}"; then
@@ -925,10 +1032,8 @@ scenario_phone_aa_restart() {
     arm_scenario || { record phone_aa_restart FAILED "" "" "" timing_error_clock; return; }
     adb_stimulus "${serial}" "shell am force-stop com.google.android.projection.gearhead" >/dev/null 2>&1 ||
         { record phone_aa_restart FAILED "" "" "" "stimulus_failed"; return; }
-    media_offset="$(log_offset)" ||
-        { record phone_aa_restart FAILED "" "" "" media_boundary_unavailable; return; }
     if wait_projecting "${BUDGET_MS}"; then
-        if ! dip_observed "${offset}"; then
+        if ! wait_dip "${offset}" 4000; then
             record phone_aa_restart BLOCKED "${recovery}" "$(retry_delta "${retries_before}")" "dip_unobserved" "no_state_or_flow_dip_observed"
             return
         fi
@@ -936,6 +1041,12 @@ scenario_phone_aa_restart() {
             record phone_aa_restart FAILED "${recovery}" "$(retry_delta "${retries_before}")" "dip_unattributed" "dip_not_attributed_to_intended_device"
             return
         fi
+        # Only media after the dip counts: until then the old session's last
+        # pictures and sound may still be playing out.
+        media_offset="$(log_offset)" ||
+            { record phone_aa_restart FAILED "" "" "" media_boundary_unavailable; return; }
+        frames_rebaseline ||
+            { record phone_aa_restart FAILED "" "" "" frames_baseline_unavailable; return; }
         if media_evidence "${media_offset}" "${FRAMES_BASELINE}"; then
             complete_scenario || true
             record phone_aa_restart PASS "" "$(retry_delta "${retries_before}")" "dip+frames+pump+input" "recovered_after_aa_restart"
@@ -1116,7 +1227,7 @@ fi
 phone_id="$(remote "cat /sys/bus/usb/devices/${PORT_Q}/idVendor 2>/dev/null | tr -d '\n'; echo -n ':'; cat /sys/bus/usb/devices/${PORT_Q}/idProduct 2>/dev/null | tr -d '\n'" || true)"
 display_status="$(remote "for c in /sys/class/drm/card*-DP-1/status /sys/class/drm/card*-HDMI-A-1/status; do [ -f \"\$c\" ] && cat \"\$c\"; done" || true)"
 adb_status="$(remote "command -v adb >/dev/null 2>&1 && adb devices 2>/dev/null | awk 'NR>1 && \$2==\"device\"{n++} END{print (n?n:0)}' || echo none" || true)"
-policy="$(remote "test -f /etc/udev/rules.d/70-android-auto-receiver.rules && echo installed || echo absent" || true)"
+policy="$(remote "{ test -f /etc/udev/rules.d/70-android-auto-receiver.rules || test -f /usr/lib/udev/rules.d/70-android-auto-receiver.rules; } && echo installed || echo absent" || true)"
 
 echo "readiness: phone_id='$phone_id' policy='$policy'" >&2
 echo "readiness: display='$display_status' adb='$adb_status'" >&2

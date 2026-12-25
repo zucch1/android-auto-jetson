@@ -77,7 +77,15 @@ fi
 # remote session must also carry XAUTHORITY pointing at the authority cookie
 # of the target X server (the owning session's cookie file), or the display
 # consumer is refused with an X authentication failure. Set both together.
-REMOTE_SESSION_ENV='export XDG_RUNTIME_DIR=/run/user/$(id -u); export DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$(id -u)/bus; export DISPLAY=:1;'
+# Desktop session on the target: AA_DISPLAY (default :1) and, when set, AA_XAUTHORITY.
+for value in "${AA_DISPLAY:=:1}" "${AA_XAUTHORITY:=}"; do
+    if [[ ! "$value" =~ ^[A-Za-z0-9_:./-]*$ ]]; then
+        echo "refusing AA_DISPLAY/AA_XAUTHORITY: not a plain display or path value" >&2
+        exit 2
+    fi
+done
+REMOTE_X_ENV="export DISPLAY=${AA_DISPLAY};${AA_XAUTHORITY:+ export XAUTHORITY=${AA_XAUTHORITY};}"
+REMOTE_SESSION_ENV='export XDG_RUNTIME_DIR=/run/user/$(id -u); export DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$(id -u)/bus; '"${REMOTE_X_ENV}"
 
 # Shell-quote one caller-supplied value before it enters a remote command
 # string: remote() runs that string through the TARGET shell, so a
@@ -153,7 +161,7 @@ phone_id="$(remote "cat /sys/bus/usb/devices/${PORT_Q}/idVendor 2>/dev/null | tr
 # DRM connector status tokens only (no card name): one word per connector.
 display_status="$(remote "for c in /sys/class/drm/card*-DP-1/status /sys/class/drm/card*-HDMI-A-1/status; do [ -f \"\$c\" ] && cat \"\$c\"; done" || true)"
 audio_sink="$(remote "command -v pactl >/dev/null 2>&1 && pactl list short sinks 2>/dev/null | head -1 || (command -v pw-cli >/dev/null 2>&1 && pw-cli ls Device 2>/dev/null | head -1)" || true)"
-policy="$(remote "test -f /etc/udev/rules.d/70-android-auto-receiver.rules && echo installed || echo absent" || true)"
+policy="$(remote "{ test -f /etc/udev/rules.d/70-android-auto-receiver.rules || test -f /usr/lib/udev/rules.d/70-android-auto-receiver.rules; } && echo installed || echo absent" || true)"
 
 echo "readiness: phone_id='$phone_id' policy='$policy'" >&2
 echo "readiness: display='$display_status'" >&2

@@ -924,6 +924,7 @@ int display_main(int argc, char** argv) {
         widget.set_status(DisplayState::unavailable);
         widget.set_error({});
     };
+    bool attach_attempted = false;
     const auto poll_receiver = [&] {
         const bool client_disconnected = client && client->disconnected();
         if (client_disconnected) {
@@ -970,6 +971,7 @@ int display_main(int argc, char** argv) {
             errors->report("attach", connected.error().code());
             return;
         }
+        attach_attempted = true;
         auto candidate = std::make_unique<ControlBusClient>(std::move(connected.value()));
         aa::display::DisplayController::Deps deps{*candidate, factory, widget};
         auto attached = test_autostart
@@ -1077,10 +1079,13 @@ int display_main(int argc, char** argv) {
     QTimer receiver_timer;
     receiver_timer.setTimerType(Qt::PreciseTimer);
     receiver_timer.setSingleShot(true);
-    receiver_timer.setInterval(std::chrono::seconds{1});
+    receiver_timer.setInterval(std::chrono::milliseconds{250});
     QObject::connect(&receiver_timer, &QTimer::timeout, [&] {
+        attach_attempted = false;
         poll_receiver();
-        receiver_timer.start();
+        // Find a new receiver quickly, but give a refused attach a second.
+        receiver_timer.start(attach_attempted && !controller ? std::chrono::seconds{1}
+                                                             : std::chrono::milliseconds{250});
     });
     ControlWiring controls{controller, video_path, widget, *errors, diagnostics, reset_video_projection, accepting_work};
     widget.set_projection_control(&controls);
