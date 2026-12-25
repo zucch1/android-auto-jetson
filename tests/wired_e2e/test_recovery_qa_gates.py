@@ -377,6 +377,17 @@ class RecoveryQaGates(unittest.TestCase):
         self.assertEqual(doc["scenarios"][0]["status"], "FAILED")
         self.assertEqual(doc["scenarios"][0]["detail"], "recovery_exceeded_budget")
 
+    @staticmethod
+    def limit_ms(scenario: str) -> int:
+        """5 s, or 10 s for the restarts (owner decision, 2026-12-25)."""
+        return 10000 if scenario in ("receiver_restart", "consumer_restart", "phone_aa_restart") else 5000
+
+    def test_restart_budget_cannot_be_enlarged(self) -> None:
+        for budget in ("x", "0", "10001", "18446744073709551617", "1;reboot"):
+            with self.subTest(budget=budget):
+                code, doc = self.run_qa(["--readiness-only"], RESTART_BUDGET_MS=budget)
+                self.assertEqual((code, doc), (2, {}), self.last_stderr)
+
     def test_contract_budget_cannot_be_enlarged(self):
         for budget in ("0", "5001", "8000", "18446744073709551617"):
             for cli in (False, True):
@@ -549,8 +560,8 @@ class RecoveryQaGates(unittest.TestCase):
     # #90 review 4 P2: lag in a log a row never used cannot turn that row's
     # confirmed deadline failure into BLOCKED.
     def test_lag_in_another_generation_keeps_a_confirmed_budget_miss(self) -> None:
-        miss = self.passing_env() | {"FAKE_CLOCK": "1", "FAKE_MEDIA_DELAY": "5.1",
-                                     "EVIDENCE_WAIT_MS": "8000"}
+        miss = self.passing_env() | {"FAKE_CLOCK": "1", "FAKE_MEDIA_DELAY": "10.1",
+                                     "EVIDENCE_WAIT_MS": "12000"}
         # The lag is only in the separate admission attempt's log, which the
         # consumer_restart row never read.
         code, doc = self.run_qa(["--only", "consumer_restart,unknown_phone"], **miss,
@@ -563,7 +574,7 @@ class RecoveryQaGates(unittest.TestCase):
     # #90 review 4 P2: a deadline decided by a D-Bus observation (the session
     # never returned to projecting) is a confirmed miss; log lag cannot excuse it.
     def test_dbus_observed_deadline_miss_survives_log_lag(self) -> None:
-        code, doc = self.run_qa(["--only", "consumer_restart"], FAKE_POST_STATE_DELAY="6",
+        code, doc = self.run_qa(["--only", "consumer_restart"], FAKE_POST_STATE_DELAY="11",
                                 FAKE_FRAMES_BASE="5", FAKE_FRAMES_STEP="2",
                                 FAKE_LOG_AUDIT=self.audit(max_delivery_lag_ms=900))
         self.assertEqual(code, 1, doc)
@@ -608,8 +619,8 @@ class RecoveryQaGates(unittest.TestCase):
         # receiver's log was delivered late (its evidence may have been on time)...
         # (#90 review 4: a miss decided by the log-timed media evidence; a
         # D-Bus-observed miss is confirmed, see the test below.)
-        miss = self.passing_env() | {"FAKE_CLOCK": "1", "FAKE_MEDIA_DELAY": "5.1",
-                                     "EVIDENCE_WAIT_MS": "8000"}
+        miss = self.passing_env() | {"FAKE_CLOCK": "1", "FAKE_MEDIA_DELAY": "10.1",
+                                     "EVIDENCE_WAIT_MS": "12000"}
         code, doc = self.run_qa(["--only", "consumer_restart"], **miss,
                                 FAKE_LOG_AUDIT=self.audit(max_delivery_lag_ms=900))
         self.assertEqual(code, 3, doc)
@@ -663,7 +674,7 @@ class RecoveryQaGates(unittest.TestCase):
                 # Given: a valid boundary result arrives too late.
                 env = self.passing_env() | {
                     "FAKE_CLOCK": "1", "FAKE_REAL_LOG": "1", "FAKE_BOUNDARY_PHASE": "post",
-                    "FAKE_BOUNDARY_OUTPUT": "0", "FAKE_BOUNDARY_DELAY": "5"}
+                    "FAKE_BOUNDARY_OUTPUT": "0", "FAKE_BOUNDARY_DELAY": str(self.limit_ms(scenario) // 1000)}
                 # When: the real bounded remote wrapper observes completion.
                 code, doc = self.run_qa(["--only", scenario], **env)
                 # Then: no new probe budget or recovery receipt can authorize PASS.
@@ -672,14 +683,15 @@ class RecoveryQaGates(unittest.TestCase):
 
     def test_terminal_boundary_all_scenarios(self):
         for scenario in self.recovery_scenarios:
-            for boundary in (4999, 5000, 5001):
+            limit = self.limit_ms(scenario)
+            for boundary in (limit - 1, limit, limit + 1):
                 with self.subTest(scenario=scenario, boundary=boundary):
                     env = self.passing_env() | {"FAKE_CLOCK": "1", "FAKE_FREEZE_SLEEP": "1",
                                                 "FAKE_TERMINAL_MS": str(boundary)}
                     code, doc = self.run_qa(["--only", scenario], **env)
                     row = doc["scenarios"][0]
                     self.assertEqual(row["recovery_ms"], boundary, doc)
-                    if boundary < 5000:
+                    if boundary < limit:
                         self.assertEqual(code, 0, doc)
                         self.assertEqual(row["status"], "PASS")
                     else:
@@ -690,12 +702,12 @@ class RecoveryQaGates(unittest.TestCase):
                            "keyevent 26", "am force-stop", "--no-bus --duration-ms")
         for scenario, token in zip(self.recovery_scenarios, stimulus_tokens, strict=True):
             with self.subTest(scenario=scenario):
-                env = self.passing_env() | {"FAKE_CLOCK": "1", "FAKE_FIRST_DELAY": "5"}
+                env = self.passing_env() | {"FAKE_CLOCK": "1", "FAKE_FIRST_DELAY": str(self.limit_ms(scenario) // 1000)}
                 code, doc = self.run_qa(["--only", scenario], **env)
                 self.assertIn(token, self.last_calls)
                 self.assert_budget_failure(code, doc)
                 self.assertIsNone(doc["scenarios"][0]["recovery_ms"])
-                self.assertGreaterEqual(doc["scenarios"][0]["elapsed_ms"], 5000)
+                self.assertGreaterEqual(doc["scenarios"][0]["elapsed_ms"], self.limit_ms(scenario))
                 if scenario == "usb_unplug_replug":
                     self.assertIn("drivers/usb/bind", self.last_calls)
 
@@ -704,7 +716,7 @@ class RecoveryQaGates(unittest.TestCase):
     # budget. Their verdict is a FAILURE either way, so runner speed cannot
     # turn them green.
     def test_real_late_media_reproduction(self):
-        env = self.passing_env() | {"FAKE_MEDIA_DELAY": "5.2", "FAKE_CLOCK": "0"}
+        env = self.passing_env() | {"FAKE_MEDIA_DELAY": "5.2", "FAKE_CLOCK": "0", "RESTART_BUDGET_MS": "5000"}
         code, doc = self.run_qa(["--only", "consumer_restart"], **env)
         self.assert_budget_failure(code, doc)
         self.assertIsNone(doc["scenarios"][0]["recovery_ms"])
@@ -723,16 +735,16 @@ class RecoveryQaGates(unittest.TestCase):
         self.assert_budget_failure(code, doc)
 
     def test_cumulative_probe_time(self):
-        env = self.passing_env() | {"FAKE_CLOCK": "1", "FAKE_COMMAND_DELAY": "0.8",
-                                    "EVIDENCE_WAIT_MS": "8000"}
+        env = self.passing_env() | {"FAKE_CLOCK": "1", "FAKE_COMMAND_DELAY": "1.6",
+                                    "EVIDENCE_WAIT_MS": "12000"}
         code, doc = self.run_qa(["--only", "consumer_restart"], **env)
         self.assert_budget_failure(code, doc)
         self.assertGreater(len(self.last_outcomes), 5)
         self.assertIsNone(doc["scenarios"][0]["recovery_ms"])
 
     def test_oversized_evidence_window_cannot_extend_deadline(self):
-        env = self.passing_env() | {"FAKE_CLOCK": "1", "FAKE_MEDIA_DELAY": "5.1",
-                                    "EVIDENCE_WAIT_MS": "8000"}
+        env = self.passing_env() | {"FAKE_CLOCK": "1", "FAKE_MEDIA_DELAY": "10.1",
+                                    "EVIDENCE_WAIT_MS": "12000"}
         code, doc = self.run_qa(["--only", "consumer_restart"], **env)
         self.assert_budget_failure(code, doc)
 
@@ -745,7 +757,7 @@ class RecoveryQaGates(unittest.TestCase):
             "malformed_terminal": 'TERMINAL_NS=broken; TERMINAL_SCENARIO=consumer_restart',
             "malformed_origin": 'STIMULUS_NS=broken',
             "malformed_deadline": 'DEADLINE_NS=broken',
-            "extended_deadline": 'DEADLINE_NS=9000000000',
+            "extended_deadline": 'DEADLINE_NS=14000000000',
             "clock_failure": 'monotonic_ns() { return 1; }',
         }
         with tempfile.TemporaryDirectory() as directory:
@@ -755,7 +767,7 @@ class RecoveryQaGates(unittest.TestCase):
                     command = ('set -euo pipefail; set --; source "$SCRIPT"; '
                                'RESULTS_TSV="$PRIVATE_RESULTS"; TIMING_FAULT="$PRIVATE_FAULT"; '
                                'reset_scenario consumer_restart; STIMULUS_NS=1000000000; '
-                               'DEADLINE_NS=6000000000; ' + mutation + '; '
+                               'DEADLINE_NS=11000000000; ' + mutation + '; '
                                'record consumer_restart PASS "" "" full candidate; '
                                'write_result FAILED test')
                     env = dict(os.environ, SCRIPT=str(self.script), OUT=str(root / "result.json"),
@@ -771,12 +783,12 @@ class RecoveryQaGates(unittest.TestCase):
 
     def test_partial_evidence_expiry_has_no_recovery_time(self):
         env = self.passing_env() | {"FAKE_CLOCK": "1", "FAKE_INPUT_OK": "0",
-                                    "EVIDENCE_WAIT_MS": "8000"}
+                                    "EVIDENCE_WAIT_MS": "12000"}
         code, doc = self.run_qa(["--only", "consumer_restart"], **env)
         self.assert_budget_failure(code, doc)
         row = doc["scenarios"][0]
         self.assertIsNone(row["recovery_ms"])
-        self.assertGreaterEqual(row["elapsed_ms"], 5000)
+        self.assertGreaterEqual(row["elapsed_ms"], 10000)
         self.assertIn('"event":"input_forwarded","ok":"true"', self.last_calls)
 
     def test_pre_stimulus_blocking_has_no_clock_claim(self):
@@ -1099,7 +1111,7 @@ class RecoveryQaGates(unittest.TestCase):
     #      retries are the per-disturbance delta, not the cumulative maximum ----
     def test_recovery_budget_miss_is_failed(self):
         code, doc = self.run_qa(["--only", "consumer_restart"],
-                                FAKE_POST_STATE_DELAY="1.6", BUDGET_MS="1500",
+                                FAKE_POST_STATE_DELAY="1.6", RESTART_BUDGET_MS="1500",
                                 FAKE_FRAMES_BASE="5", FAKE_FRAMES_STEP="2",
                                 FAKE_MEDIA_TIMING="1", FAKE_INPUT_OK="1")
         self.assertEqual(code, 1, doc)
@@ -1222,7 +1234,7 @@ class RecoveryQaGates(unittest.TestCase):
     def test_baseline_failure_after_consumer_reset_writes_receipt(self) -> None:
         # Given: pre-disturbance status works but the new consumer never answers.
         env = self.passing_env() | {"FAKE_CLOCK": "1", "FAKE_POST_STATUS": "", "FAKE_POST_RC": "1",
-                                    "BUDGET_MS": "1000"}
+                                    "RESTART_BUDGET_MS": "1000"}
         # When: restart the consumer.
         code, doc = self.run_qa(["--only", "consumer_restart"], **env)
         # Then: caught command substitution failure still reaches JSON finalization.
@@ -1506,7 +1518,9 @@ class RecoveryQaGates(unittest.TestCase):
         code, doc = self.run_qa(["--readiness-only"])
         self.assertEqual(code, 0, doc)
         self.assertIn("ENFORCED", doc["budget_note"])
-        self.assertIn("5000", doc["budget_note"])
+        self.assertEqual((doc["budget_ms"], doc["restart_budget_ms"]), (5000, 10000))
+        self.assertIn("< 5000 ms (receiver_restart, consumer_restart and phone_aa_restart: < 10000 ms)",
+                      doc["budget_note"])
         self.assertIn("FAILED", doc["budget_note"])
 
     def test_display_started_with_real_test_control_flag(self):

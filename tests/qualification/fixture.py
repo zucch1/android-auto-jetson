@@ -93,6 +93,7 @@ def make_package(root: Path, version: int = 2) -> Path:
     recovery: dict[str, JSON] = {
         'task': '31. Implement wired reconnect and recovery matrix', 'phase': 'B (live device)',
         'port': '1-2.1', 'status': 'PASS', 'blocked_on': '', 'budget_ms': 5000,
+        'restart_budget_ms': 10000,
         'only': None, 'subset': False, 'scenarios': scenarios,
     }
     write(root / 'projection.json', projection)

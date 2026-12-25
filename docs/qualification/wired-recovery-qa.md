@@ -91,8 +91,11 @@ receiver's `stopping` record gives the longest wait for a ping answer in the
 run as `slowest_ping_ms` (`-1`: none was answered); compare it with 1500 ms.
 
 The harness exits non-zero with a `BLOCKED` or `FAILED` result (`blocked_on`)
-whenever a prerequisite is unmet or a scenario does not recover within the wired
-`BUDGET_MS` (default 5000 ms). Exit 0 requires the disturbance itself to have
+whenever a prerequisite is unmet or a scenario does not recover within its limit:
+`BUDGET_MS` (default 5000 ms), or `RESTART_BUDGET_MS` (default 10000 ms) for
+`receiver_restart`, `consumer_restart` and `phone_aa_restart`. The owner set the
+longer limit on 2026-12-25: these three recover, but the phone needs most of the
+time to re-enumerate and start Android Auto. Exit 0 requires the disturbance itself to have
 been OBSERVED (a state/flow dip - a stimulus that disturbs nothing records
 `BLOCKED`, never `PASS`), the D-Bus projection contract to be re-observed after
 it, AND real media delivery evidence after each recovery (see Observables).
@@ -108,8 +111,9 @@ normal operation.
   conjuncts below. Rejection requires exit 3 plus retrieved, validated second-
   attempt attribution/port and no `ready`/`active`. Remote timestamps cannot
   backdate observation. All six executable scenarios share one absolute
-  deadline: integer nanoseconds must satisfy `0 <= elapsed < budget_ms * 1000000`.
-  Exactly 5000 ms FAILS; environment/CLI budgets must be in `1..5000`.
+  deadline: integer nanoseconds must satisfy `0 <= elapsed < limit * 1000000`, with
+  `budget_ms` or, for the three restarts, `restart_budget_ms` as the limit. Exactly
+  the limit FAILS; `BUDGET_MS` must be in `1..5000`, `RESTART_BUDGET_MS` in `1..10000`.
 - `elapsed_ms`: elapsed scenario observation time, including partial evidence;
   `recovery_ms` stays null without complete terminal evidence. Complete-but-late
   evidence has numeric `recovery_ms` but is FAILED `recovery_exceeded_budget`.

@@ -17,8 +17,9 @@
 # Fail-closed by construction: every ssh runs under `timeout`; a missing
 # prerequisite writes a BLOCKED result and exits non-zero; exit 0 requires every
 # selected scenario to OBSERVE its evidence (state/flow dip, real rejection,
-# painted frames, a successful audio pump, "ok":"true" input) inside the wired
-# 5 s budget. A green smoke without observed evidence is never a pass - a
+# painted frames, a successful audio pump, "ok":"true" input) inside its budget:
+# 5 s, or 10 s for the three restarts (owner decision, 2026-12-25), where most of
+# the time is the phone re-enumerating and starting Android Auto. A green smoke without observed evidence is never a pass - a
 # GetState=projecting string alone is NON-PASS by gate (P2-G).
 #
 # Scenarios:
@@ -49,7 +50,8 @@
 #       --out "$CAPTURE_DIR/task-31-wired-recovery.json"
 #
 # Environment overrides: HOST (jetson.local), PORT (1-2.1), BUDGET_MS (5000),
-# EVIDENCE_WAIT_MS (8000, per-scenario media/rejection evidence window; the
+# RESTART_BUDGET_MS (10000; receiver_restart, consumer_restart, phone_aa_restart),
+# EVIDENCE_WAIT_MS (10000, per-scenario media/rejection evidence window; the
 # gate-test seam, kept env-only so the CLI contract stays stable).
 # SETTLE_MS (12000): undisturbed projection before each scenario. For about 10 s
 # after entering accessory mode Android ignores a brief USB disconnect, so an
@@ -76,7 +78,8 @@ STORE=""
 ADB_SERIAL=""
 OUT=""
 BUDGET_MS="${BUDGET_MS:-5000}"
-EVIDENCE_WAIT_MS="${EVIDENCE_WAIT_MS:-8000}"
+RESTART_BUDGET_MS="${RESTART_BUDGET_MS:-10000}"
+EVIDENCE_WAIT_MS="${EVIDENCE_WAIT_MS:-10000}"
 SETTLE_MS="${SETTLE_MS:-12000}"
 READINESS_ONLY=0
 ONLY=""
@@ -120,7 +123,7 @@ fi
 RESULTS_DIR="$(mktemp -d)"
 RESULTS_TSV="${RESULTS_DIR}/results.tsv"
 # One shared connection: a login per probe costs about 0.4 s, and a scenario
-# makes about ten probes inside its 5 s budget.
+# makes about ten probes inside its budget.
 SSH_OPTS+=(-o ControlMaster=auto -o "ControlPath=${RESULTS_DIR}/ssh" -o ControlPersist=60)
 : > "${RESULTS_TSV}"
 
@@ -134,15 +137,18 @@ if [[ "$HOST" == -* ]]; then
     echo "refusing hostile --host value (leading dash): must not be an ssh option" >&2
     exit 2
 fi
-if ! [[ "$BUDGET_MS" =~ ^[0-9]+$ ]]; then
-    echo "refusing hostile --budget-ms value: must be a plain integer" >&2
-    exit 2
-fi
-contract_budget_ms=5000
-BUDGET_MS="$(python3 -c 'import sys; n=int(sys.argv[1]); print(n); sys.exit(not 1 <= n <= int(sys.argv[2]))' "$BUDGET_MS" "$contract_budget_ms")" || {
-    echo 'refusing --budget-ms/BUDGET_MS: contract requires 1..5000' >&2
-    exit 2
-}
+for budget in BUDGET_MS:5000 RESTART_BUDGET_MS:10000; do
+    budget_name="${budget%:*}"
+    if ! [[ "${!budget_name}" =~ ^[0-9]+$ ]]; then
+        echo "refusing hostile ${budget_name} value: must be a plain integer" >&2
+        exit 2
+    fi
+    printf -v "$budget_name" '%s' "$(python3 -c 'import sys; n=int(sys.argv[1]); print(n if 1 <= n <= int(sys.argv[2]) else "")' "${!budget_name}" "${budget#*:}")"
+    if [[ -z "${!budget_name}" ]]; then
+        echo "refusing ${budget_name}: contract requires 1..${budget#*:}" >&2
+        exit 2
+    fi
+done
 if ! [[ "$EVIDENCE_WAIT_MS" =~ ^[0-9]+$ ]]; then
     echo "refusing hostile EVIDENCE_WAIT_MS value: must be a plain integer" >&2
     exit 2
@@ -223,6 +229,7 @@ PORT_Q="$(shq "$PORT")"
 # fields, which shifted values into the wrong JSON slots.
 FRAMES_BASELINE=""
 SCENARIO_NAME=""
+SCENARIO_BUDGET_MS="$BUDGET_MS"
 STIMULUS_NS=""
 DEADLINE_NS=""
 TERMINAL_NS=""
@@ -231,8 +238,16 @@ TIMING_FAULT="${RESULTS_DIR}/timing-fault"
 RECORDED=0
 CLEANING=0
 
+scenario_budget_ms() {
+    case "$1" in
+        receiver_restart|consumer_restart|phone_aa_restart) echo "$RESTART_BUDGET_MS" ;;
+        *) echo "$BUDGET_MS" ;;
+    esac
+}
+
 reset_scenario() {
     SCENARIO_NAME="$1"
+    SCENARIO_BUDGET_MS="$(scenario_budget_ms "$1")"
     # The receiver generations (and attempt) this row's evidence can come from.
     SCENARIO_GEN_LO="$RECEIVER_GENERATION" SCENARIO_ATTEMPT=0
     STIMULUS_NS="" DEADLINE_NS="" TERMINAL_NS="" TERMINAL_SCENARIO=""
@@ -246,7 +261,7 @@ arm_scenario() {
         return 1
     fi
     STIMULUS_NS="$(monotonic_ns)" || { printf timing_error_clock > "$TIMING_FAULT"; return 1; }
-    DEADLINE_NS=$(( STIMULUS_NS + BUDGET_MS * 1000000 ))
+    DEADLINE_NS=$(( STIMULUS_NS + SCENARIO_BUDGET_MS * 1000000 ))
 }
 
 # Called in the parent only AFTER all scenario-specific terminal predicates.
@@ -287,7 +302,7 @@ record() {
         if [[ -s "$TIMING_FAULT" || ! "$STIMULUS_NS" =~ ^(0|[1-9][0-9]{0,17})$ ||
               ! "$DEADLINE_NS" =~ ^(0|[1-9][0-9]{0,17})$ ||
               ! "$now" =~ ^(0|[1-9][0-9]{0,17})$ || "$name" != "$SCENARIO_NAME" ]] ||
-              (( now < STIMULUS_NS || DEADLINE_NS != STIMULUS_NS + BUDGET_MS * 1000000 )); then
+              (( now < STIMULUS_NS || DEADLINE_NS != STIMULUS_NS + SCENARIO_BUDGET_MS * 1000000 )); then
             status=FAILED detail=timing_error_invalid_context
         else
             elapsed="$(( (now - STIMULUS_NS) / 1000000 ))"
@@ -298,7 +313,7 @@ record() {
                 else
                     delta=$(( TERMINAL_NS - STIMULUS_NS ))
                     # Compare ns BEFORE converting to the reporting unit.
-                    if (( delta >= BUDGET_MS * 1000000 )); then
+                    if (( delta >= SCENARIO_BUDGET_MS * 1000000 )); then
                         status=FAILED detail=recovery_exceeded_budget
                     fi
                     recovery="$(printf '%d.%06d' "$(( delta / 1000000 ))" "$(( delta % 1000000 ))")"
@@ -521,7 +536,7 @@ PLAYED_AWK_PROGRAM='function le(a, b) { return length(a) < length(b) || (length(
 # Sound evidence in this window: one sink write whose sound has started playing,
 # or the periodic pair. Timing can be emitted at final flush after a failed
 # pump, so the pair needs the nonempty post-success audio_chunks record too; it
-# is written every 2 s, which is too coarse for the 5 s budget on its own.
+# is written every 2 s, which is too coarse for the budget on its own.
 audio_pumped() {
     local since="${1:-0}" bytes ns fresh
     bytes="$(boundary_bytes "$since")" ns="$(boundary_ns "$since")"
@@ -866,7 +881,7 @@ scenario_receiver_restart() {
     # byte 0 (N4) and the retry baseline restarts with it (item 7); only
     # records emitted after the relaunch count (#90 review 4).
     offset="0@${restart_ns}"
-    if wait_projecting "${BUDGET_MS}"; then
+    if wait_projecting "${SCENARIO_BUDGET_MS}"; then
         if ! remote "grep -q '\"event\":\"active\"' /dev/shm/aa-wired-receiver.log 2>/dev/null && echo ok" >/dev/null 2>&1; then
             record receiver_restart FAILED "${recovery}" "$(retry_delta "${retries_before}")" "session_active_not_observed" "no_active_event"
             return
@@ -907,7 +922,7 @@ scenario_consumer_restart() {
     # again, not a fabricated zero or the previous process's counter.
     frames_rebaseline ||
         { record consumer_restart FAILED "" "" "" frames_baseline_unavailable; return; }
-    if wait_projecting "${BUDGET_MS}"; then
+    if wait_projecting "${SCENARIO_BUDGET_MS}"; then
         if media_evidence "${media_offset}" "${FRAMES_BASELINE}"; then
             complete_scenario || true
             record consumer_restart PASS "" "$(retry_delta "${retries_before}")" "process_dip+frames+pump+input" "recovered"
@@ -1032,7 +1047,7 @@ scenario_phone_aa_restart() {
     arm_scenario || { record phone_aa_restart FAILED "" "" "" timing_error_clock; return; }
     adb_stimulus "${serial}" "shell am force-stop com.google.android.projection.gearhead" >/dev/null 2>&1 ||
         { record phone_aa_restart FAILED "" "" "" "stimulus_failed"; return; }
-    if wait_projecting "${BUDGET_MS}"; then
+    if wait_projecting "${SCENARIO_BUDGET_MS}"; then
         if ! wait_dip "${offset}" 4000; then
             record phone_aa_restart BLOCKED "${recovery}" "$(retry_delta "${retries_before}")" "dip_unobserved" "no_state_or_flow_dip_observed"
             return
@@ -1187,6 +1202,7 @@ write_result() {
         printf '  "host": "sha256:%s",\n' "${host_tag}"
         printf '  "port": "%s",\n' "$(json_escape "$PORT")"
         printf '  "budget_ms": %s,\n' "$BUDGET_MS"
+        printf '  "restart_budget_ms": %s,\n' "$RESTART_BUDGET_MS"
         printf '  "wall_ms": %s,\n' "$wall_ms"
         printf '  "only": %s,\n' "${only_field}"
         printf '  "subset": %s,\n' "${subset}"
@@ -1205,7 +1221,7 @@ write_result() {
                 "${frames_baseline:-null}" "${elapsed:-null}"
         done < "${RESULTS_TSV}"
         printf '\n  ],\n'
-        printf '  "budget_note": "recovery_ms is host-monotonic first-stimulus to COMPLETE terminal observation, ENFORCED strictly < %s ms on every PASS; exactly the boundary is FAILED; elapsed_ms includes partial observation and wall_ms includes setup and completed cleanup",\n' "$BUDGET_MS"
+        printf '  "budget_note": "recovery_ms is host-monotonic first-stimulus to COMPLETE terminal observation, ENFORCED strictly < %s ms (receiver_restart, consumer_restart and phone_aa_restart: < %s ms) on every PASS; exactly the boundary is FAILED; elapsed_ms includes partial observation and wall_ms includes setup and completed cleanup",\n' "$BUDGET_MS" "$RESTART_BUDGET_MS"
         printf '  "note": "%s"\n' "$(json_escape "${verdict_note}")"
         printf '}\n'
     } > "$OUT"
@@ -1396,7 +1412,7 @@ audited_tsv="${RESULTS_DIR}/audited.tsv"
 : > "$audited_tsv"
 while IFS='|' read -r name status recovery retries evidence detail frames_baseline elapsed; do
     [[ -n "${name}" ]] || continue
-    if [[ "$status" == PASS ]] && ! python3 -c 'import sys; v=float(sys.argv[1]); sys.exit(not (0 <= v < int(sys.argv[2])))' "$recovery" "$BUDGET_MS"; then
+    if [[ "$status" == PASS ]] && ! python3 -c 'import sys; v=float(sys.argv[1]); sys.exit(not (0 <= v < int(sys.argv[2])))' "$recovery" "$(scenario_budget_ms "$name")"; then
         status=FAILED detail=timing_error_pass_invariant
     fi
     row_flags="$(row_audit "$name")"

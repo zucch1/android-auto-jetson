@@ -93,6 +93,7 @@ class WiredTests(PackageTest):
             ('task30', ('observables', 'startup_budget_ms'), 15001),
             ('task31', ('subset',), True),
             ('task31', ('budget_ms',), 5001),
+            ('task31', ('restart_budget_ms',), 10001),
             ('perf_30m', ('measurement_origin',), 'offline'),
             ('perf_30m', ('qualification_status',), 'INCOMPLETE'),
             ('perf_30m', ('named_gaps',), ['decode_fps']),
@@ -136,6 +137,27 @@ class WiredTests(PackageTest):
                 # When / Then: a forged PASS cannot bypass the independent check.
                 with self.assertRaises(EvidenceError):
                     check(manifest)
+
+    def test_only_the_three_restarts_may_take_ten_seconds(self) -> None:
+        restarts = ('receiver_restart', 'consumer_restart', 'phone_aa_restart')
+        for name in (*restarts, 'usb_unplug_replug', 'phone_lock_unlock', 'unknown_phone'):
+            limit = 10000 if name in restarts else 5000
+            for elapsed in (limit - 1, limit):
+                with self.subTest(name=name, elapsed=elapsed):
+                    manifest = make_package(self.root)
+                    path = self.root / 'recovery.json'
+                    result = load(path)
+                    rows = [Document.parse(raw) for raw in result.array('scenarios')]
+                    next(row for row in rows if row.text('name') == name).values.update(
+                        recovery_ms=elapsed, elapsed_ms=elapsed)
+                    result.values['scenarios'] = [row.values for row in rows]
+                    write(path, result.values)
+                    rebind(manifest, 'task31')
+                    if elapsed < limit:
+                        check(manifest)
+                    else:
+                        with self.assertRaises(EvidenceError):
+                            check(manifest)
 
     def test_recovery_matrix_requires_all_observations_within_deadline(self) -> None:
         # Given: missing/duplicate rows, incomplete evidence, or late terminal evidence.

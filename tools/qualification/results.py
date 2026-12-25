@@ -29,6 +29,8 @@ RECOVERY: Final = {
     'phone_aa_restart': ('dip+frames+pump+input',),
     'unknown_phone': ('attributed_rejection',),
 }
+# The owner's limit for these is 10 s, not 5 s (2026-12-25).
+RESTARTS: Final = frozenset({'receiver_restart', 'consumer_restart', 'phone_aa_restart'})
 # Historical v2 results keep the contract they were measured under.
 GATES: Final = {
     'receiver_rss_peak_mb': (250, 'MB'),
@@ -96,7 +98,8 @@ def recovery(doc: Document) -> None:
     doc.equal('subset', False)
     doc.equal('only', None)
     budget = doc.integer('budget_ms')
-    require(0 < budget <= 5000, 'RECOVERY_BUDGET')
+    restart_budget = doc.integer('restart_budget_ms')
+    require(0 < budget <= 5000 and 0 < restart_budget <= 10000, 'RECOVERY_BUDGET')
     seen: set[str] = set()
     for raw in doc.array('scenarios'):
         row = Document.parse(raw)
@@ -110,7 +113,8 @@ def recovery(doc: Document) -> None:
         require(name in RECOVERY, 'UNKNOWN_SCENARIO')
         row.equal('status', 'PASS')
         require(row.text('evidence') in RECOVERY[name], 'RECOVERY_EVIDENCE')
-        require(0 <= row.number('recovery_ms') < budget, 'RECOVERY_DEADLINE')
+        limit = restart_budget if name in RESTARTS else budget
+        require(0 <= row.number('recovery_ms') < limit, 'RECOVERY_DEADLINE')
         require(row.number('elapsed_ms') >= row.number('recovery_ms'), 'RECOVERY_ELAPSED')
         if name != 'unknown_phone':
             require(row.integer('retries') >= 0, 'RECOVERY_RETRIES')
