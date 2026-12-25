@@ -14,7 +14,11 @@ cell loops one generated H.264 clip through the real video socket
 (aa-test-receiver --pace) into the real aa-dummy-display on one explicit path,
 measures 1800 s after a 30 s warm-up, and writes cells/<cell>.json. table.md and
 summary.json are rewritten after every cell. Running the same command again
-continues at the first cell without a final result.
+continues at the first cell without a final result. The closing software cell runs
+again when another cell of its row ran after it.
+
+The build must be this checkout's and up to date (``ninja -n`` has nothing to do),
+so the recorded commit is the one both programs were built from.
 
 ``--targets PATH`` runs §16's 60 fps targets for one path instead: 1080p60 and
 1440p60, three runs each. ``--cells`` selects cells and ``--seconds`` shortens
@@ -30,9 +34,11 @@ Gates of every cell:
   once or has a disposition, with ordered stages; no fault, clean teardown,
   complete logs;
 * gpu_zero_copy reports no CPU copy and no GL upload, gpu_upload reports uploads;
+* a GPU path's fence was observed for every presented frame, and no observation was lost;
 * §16's cadence at the cell's rate: 59.5/60 of it in every 60 s window, and at
   most 1.5 % of frames not presented;
-* RSS growth under the #85 budget (last tenth of the window over the first).
+* RSS growth under the #85 budget (last tenth of the window over the first), with
+  every sample of both tenths readable.
 §16's latency, CPU, power and fence targets are defined for 60 fps input, so
 they gate --targets cells only; a matrix cell records the same figures.
 
@@ -55,6 +61,7 @@ import argparse
 import ctypes
 import gzip
 import json
+import math
 import os
 import re
 import shutil
@@ -70,7 +77,7 @@ from pathlib import Path
 
 import aa_host_preflight as host
 import aa_video_pacing as pacing
-from aa_build_guard import BuildGuardError, _sha256, require_optimized_build
+from aa_build_guard import BuildGuardError, _sha256, cache_path, require_optimized_build
 from aa_perf_report import BUDGETS
 from aa_projection_collect import (_cpu_ticks, _rss_mb, _target_hardware_state, _terminate,
                                    _thermal_zones, ancestors, build_processes)
@@ -85,9 +92,11 @@ TARGET_RUNS = 3
 START_TIMEOUT_S = 60.0
 SAMPLE_S = 5.0
 CLIP_FRAMES = 240
+CLIP_TIMEOUT_S = 300.0
 RAM = Path("/dev/shm")
 RAM_BYTES_PER_FRAME = 4096  # every log of a cell, with margin (about 1.5 KiB measured)
 ROOT = Path(__file__).resolve().parents[2]
+PROGRAMS = ("aa-dummy-display", "aa-test-receiver")
 
 FPS_SHARE = 59.5 / 60
 NOT_PRESENTED_PCT = 1.5
@@ -139,6 +148,10 @@ def cell_set(target_path: str | None) -> list[Cell]:
             for path, suffix in (*((path, "") for path in PATHS), ("software", "-again"))]
 
 
+class ClipError(Exception):
+    """The row's clip could not be generated."""
+
+
 # ---- the generated clip ------------------------------------------------------------
 def clip_command(cell: Cell, out: Path) -> list[str]:
     """The hardware tests' recipe (tests/consumer/gpu/hardware/HardwareClips.hpp), with the
@@ -155,17 +168,6 @@ def clip_command(cell: Cell, out: Path) -> list[str]:
             "filesink", f"location={out}"]
 
 
-def ensure_clip(out: Path, cell: Cell) -> tuple[Path, str]:
-    """The row's one clip and its hash; a rerun uses the same file."""
-    path = out / "streams" / f"{cell.row}.h264"
-    if not path.exists():
-        path.parent.mkdir(exist_ok=True)
-        partial = path.with_suffix(".partial")
-        subprocess.run(clip_command(cell, partial), check=True, capture_output=True, timeout=300)
-        partial.rename(path)
-    return path, _sha256(path) or ""
-
-
 # ---- conditions ----------------------------------------------------------------------
 def _output(*command: str) -> str:
     try:
@@ -174,16 +176,32 @@ def _output(*command: str) -> str:
         return ""
 
 
+def require_current_build(build_dir: Path) -> None:
+    """Refuse programs that this checkout's sources would not produce as they are now."""
+    cache = dict(re.findall(r"^(\w+):\w+=(.*)$", cache_path(build_dir).read_text(errors="replace"), re.M))
+    source = cache.get("CMAKE_HOME_DIRECTORY", "")
+    if not source or Path(source).resolve() != ROOT:
+        raise BuildGuardError(f"{build_dir} was built from {source or 'an unknown tree'}, not from {ROOT}")
+    if cache.get("CMAKE_GENERATOR") != "Ninja":
+        raise BuildGuardError(f"{build_dir} is not a Ninja build, so its age cannot be checked")
+    said = _output(cache.get("CMAKE_MAKE_PROGRAM") or "ninja", "-C", str(build_dir), "-n", *PROGRAMS)
+    if "ninja: no work to do." not in said.splitlines():
+        raise BuildGuardError(f"{build_dir} is not up to date with this checkout; run `cmake --build {build_dir} "
+                              f"--target {' '.join(PROGRAMS)}` first ({(said.splitlines() or ['no answer'])[-1]})")
+
+
 def conditions(args: argparse.Namespace) -> dict:
     """Everything §16 wants equal within a row; checked again before every cell."""
+    build_type = require_optimized_build(args.build_dir)
+    require_current_build(args.build_dir)
     git = ("git", "-C", str(ROOT))
     libraries = _output("ldd", str(args.build_dir / "aa-dummy-display"))
     qt = re.search(r"libQt6Core\S* => (\S+)", libraries)
     return {
         "commit": args.commit or _output(*git, "rev-parse", "HEAD") or None,
         "tree_modified": bool(_output(*git, "status", "--porcelain", "--untracked-files=no")),
-        "build_type": require_optimized_build(args.build_dir),
-        "binaries": {name: _sha256(args.build_dir / name) for name in ("aa-dummy-display", "aa-test-receiver")},
+        "build_type": build_type,
+        "binaries": {name: _sha256(args.build_dir / name) for name in PROGRAMS},
         "qt": os.path.basename(os.path.realpath(qt[1])) if qt else None,
         "screen": [line.strip() for line in _output("xrandr", "--current").splitlines()
                    if " connected" in line or "*" in line],
@@ -268,6 +286,32 @@ class Processes:
 
     def pids(self) -> list[int]:
         return [child.pid for child in self.children.values()]
+
+
+def ensure_clip(out: Path, cell: Cell, stop: StopFlag) -> tuple[Path, str] | None:
+    """The row's one clip and its hash, or None when stopped; a rerun uses the same file."""
+    path = out / "streams" / f"{cell.row}.h264"
+    if not path.exists():
+        path.parent.mkdir(exist_ok=True)
+        partial = path.with_suffix(".partial")  # a killed run's is overwritten here
+        ram = Path(tempfile.mkdtemp(prefix=f"aa-matrix-{os.getpid()}-", dir=RAM))
+        processes = Processes(ram)
+        try:
+            encoder = processes.start("clip", clip_command(cell, partial))
+            deadline = time.monotonic() + CLIP_TIMEOUT_S
+            while encoder.poll() is None and time.monotonic() < deadline and stop.sleep(0.1):
+                pass
+            if stop:
+                return None
+            if encoder.poll() != 0:
+                raise ClipError(f"generating {path.name} failed, exit {encoder.poll()}: "
+                                + (ram / "clip.err").read_text(errors="replace").strip()[-2000:])
+            partial.rename(path)
+        finally:
+            processes.stop_all()
+            partial.unlink(missing_ok=True)
+            shutil.rmtree(ram, ignore_errors=True)
+    return path, _sha256(path) or ""
 
 
 def records(path: Path) -> Iterator[dict]:
@@ -368,7 +412,7 @@ def read_frames(ram: Path, cell: Cell, start_ns: int, warmup: int, seconds: int)
     paths: Counter = Counter()
     faults: Counter = Counter()
     losses: dict[str, int] = {}
-    mismatched = repeated = 0
+    mismatched = repeated = observations_lost = 0
     last_event = None
     for event in records(ram / "display.log"):
         kind = last_event = event.get("event")
@@ -380,6 +424,7 @@ def read_frames(ram: Path, cell: Cell, start_ns: int, warmup: int, seconds: int)
             losses[kind] = losses.get(kind, 0) + 1
         elif kind == "unreadable_line":
             faults["display_log_corrupt"] += 1
+        observations_lost += event.get("observations_lost", 0)  # since the line before
         if "video_path" in event:
             paths[str(event["video_path"])] += 1
         frame = event.get("frame")
@@ -442,8 +487,8 @@ def read_frames(ram: Path, cell: Cell, start_ns: int, warmup: int, seconds: int)
         endpoints["fence_seen"] = spread([fences[f] - sent[f][0] for f in pictures if f in fences])
         metrics["fence_after_draw_ms"] = spread([fences[f] - drawn[f] for f in pictures
                                                  if f in fences and drawn[f]])
-        if len([f for f in pictures if f in fences]) < len(pictures):
-            metrics["frames"]["fence_unseen"] = sum(f not in fences for f in pictures)
+        metrics["fence_unseen"] = sum(frame in shown and frame not in fences for frame in window)
+        metrics["observations_lost"] = observations_lost
         for key in ("cpu_copies", "cpu_copied_bytes", "gl_uploads"):
             values = [shown[frame].get(key) for frame in pictures]
             if values and None not in values:
@@ -468,6 +513,10 @@ def read_frames(ram: Path, cell: Cell, start_ns: int, warmup: int, seconds: int)
         failures.append("display_log_incomplete")
     if (pacing_end or {}) != {"event": "pacing_log_end", "dropped": 0, "io_errors": 0}:
         failures.append(f"pacing_log_incomplete: {pacing_end}")
+
+    if metrics.get("fence_unseen") or observations_lost:
+        failures.append(f"fence_telemetry_incomplete: {metrics.get('fence_unseen', 0)} presented frames without a "
+                        f"fence, {observations_lost} observations lost")
 
     copies = metrics.get("per_frame", {})
     if cell.path == "gpu_zero_copy" and any(copies.get(key, {}).get("max") != 0 for key in
@@ -498,7 +547,7 @@ def read_frames(ram: Path, cell: Cell, start_ns: int, warmup: int, seconds: int)
     return metrics, failures
 
 
-def read_host(samples: list[dict], stats: dict) -> tuple[dict, list[str]]:
+def read_host(samples: list[dict], stats: dict, seconds: int) -> tuple[dict, list[str]]:
     """CPU, memory, power and temperature of the window."""
     metrics: dict = dict(stats)
     failures: list[str] = []
@@ -512,13 +561,18 @@ def read_host(samples: list[dict], stats: dict) -> tuple[dict, list[str]]:
             by_thread[name] += ticks - a["threads"].get(tid, (name, 0))[1]
         metrics["display_cpu_pct_by_thread"] = {name: round(100 * ticks / hz_seconds, 2)
                                                 for name, ticks in by_thread.most_common() if ticks}
-    rss = [item["rss_mb"] for item in samples if item["rss_mb"] is not None]
-    if rss:
-        tenth = max(1, len(rss) // 10)
-        before, after = sum(rss[:tenth]) / tenth, sum(rss[-tenth:]) / tenth
+    planned = math.ceil(seconds / SAMPLE_S) + 1
+    tenth = max(1, planned // 10)
+    rss = [item["rss_mb"] for item in samples]
+    first, last = ([value for value in end if value] for end in (rss[:tenth], rss[-tenth:]))
+    if len(rss) < planned or len(first) < tenth or len(last) < tenth:
+        failures.append(f"rss_unmeasured: {len(rss)} of {planned} samples taken; {len(first)} of the first {tenth} "
+                        f"and {len(last)} of the last {tenth} readable")
+    else:
+        before, after = sum(first) / tenth, sum(last) / tenth
         growth = 100 * (after - before) / before
-        metrics["display_rss_mb"] = {"max": max(rss), "first_tenth": before, "last_tenth": after,
-                                     "growth_pct": growth}
+        metrics["display_rss_mb"] = {"max": max(value for value in rss if value), "first_tenth": before,
+                                     "last_tenth": after, "growth_pct": growth}
         if growth >= BUDGETS["rss_growth_pct_max"]:
             failures.append(f"rss_growth: {growth:.1f} % >= {BUDGETS['rss_growth_pct_max']} %")
     temps = [(temp, zone) for item in samples for zone, temp in item["temps_c"].items() if temp is not None]
@@ -527,7 +581,7 @@ def read_host(samples: list[dict], stats: dict) -> tuple[dict, list[str]]:
     return metrics, failures
 
 
-EXPECTED = {"display_cpu_pct_one_core": "/proc was unreadable", "display_rss_mb": "/proc was unreadable",
+EXPECTED = {"display_cpu_pct_one_core": "/proc was unreadable", "display_rss_mb": "too few readable samples",
             "gpu_pct": "tegrastats printed no GPU load", "nvdec_pct": "tegrastats printed no NVDEC load",
             "vic_pct": "tegrastats printed no VIC load", "emc_pct": "tegrastats printed no EMC load",
             "vdd_in_w": "tegrastats printed no VDD_IN", "peak_temp_c": "no readable thermal zone",
@@ -651,7 +705,8 @@ def run_cell(args: argparse.Namespace, cell: Cell, clip: Path, stop: StopFlag) -
         metrics, frame_failures = read_frames(ram, cell, started["start_ns"], warmup, seconds)
         stats = ram / "tegrastats.log"
         usage, host_failures = read_host(
-            samples, tegrastats(stats.read_text(errors="replace").splitlines()) if stats.exists() else {})
+            samples, tegrastats(stats.read_text(errors="replace").splitlines()) if stats.exists() else {},
+            seconds)
         metrics |= usage
         failures += frame_failures + host_failures
         if cell.targets:
@@ -704,10 +759,23 @@ def load_result(out: Path, cell: Cell) -> dict | None:
     return value if isinstance(value, dict) and value.get("schema") == SCHEMA else None
 
 
+def load_results(out: Path, cells: list[Cell]) -> dict[str, dict]:
+    return {cell.name: result for cell in cells if (result := load_result(out, cell))}
+
+
+def closing_is_stale(cell: Cell, cells: list[Cell], results: dict[str, dict]) -> bool:
+    """Whether ``cell`` is a closing software baseline that another cell of its row ran after."""
+    return cell.name.endswith("-again") and cell.name in results and any(
+        results[peer.name].get("started", 0) > results[cell.name].get("started", 0)
+        for peer in cells if peer.row == cell.row and peer.name in results)
+
+
 def summarize(cells: list[Cell], results: dict[str, dict], terms: dict) -> dict:
     """What the whole set amounts to, and why it is not complete."""
     gaps = [f"{cell.name}: {'not run' if cell.name not in results else 'not final'}" for cell in cells
             if not results.get(cell.name, {}).get("final")]
+    stale = {cell.name for cell in cells if closing_is_stale(cell, cells, results)}
+    gaps += [f"{name}: not the last cell run in its row" for name in sorted(stale)]
     if terms["seconds"] != FULL_SECONDS:
         gaps.append(f"trial: cells ran {terms['seconds']} s, not {FULL_SECONDS} s")
     if "tegra" not in (terms["hardware"]["kernel_release"] or "") and not terms["hardware"]["l4t_release"]:
@@ -720,7 +788,7 @@ def summarize(cells: list[Cell], results: dict[str, dict], terms: dict) -> dict:
         drift = {}
         for size in ("720p30", "1080p30"):
             first, last = (results.get(f"{size}-software{tail}", {}).get("metrics") for tail in ("", "-again"))
-            if first and last:
+            if first and last and f"{size}-software-again" not in stale:
                 drift[size] = {name: [value(first), value(last)] for name, value in DRIFT.items()}
         summary["software_first_and_last"] = drift
     else:
@@ -797,7 +865,7 @@ def table(cells: list[Cell], results: dict[str, dict], terms: dict, summary: dic
 
 
 def report(args: argparse.Namespace, cells: list[Cell], terms: dict) -> dict:
-    results = {cell.name: result for cell in cells if (result := load_result(args.out, cell))}
+    results = load_results(args.out, cells)
     summary = summarize(cells, results, terms)
     write_json(args.out / "summary.json", summary)
     (args.out / "table.md").write_text(table(cells, results, terms, summary))
@@ -864,16 +932,20 @@ def main(argv: list[str]) -> int:
     previous = {number: signal.signal(number, stop) for number in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)}
     try:
         for cell in chosen:
-            done = load_result(args.out, cell)
-            if done and done["final"]:
+            results = load_results(args.out, cells)
+            done = results.get(cell.name)
+            if done and done["final"] and not closing_is_stale(cell, cells, results):
                 print(f"{cell.name}: {done['outcome']} (already done)", flush=True)
                 continue
             if difference := changed(terms, conditions(args)):
                 print("stopped: conditions changed\n  " + "\n  ".join(difference), file=sys.stderr)
                 return 2
-            clip, digest = ensure_clip(args.out, cell)
-            known = {other["stream_sha256"] for other in (load_result(args.out, peer) for peer in cells
-                                                         if peer.row == cell.row) if other}
+            made = ensure_clip(args.out, cell, stop)
+            if made is None:
+                break
+            clip, digest = made
+            known = {results[peer.name]["stream_sha256"] for peer in cells
+                     if peer.row == cell.row and peer.name in results}
             if known - {digest}:
                 print(f"stopped: {clip} is not the stream the row's other cells used", file=sys.stderr)
                 return 2
@@ -889,6 +961,9 @@ def main(argv: list[str]) -> int:
             report(args, cells, terms)
             print(f"{cell.name}: {result['outcome']}{'' if result['final'] else ' (not final)'} "
                   + "; ".join(result["reasons"]), flush=True)
+    except (BuildGuardError, ClipError) as error:
+        print(f"stopped: {error}", file=sys.stderr)
+        return 2
     finally:
         for number, handler in previous.items():
             signal.signal(number, handler)

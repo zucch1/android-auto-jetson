@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import signal
 import subprocess
 import sys
@@ -88,7 +89,8 @@ while running:
         gl_uploads=3 if path == "gpu_upload" and fault != "no_upload" else 0)
     if fault == "copy" and frame == 45: more["cpu_copies"] = 1
     say("video_presented", frame=frame, scheduled_ns=ts, completed_ns=ts + 12_000_000, **more)
-    if gpu: say("video_fence_seen", frame=frame, scheduled_ns=ts, fence_seen_ns=ts + 20_000_000)
+    if fault == "fence_lost" and frame == 45: say("video_note", observations_lost=2)
+    if gpu and not (fault == "fence_unseen" and frame == 45): say("video_fence_seen", frame=frame, scheduled_ns=ts, fence_seen_ns=ts + 20_000_000)
 pacing.write('{"event":"pacing_log_end","dropped":0,"io_errors":0}\\n')
 if fault != "truncated": say("telemetry_complete")
 '''
@@ -116,7 +118,7 @@ class Case(unittest.TestCase):
         self.out = self.root / "out"
         clip = self.root / "clip"
         clip.write_bytes(b"clip")
-        for target, value in (("conditions", terms), ("ensure_clip", lambda out, cell: (clip, "hash")),
+        for target, value in (("conditions", terms), ("ensure_clip", lambda out, cell, stop: (clip, "hash")),
                               ("contention", lambda own=(): []), ("WARMUP_S", 1), ("TAIL_S", 1)):
             patcher = patch.object(matrix, target, value)
             patcher.start()
@@ -152,7 +154,9 @@ class Outcomes(Case):
     def test_each_fault_fails_with_its_gate(self) -> None:
         for fault, reason in (("fallback", "wrong_path"), ("copy", "copies"), ("lost", "frames_lost"),
                               ("silent", "disposition"), ("superseded", "not_presented"),
-                              ("truncated", "display_log_incomplete"), ("crash", "display_exited: 7")):
+                              ("truncated", "display_log_incomplete"),
+                              ("fence_unseen", "fence_telemetry_incomplete: 1 "),
+                              ("fence_lost", "fence_telemetry_incomplete: 0 "), ("crash", "display_exited: 7")):
             with self.subTest(fault):
                 self.out = self.root / fault
                 result = self.one("720p30-gpu_zero_copy", fault)
@@ -174,6 +178,18 @@ class Outcomes(Case):
         with patch.object(matrix, "contention", lambda own=(): next(seen, ["build:1 ninja"])):
             result = self.one("720p30-software")
         self.assertEqual((result["outcome"], result["final"], result["measured_outcome"]), ("BLOCKED", False, "PASS"))
+
+    def test_rss_growth_needs_every_sample_of_both_ends(self) -> None:
+        def read(rss: list, seconds: int = 100) -> tuple[dict, list[str]]:
+            return matrix.read_host([{"monotonic_ns": index * 5_000_000_000, "rss_mb": value, "ticks": None,
+                                      "threads": {}, "temps_c": {}} for index, value in enumerate(rss)], {}, seconds)
+        metrics, failures = read([100.0] * 10 + [None] + [105.0] * 10)
+        self.assertEqual((metrics["display_rss_mb"]["growth_pct"], failures), (5.0, []))
+        self.assertTrue(read([100.0] * 10 + [120.0] * 11)[1][0].startswith("rss_growth"))
+        for rss in ([], [100.0], [None] * 21, [100.0] * 20, [100.0] * 20 + [None], [None] + [100.0] * 20):
+            metrics, failures = read(rss)
+            self.assertNotIn("display_rss_mb", metrics)
+            self.assertTrue(failures[0].startswith("rss_unmeasured"), rss)
 
     def test_the_60_fps_targets_gate_only_the_target_cells(self) -> None:
         result = self.one("1080p60-gpu_zero_copy-run1", "", "--targets", "gpu_zero_copy")
@@ -208,6 +224,20 @@ class Runs(Case):
         self.assertEqual((self.build / "launched").read_text().split(), ["software", "gpu_zero_copy"])
         self.assertEqual(self.run_matrix("--cells", "720p30-software", seconds=2), 2)
 
+    def test_the_closing_baseline_runs_again_when_another_cell_ran_after_it(self) -> None:
+        both = "720p30-software,720p30-software-again"
+        self.run_matrix("--cells", "720p30-software-again")
+        first = self.cell("720p30-software-again")["started"]
+        self.run_matrix("--cells", "720p30-software")
+        summary = json.loads((self.out / "summary.json").read_text())
+        self.assertIn("720p30-software-again: not the last cell run in its row", summary["gaps"])
+        self.assertEqual(summary["software_first_and_last"], {})
+        for _ in range(2):  # the second time, everything is in order and nothing runs
+            self.run_matrix("--cells", both)
+        self.assertGreater(self.cell("720p30-software-again")["started"], first)
+        self.assertEqual((self.build / "launched").read_text().split(), ["software"] * 3)
+        self.assertIn("720p30", json.loads((self.out / "summary.json").read_text())["software_first_and_last"])
+
     def test_children_cannot_reach_the_sound_server_the_system_bus_or_the_user_bus(self) -> None:
         with patch.dict(os.environ, {"AA_STRAY_SWITCH": "1", "DBUS_SESSION_BUS_ADDRESS": "unix:path=/user"}):
             self.one("720p30-software")
@@ -222,7 +252,7 @@ class Runs(Case):
         script = ("import sys; from unittest.mock import patch; sys.path[:0] = sys.argv[1:3]\n"
                   "import aa_synthetic_matrix as m, test_synthetic_matrix as t, pathlib\n"
                   "m.conditions = t.terms; m.contention = lambda own=(): []\n"
-                  "m.ensure_clip = lambda out, cell: (pathlib.Path('/dev/null'), 'hash')\n"
+                  "m.ensure_clip = lambda out, cell, stop: (pathlib.Path('/dev/null'), 'hash')\n"
                   "sys.exit(m.main(sys.argv[3:]))")
         run = subprocess.Popen([sys.executable, "-B", "-c", script, str(ROOT / "tools/perf"), str(Path(__file__).parent),
                                 "--build-dir", str(self.build), "--out", str(self.out), "--seconds", "60"],
@@ -251,7 +281,92 @@ class Runs(Case):
         self.assertFalse(self.leftovers[0].exists())
 
 
+class Clip(unittest.TestCase):
+    """Clip generation, with a gst-launch-1.0 that writes half a file and then hangs, fails or finishes."""
+
+    def setUp(self) -> None:
+        holder = tempfile.TemporaryDirectory(prefix="matrix-clip-")
+        self.addCleanup(holder.cleanup)
+        self.root = Path(holder.name)
+        (self.root / "out").mkdir()
+        self.streams = self.root / "out/streams"
+        self.encoder("sleep 60")
+        environment = patch.dict(os.environ, {"PATH": f"{self.root}:{os.environ['PATH']}"})
+        environment.start()
+        self.addCleanup(environment.stop)
+
+    def encoder(self, then: str) -> None:
+        program = self.root / "gst-launch-1.0"
+        program.write_text(f"""#!/bin/sh
+for last; do :; done
+printf half > "${{last#location=}}"
+echo $$ > {self.root}/pid.new && mv {self.root}/pid.new {self.root}/pid
+exec {then}
+""")
+        program.chmod(0o755)
+
+    def interrupted(self, number: int) -> int:
+        script = ("import sys, signal, pathlib; sys.path.insert(0, sys.argv[1]); import aa_synthetic_matrix as m\n"
+                  "stop = m.StopFlag(); signal.signal(signal.SIGTERM, stop)\n"
+                  "sys.exit(9 if m.ensure_clip(pathlib.Path(sys.argv[2]), m.cell_set(None)[0], stop) is None else 0)")
+        run = subprocess.Popen([sys.executable, "-B", "-c", script, str(ROOT / "tools/perf"), str(self.root / "out")])
+        deadline = time.monotonic() + 20
+        while not (self.root / "pid").exists() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        run.send_signal(number)
+        status = run.wait(20)
+        encoder = Path("/proc") / (self.root / "pid").read_text().strip()
+        while encoder.exists() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertFalse(encoder.exists(), "the encoder outlived the run")
+        self.assertFalse((self.streams / "720p30.h264").exists())
+        self.leftovers = list(Path("/dev/shm").glob(f"aa-matrix-{run.pid}-*"))
+        return status
+
+    def test_a_stop_ends_the_encoder_and_removes_its_file(self) -> None:
+        self.assertEqual(self.interrupted(signal.SIGTERM), 9)
+        self.assertEqual((list(self.streams.iterdir()), self.leftovers), ([], []))
+
+    def test_a_kill_ends_the_encoder_and_the_next_run_makes_a_whole_clip(self) -> None:
+        self.assertEqual(self.interrupted(signal.SIGKILL), -signal.SIGKILL)
+        matrix.remove_leftovers()
+        self.encoder("true")
+        path, _ = matrix.ensure_clip(self.root / "out", matrix.cell_set(None)[0], matrix.StopFlag())
+        self.assertEqual(list(self.streams.iterdir()), [path])
+        self.assertFalse(any(leftover.exists() for leftover in self.leftovers))
+
+    def test_a_failed_encoder_leaves_no_clip(self) -> None:
+        self.encoder("false")
+        with self.assertRaises(matrix.ClipError):
+            matrix.ensure_clip(self.root / "out", matrix.cell_set(None)[0], matrix.StopFlag())
+        self.assertEqual(list(self.streams.iterdir()), [])
+
+
 class Refusals(Case):
+    def test_only_an_up_to_date_build_of_this_checkout_is_accepted(self) -> None:
+        def cache(source: Path) -> None:
+            (self.build / "CMakeCache.txt").write_text(
+                f"CMAKE_HOME_DIRECTORY:INTERNAL={source}\nCMAKE_GENERATOR:INTERNAL=Ninja\n"
+                f"CMAKE_MAKE_PROGRAM:FILEPATH={ninja}\n")
+        ninja = shutil.which("ninja") or self.skipTest("no ninja")
+        (self.build / "source").write_text("1")
+        (self.build / "build.ninja").write_text(
+            "rule cp\n  command = cp $in $out\n" + "".join(f"build {name}: cp source\n" for name in matrix.PROGRAMS))
+        cache(ROOT)
+        with self.assertRaisesRegex(matrix.BuildGuardError, "not up to date"):  # never built by this tree
+            matrix.require_current_build(self.build)
+        subprocess.run([ninja, "-C", str(self.build)], check=True, stdout=subprocess.DEVNULL)
+        matrix.require_current_build(self.build)
+        cache(self.root)
+        with self.assertRaisesRegex(matrix.BuildGuardError, "was built from"):
+            matrix.require_current_build(self.build)
+        cache(ROOT)
+        later = time.time() + 5
+        os.utime(self.build / "source", (later, later))
+        subprocess.run([ninja, "-C", str(self.build), matrix.PROGRAMS[0]], check=True, stdout=subprocess.DEVNULL)
+        with self.assertRaisesRegex(matrix.BuildGuardError, "not up to date"):  # only the other one is stale
+            matrix.require_current_build(self.build)
+
     def test_a_path_that_reports_no_uploads_is_not_gpu_upload(self) -> None:
         self.assertTrue(any(entry.startswith("no_upload_counted")
                             for entry in self.one("720p30-gpu_upload", "no_upload")["reasons"]))

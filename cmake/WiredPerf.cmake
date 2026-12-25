@@ -63,7 +63,7 @@ if(NOT CMAKE_CROSSCOMPILING)
         set_tests_properties(wired_perf_${suite} PROPERTIES TIMEOUT 180)
     endforeach()
     # #85 PR 9: the synthetic video matrix against fake programs, one entry per class (real-time cells).
-    foreach(group Outcomes Runs Refusals Tegrastats)
+    foreach(group Outcomes Runs Clip Refusals Tegrastats)
         add_test(NAME wired_perf_synthetic_matrix_${group} COMMAND "${Python3_EXECUTABLE}" -B
             "${CMAKE_SOURCE_DIR}/tests/perf/test_synthetic_matrix.py" "${group}")
         set_tests_properties(wired_perf_synthetic_matrix_${group} PROPERTIES TIMEOUT 180)
