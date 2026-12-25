@@ -124,6 +124,7 @@ core::Result<void> StateFileWriter::save(std::string data) {
     if (changed_.wait_for(lock, patience_, [this] { return result_.has_value(); })) return *result_;
     caller_waits_ = false;
     state_ = SaveState::pending;
+    failure_ = false;  // this value replaces the one that failed
     return {};
 }
 

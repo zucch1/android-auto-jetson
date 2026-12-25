@@ -350,13 +350,34 @@ TEST(StateFileWriter, NewestValueWinsAndTheDestructorFinishesIt) {
     ASSERT_FALSE(dir.path.empty());
     const auto file = dir.path / "state";
     {
+        faults::ScopedStall stall;  // outlives the writer, which is destroyed while stalled
         aa::ipc::StateFileWriter writer{file, std::chrono::milliseconds{20}};
-        faults::ScopedStall stall;
-        for (const auto* text : {"one", "two", "three"}) ASSERT_TRUE(writer.save(text));
+        for (const auto* text : {"one", "two", "three"}) EXPECT_TRUE(writer.save(text));
         EXPECT_EQ(writer.state(), aa::ipc::SaveState::pending);
         EXPECT_FALSE(std::filesystem::exists(file));
+        stall.release_after(std::chrono::milliseconds{100});
     }
     EXPECT_EQ(read(file), "three");
+}
+
+TEST(StateFileWriter, ANewerPendingSaveClearsAnUnreportedFailure) {
+    TempDir dir;
+    ASSERT_FALSE(dir.path.empty());
+    const auto folder = dir.path / "state.d";
+    ASSERT_TRUE(std::filesystem::create_directory(folder));
+    aa::ipc::StateFileWriter writer{folder / "state", std::chrono::milliseconds{20}};
+    {
+        faults::ScopedStall stall;
+        ASSERT_TRUE(writer.save("one"));
+        std::filesystem::remove_all(folder);  // the held write fails at its rename
+    }
+    EXPECT_FALSE(writer.flush());
+    EXPECT_EQ(writer.state(), aa::ipc::SaveState::failed);
+    ASSERT_TRUE(std::filesystem::create_directory(folder));
+    faults::ScopedStall stall;
+    ASSERT_TRUE(writer.save("two"));
+    EXPECT_EQ(writer.state(), aa::ipc::SaveState::pending);
+    EXPECT_FALSE(writer.take_failure());
 }
 
 TEST(DayNightSettings, UnwritableFileChangesNothing) {
