@@ -11,6 +11,7 @@
 //                            stuck-accessory | recovery-swap
 //                            unknown-accessory | persistent-accessory | reset-fails
 //                            unsupported-accessory | delayed-accessory
+//                            debounced-accessory-N | vanishes-on-reset
 //   AA_FAKE_LIBUSB_LOG       call-log file path (appended), one call per line
 //
 // Device model: one device on port path "1-2.1" (bus 1). Phone mode is
@@ -19,7 +20,9 @@
 // accessory mode does). "replacement" is a non-matching gadget (1234:5678)
 // that must never be touched by a phone-id selector. "stuck-accessory" starts
 // the device already in accessory mode; a software reset returns it to phone
-// mode (the scenario then becomes "happy"). "recovery-swap" shows the
+// mode (the scenario then becomes "happy"). "debounced-accessory-N" ignores N
+// resets first, as a phone does just after entering accessory mode (#505).
+// "vanishes-on-reset" leaves the port empty. "recovery-swap" shows the
 // accessory-mode device only to the FIRST libusb session (the probe's recovery
 // observation) and becomes a replacement gadget afterwards - the probe's
 // recovery reset must never touch it. Each libusb session is a fresh dlopen,
@@ -36,6 +39,7 @@
 #include <cstring>
 #include <mutex>
 #include <string>
+#include <string_view>
 #include <type_traits>
 
 namespace {
@@ -81,9 +85,13 @@ enum class Scenario {
     reset_fails,
     unsupported_accessory,
     delayed_accessory,
+    debounced_accessory,
+    vanishes_on_reset,
     accessory_ready,
     recovery_swap
 };
+
+constexpr std::string_view kDebounced = "debounced-accessory-";
 
 [[nodiscard]] Scenario scenario() {
     const std::string text{scenario_text()};
@@ -131,6 +139,12 @@ enum class Scenario {
     }
     if (text == "delayed-accessory") {
         return Scenario::delayed_accessory;
+    }
+    if (text.starts_with(kDebounced)) {
+        return Scenario::debounced_accessory;
+    }
+    if (text == "vanishes-on-reset") {
+        return Scenario::vanishes_on_reset;
     }
     if (text == "accessory-ready") {
         return Scenario::accessory_ready;
@@ -271,6 +285,8 @@ int libusb_init(ua::LibusbContext **ctx) {
               current == Scenario::unknown_accessory ||
               current == Scenario::persistent_accessory ||
               current == Scenario::persistent_accessory_new_address ||
+              current == Scenario::debounced_accessory ||
+              current == Scenario::vanishes_on_reset ||
               current == Scenario::reset_fails || current == Scenario::unsupported_accessory ||
               current == Scenario::accessory_ready || current == Scenario::recovery_swap)
                  ? Mode::accessory
@@ -560,10 +576,26 @@ int libusb_reset_device(ua::LibusbDeviceHandle *handle) {
         constexpr int kLibusbErrorOther = -99;
         return kLibusbErrorOther;
     }
-    if (scenario() == Scenario::persistent_accessory) {
+    if (scenario() == Scenario::persistent_accessory ||
+        scenario() == Scenario::persistent_accessory_new_address) {
         g_enumerations_until_present = 1;
         become_scenario("persistent-accessory-new-address");
         return ua::kLibusbSuccess;
+    }
+    if (scenario() == Scenario::debounced_accessory) {
+        const int left = std::atoi(scenario_text() + kDebounced.size());
+        if (left > 0) {
+            become_scenario((std::string{kDebounced} + std::to_string(left - 1)).c_str());
+            return ua::kLibusbSuccess;
+        }
+        g_mode = Mode::phone;
+        g_enumerations_until_present = 1;
+        become_scenario("happy");
+        return ua::kLibusbErrorNotFound;
+    }
+    if (scenario() == Scenario::vanishes_on_reset) {
+        become_scenario("absent");
+        return ua::kLibusbErrorNotFound;
     }
     // A software reset re-enumerates the device in its default (phone) mode.
     g_mode = Mode::phone;

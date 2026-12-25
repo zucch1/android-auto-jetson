@@ -2762,6 +2762,21 @@ TEST(WiredReceiverUsbRecovery, FailedResetIsIssuedOnlyOnceAcrossReconnectAttempt
     EXPECT_EQ(result.output.find("\"port\":\"1-2.1\""), std::string::npos) << result.output;
 }
 
+TEST(WiredReceiverUsbRecovery, PhoneStayingInAccessoryModeIsResetAgainAcrossReconnectSlices) {
+    // One-second slices share the reset count and time (#505): resets at 0 s and 3 s.
+    ASSERT_EQ(::setenv("AA_FAKE_LIBUSB_SCENARIO", "persistent-accessory", 1), 0);
+    runtime_fake_usb_from_attempt = 2;
+    runtime_extra_args = {"--reconnect-ms", "4500"};
+    const auto result = run_runtime(false, 8'000);
+    runtime_extra_args.clear();
+    runtime_fake_usb_from_attempt = 0;
+    ::unsetenv("AA_FAKE_LIBUSB_SCENARIO");
+
+    EXPECT_EQ(result.code, 1) << result.output;
+    EXPECT_EQ(count_substr(result.output, "\"status\":\"issued\""), 2U) << result.output;
+    EXPECT_EQ(count_substr(result.output, "\"status\":\"ok\""), 2U) << result.output;
+}
+
 TEST(WiredReceiver, RequiredUsbSerialAdmitsTheSamePhoneAcrossReconnects) {
     // Given the qualification pin naming the attached phone's USB serial.
     runtime_extra_args = {"--require-usb-serial", "SYNTHETIC"};

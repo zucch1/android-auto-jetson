@@ -839,7 +839,7 @@ This is the standalone flow. In managed mode the receiver opens the request itse
 3. **Inspect candidate:** Consumer calls `GetPairingCandidate(request_id)` (`1.1.0+`) -> receives `transport` (`"wired"`), `label` (per-process pseudonym matching `phone_id` in the refusal log, not a persistent `phone_id`), and `strength` (`"serial-backed"`). Confirming before calling `GetPairingCandidate` is refused and closes the request.
 4. **Present to human:** Show `label` in infotainment's UI and obtain an explicit yes/no.
 5. **Confirm or decline:** Subscribe to `PairingCompleted` *before* calling `ConfirmPhonePairing` on the wired path. Call `ConfirmPhonePairing(request_id)` to approve durably (emits `PairingOpened` and `PairingCompleted(request_id, "approved")`), or `CancelPhonePairing(request_id)` to decline without writing (`"cancelled"`). If directory `fsync` fails after bounded retries, `ConfirmPhonePairing` returns `Error.NotDurable` and closes the request (`"not_durable"`) — never report approval as succeeded. A durable confirm *is* the completed enrolment: `WiredEnrolment::pairing_confirmed` sets its completion result while handling the call, and the receiver's enrolment loop then closes the bus and exits (`wired_enrolment_approved`, exit 0). Because the receiver exits immediately after a durable confirm, polling `GetPairingOutcome` afterwards can lose the service even though `PairingCompleted` was already emitted; wired consumers must take the final result from the `ConfirmPhonePairing` reply or the `PairingCompleted` terminal signal. Do **not** call `CancelPhonePairing` after a durable confirm — the receiver can exit before serving it and the approval needs no closing (it stays; if called before exit, it does not overwrite `"approved"`).
-6. **Restart the receiver:** Restart `aa-wired-receiver` after approval for a fresh admission check. If the phone is still in accessory mode, the receiver issues a targeted USB reset and waits for phone mode so it can check the full approved identity on the selected port.
+6. **Restart the receiver:** Restart `aa-wired-receiver` after approval for a fresh admission check. If the phone is still in accessory mode, the receiver issues a targeted USB reset, repeated up to 5 times at 3 s intervals while the phone stays in accessory mode, and waits for phone mode so it can check the full approved identity on the selected port.
 
 #### Timing limits
 
@@ -875,7 +875,8 @@ the wired lifecycle reports `failed` and the receiver exits. The packaged
 supervisor starts its wired worker with a 5 s window, so wireless can take
 over soon after an unplug. A phone still plugged in goes back through
 arbitration: a new wired worker starts after the backoff, unless wireless has
-started a session or bootstrap in the meantime. A live wireless session is
+started a session or bootstrap in the meantime. That worker can take about 17 s
+to give up on a phone that never leaves accessory mode (#505). A live wireless session is
 never preempted.
 
 ### Receiver Properties

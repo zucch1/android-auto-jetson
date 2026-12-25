@@ -237,7 +237,7 @@ if(NOT CMAKE_CROSSCOMPILING)
     # Exercise the receiver retry loop with the production libusb adapter and a fake USB runtime.
     add_test(NAME wired_receiver_usb_recovery COMMAND aa_wired_e2e_test
         --gtest_filter=WiredReceiverUsbRecovery.*)
-    set_tests_properties(wired_receiver_usb_recovery PROPERTIES TIMEOUT 20)
+    set_tests_properties(wired_receiver_usb_recovery PROPERTIES TIMEOUT 60)
     add_test(NAME wired_enrolment COMMAND aa_wired_e2e_test --gtest_filter=WiredEnrolment.*:WiredEnrolFlow.*:WiredEnrolAnswerReader.*)
     set_tests_properties(wired_enrolment PROPERTIES TIMEOUT 60)
     # #133 receiver enrolment end to end over a real session bus (own budget:

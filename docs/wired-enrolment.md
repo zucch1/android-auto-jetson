@@ -63,7 +63,8 @@ outstanding request without writing anything.
   durable (step 7) logs `wired_enrolment_not_durable` and exits 1. After a
   durable approval, start the receiver again for a fresh admission check.
   The receiver resets a phone still in accessory mode and checks its
-  phone-mode identity within the 15-second startup open window. A serial-backed
+  phone-mode identity. If the phone stays in accessory mode, it resets it again
+  for up to 12 seconds and gives up 5 seconds after the last reset. A serial-backed
   approval works on any selected port. After a live link loss, the receiver allows
   30 seconds by default to return to active projection. Use `--reconnect-ms` to
   configure that window (1–120000 ms).

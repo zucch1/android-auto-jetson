@@ -31,8 +31,15 @@ inline constexpr unsigned kBulkTransferTimeoutMs = 200;
 // (tools/target/usb_aoa_libusb.py REENUMERATE_TIMEOUT_S is 15 s).
 inline constexpr core::Milliseconds kAccessoryWaitMs{15'000};
 
-// Bounded wait for a reset accessory-mode device to re-enumerate in phone mode.
+// Bounded wait after a reset for the device to re-enumerate in phone mode.
 inline constexpr core::Milliseconds kResetReenumWaitMs{5'000};
+
+// For about 10 s after AOA START, Android ignores the short disconnect a reset
+// causes and stays in accessory mode (#505). Reset again while it does: the
+// last of these resets lands 12 s after the first, and a phone that never
+// leaves accessory mode times out kResetReenumWaitMs later.
+inline constexpr core::Milliseconds kResetRetryMs{3'000};
+inline constexpr unsigned kMaxResets = 5;
 
 // One claimed accessory bulk pipe (IN 0x81 / OUT 0x01). A zero read/write count
 // means the bounded transfer timed out with no data - NOT end-of-stream. A
