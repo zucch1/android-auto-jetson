@@ -10,7 +10,10 @@
 
 #include "UsbAoaDevice.hpp"
 
+#include <chrono>
 #include <memory>
+#include <optional>
+#include <vector>
 
 namespace aa::transport::usb_adapter {
 
@@ -39,6 +42,11 @@ class UsbAoaEndpoint final : public ByteEndpoint {
     void set_io_deadline(core::Deadline::Clock::time_point until) noexcept override {
         io_deadline_ = until;
     }
+    [[nodiscard]] bool set_peer_silence_limit(
+        std::optional<std::chrono::milliseconds> limit) noexcept override {
+        silence_limit_ = limit;
+        return true;
+    }
     [[nodiscard]] core::Result<std::size_t> read(std::span<std::byte> buffer,
                                                  const core::CancellationToken &token) override;
     [[nodiscard]] core::Result<std::optional<std::size_t>>
@@ -58,6 +66,14 @@ class UsbAoaEndpoint final : public ByteEndpoint {
     UsbAoaEndpoint(std::unique_ptr<AoaLinkFactory> factory, UsbDeviceSelector selector,
                    AoaAccessoryInfo info, WiredAdmission admit) noexcept;
 
+    // One pipe read that keeps the silence count. Zero is still a timeout.
+    [[nodiscard]] core::Result<std::size_t> listen(std::span<std::byte> buffer, unsigned timeout_ms);
+    // After a write slice that moved nothing: is the phone still sending?
+    [[nodiscard]] core::Result<void> listen_while_blocked(std::chrono::milliseconds blocked);
+    // `timeout_ms`, shortened to end when the silence limit is reached.
+    [[nodiscard]] unsigned silence_slice_ms(unsigned timeout_ms) const noexcept;
+    [[nodiscard]] std::size_t take_early_bytes(std::span<std::byte> buffer);
+
     std::unique_ptr<AoaLinkFactory> factory_;
     UsbDeviceSelector selector_;
     AoaAccessoryInfo info_;
@@ -71,6 +87,11 @@ class UsbAoaEndpoint final : public ByteEndpoint {
     bool opened_{false};
     bool terminal_{false};
     core::Deadline::Clock::time_point io_deadline_{core::Deadline::Clock::time_point::max()};
+    std::optional<std::chrono::milliseconds> silence_limit_;
+    // Time spent inside transfers since the phone's last byte. Not wall-clock time: while this
+    // thread is busy elsewhere nobody listens, and that must not look like a silent phone.
+    core::Deadline::Clock::duration silence_{};
+    std::vector<std::byte> early_bytes_; // read during a blocked write, for the next read
 };
 
 // The connection pipeline behind open()/connect_usb_aoa(): discovery + switch

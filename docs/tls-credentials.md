@@ -166,7 +166,7 @@ when the handshake completes and holds for the rest of the link whatever later
 happens to the cipher (a seal failure or mid-session revoke clears `is_active()`
 but never re-admits plaintext). A fresh link builds a fresh reassembler. The
 rule applies to HU-inbound traffic only; the HU still sends plaintext
-AuthComplete and PingResponse, so peer-side test readers of HU output construct
+AuthComplete and PingResponse (its own USB PingRequests are encrypted), so peer-side test readers of HU output construct
 their `MessageReassembler` with `PlaintextAfterHandshake::allow`. No plaintext
 exception exists (not even for ping): the real phone encrypted everything.
 A failed cipher setup (credential or cipher configuration) is reported by the

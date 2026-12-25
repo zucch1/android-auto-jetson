@@ -787,13 +787,14 @@ TEST_F(AvSinkWire, RequestVideoIdrPartialRestoreFailureLeavesNativeWithoutReplay
          {p::VideoFocusMode::projected, p::VideoFocusMode::projected_no_input_focus}) {
         SCOPED_TRACE(initial_mode == p::VideoFocusMode::projected ? "projected" : "projected_no_input_focus");
         std::vector<Bytes> local_sent;
+        auto fail_code = aa::ErrorCode::transport_io;
         std::optional<std::size_t> fail_at_attempt;
         std::size_t attempts = 0;
         Raw local_raw;
         aa::channels::AvSink v{video(), local_raw, [&](Bytes payload) -> aa::core::Result<void> {
             const auto attempt = ++attempts;
             if (fail_at_attempt && attempt == *fail_at_attempt) {
-                return aa::Error{aa::ErrorCode::transport_io};
+                return aa::Error{fail_code};
             }
             local_sent.push_back(std::move(payload));
             return {};
@@ -816,6 +817,14 @@ TEST_F(AvSinkWire, RequestVideoIdrPartialRestoreFailureLeavesNativeWithoutReplay
         EXPECT_EQ(first_fail.error().code(), aa::ErrorCode::transport_io);
         EXPECT_TRUE(v.video_projecting());
         EXPECT_EQ(v.input_focus_allowed(), initial_mode == p::VideoFocusMode::projected);
+
+        // A phone found dead during the restore ends the link, not the receiver (#504).
+        fail_code = aa::ErrorCode::transport_peer_silent;
+        fail_at_attempt = attempts + 2;
+        const auto silent = v.request_video_idr(true);
+        ASSERT_FALSE(silent);
+        EXPECT_EQ(silent.error().code(), aa::ErrorCode::transport_peer_silent);
+        fail_code = aa::ErrorCode::transport_io;
 
         // Second-send failure (after native succeeded) transitions to native and returns typed error.
         const auto sent_before = local_sent.size();

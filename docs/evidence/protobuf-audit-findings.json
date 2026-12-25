@@ -73,7 +73,7 @@
      },
      {
       "contains": "case protocol::kVideoUiConfigPeerUpdate:",
-      "lines": "385",
+      "lines": "387",
       "path": "src/channels/AvSink.cpp"
      }
     ],
@@ -524,12 +524,12 @@
     "citations": [
      {
       "contains": "case protocol::ControlMessageId::service_discovery_request: {",
-      "lines": "718",
+      "lines": "766",
       "path": "src/app/WiredSession.cpp"
      },
      {
       "contains": "if (auto sent = announce_services(); !sent) {",
-      "lines": "725",
+      "lines": "773",
       "path": "src/app/WiredSession.cpp"
      }
     ],
@@ -996,7 +996,7 @@
      "evidence": [
       {
        "contains": "if (auto sent = announce_services(); !sent) {",
-       "lines": "725",
+       "lines": "773",
        "path": "src/app/WiredSession.cpp"
       }
      ],
@@ -1015,7 +1015,7 @@
     "citations": [
      {
       "contains": "case protocol::ControlMessageId::service_discovery_request: {",
-      "lines": "718",
+      "lines": "766",
       "path": "src/app/WiredSession.cpp"
      }
     ],
@@ -1040,7 +1040,7 @@
      "evidence": [
       {
        "contains": "auto request = protocol::decode_channel_open_request(message.payload);",
-       "lines": "611",
+       "lines": "659",
        "path": "src/app/WiredSession.cpp"
       }
      ],
@@ -1061,12 +1061,12 @@
     "citations": [
      {
       "contains": "auto request = protocol::decode_channel_open_request(message.payload);",
-      "lines": "611",
+      "lines": "659",
       "path": "src/app/WiredSession.cpp"
      },
      {
       "contains": "request = protocol::decode_in_band_channel_open_request(message.payload);",
-      "lines": "613",
+      "lines": "661",
       "path": "src/app/WiredSession.cpp"
      }
     ],
@@ -1654,7 +1654,7 @@
      "evidence": [
       {
        "contains": "protocol::encode_input_report(outgoing, static_cast<std::uint64_t>(deps_.clock.now().count));",
-       "lines": "1042",
+       "lines": "1096",
        "path": "src/app/WiredSession.cpp"
       }
      ],
@@ -1684,7 +1684,7 @@
     "citations": [
      {
       "contains": "protocol::encode_input_report(outgoing, static_cast<std::uint64_t>(deps_.clock.now().count));",
-      "lines": "1042",
+      "lines": "1096",
       "path": "src/app/WiredSession.cpp"
      },
      {

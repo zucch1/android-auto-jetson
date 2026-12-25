@@ -193,12 +193,20 @@ class WiredSession final {
     // route it (control -> negotiation reply, media -> the registered sink).
     // Returns true when a complete message was routed. A transport/reassembly
     // failure is returned typed (and the underlying channel is terminal).
+    // While a USB session is active it also returns false when a ping is due.
     [[nodiscard]] core::Result<bool> poll_transport();
     // From a receive checkpoint only. Wake this read with the original
     // write error, leaving the session cancellation token usable for recovery.
     void interrupt_receive(Error error) noexcept;
     // Service budget only: idle/incomplete input yields false, not a timeout.
     [[nodiscard]] core::Result<bool> poll_transport(core::Deadline::Clock::time_point until);
+
+    // An active USB session pings the phone this often, and once the phone has answered a ping
+    // the link ends with transport_peer_silent after kPeerSilenceLimit without a single byte.
+    // Recovery must finish within 5 s and the USB reset plus reconnect take about 2.5 s of that.
+    // The phone gets at least the difference of the two, 1 s, to answer.
+    static constexpr std::chrono::milliseconds kPingInterval{500};
+    static constexpr std::chrono::milliseconds kPeerSilenceLimit{1500};
 
     // ---- Input (task 26) ----
     // Capability-gate one display input event and forward the normalized event
@@ -300,6 +308,9 @@ class WiredSession final {
     }
     [[nodiscard]] std::uint64_t version_responses() const noexcept { return version_responses_; }
     [[nodiscard]] std::uint64_t pings_answered() const noexcept { return pings_answered_; }
+    // The longest wait for an answer to our own pings in the whole run, to compare with
+    // kPeerSilenceLimit. nullopt: none answered.
+    [[nodiscard]] std::optional<std::chrono::milliseconds> slowest_ping() const noexcept { return slowest_ping_; }
     [[nodiscard]] std::uint64_t encapsulated_ssls() const noexcept { return encapsulated_ssls_; }
     [[nodiscard]] std::uint64_t auth_completes() const noexcept { return auth_completes_; }
 
@@ -352,6 +363,10 @@ class WiredSession final {
     bool sending_goodbye_{};
     [[nodiscard]] core::Result<void> send_frame(std::span<const std::byte> frame);
     [[nodiscard]] Error io_error(Error reason, const core::Deadline &deadline);
+    // Ping an active phone when due. Nothing else shows that Android Auto died on USB (#504):
+    // the phone stays in accessory mode and the bus looks healthy.
+    [[nodiscard]] core::Result<void> service_ping();
+    void note_ping_answer() noexcept;
     [[nodiscard]] core::Result<bool>
     poll_transport_impl(std::optional<core::Deadline::Clock::time_point> until);
 
@@ -431,6 +446,11 @@ class WiredSession final {
     std::uint64_t channel_opens_{0};
     core::DeadlineCancellation* active_receive_{};
     std::optional<Error> receive_error_;
+    std::optional<core::Deadline::Clock::time_point> ping_due_{};     // set while pinging
+    std::optional<core::Deadline::Clock::time_point> ping_waiting_{}; // oldest unanswered ping
+    std::optional<std::chrono::milliseconds> slowest_ping_{};
+    // The link ended this way, perhaps in a send whose caller dropped the error.
+    bool peer_silent_{false};
     bool phone_navigation_focus_{true};
     bool navigation_policy_sent_{true};
     std::optional<bool> navigation_request_;

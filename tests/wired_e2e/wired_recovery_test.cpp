@@ -23,6 +23,8 @@
 //                                 never a crash or a delivery.
 //   * unknown-phone attempts    -> a synthetic identity absent from the store
 //                                 fails closed at discovery AND on reconnect.
+//   * phone goes silent on USB -> the session pings it and ends the link as
+//                                 transport_peer_silent, over the real USB endpoint.
 //   * phone lock/unlock + AA restart -> the session-side pause/resume/restart
 //                                 equivalent (degrade/recover + link_lost/reconnect).
 //
@@ -31,7 +33,11 @@
 
 #include "harness.hpp"
 
+#include "../../src/transport/usb_adapter/UsbAoaEndpoint.hpp"
 #include "../session/Fakes.hpp"
+#include "../transport/UsbAoaFakes.hpp"
+
+#include <aa/transport/UsbByteTransport.hpp>
 
 #include <aa/session/Clock.hpp>
 
@@ -41,6 +47,7 @@
 #include <cstddef>
 #include <memory>
 #include <span>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -64,7 +71,8 @@ const aa::trust::PhoneIdentity kUnknown{"recovery-unknown"};
 // channel traffic, and one discovery + one channel-open request complete the
 // task-30 happy path. Returns the link's negotiated cipher via `cipher`
 // (optional; nullable) so callers can seal media with it.
-void drive_to_active(app::WiredSession &session, ScriptedTransport &transport,
+template <typename Phone>
+void drive_to_active(app::WiredSession &session, Phone &transport,
                      wiredtest::FakeHandshakeCipher **cipher = nullptr) {
     auto owned = std::make_unique<wiredtest::FakeHandshakeCipher>();
     auto *bound = owned.get();
@@ -896,6 +904,160 @@ TEST(WiredRecoveryRealClock, RecoveryCompletesBoundedWorkOnSteadyClock) {
 
     EXPECT_EQ(session.state(), ss::State::active);
     EXPECT_LT(std::chrono::duration_cast<std::chrono::milliseconds>(elapsed).count(), 5'000);
+}
+
+// ---------------------------------------------------------------------------
+// Android Auto dies on the phone while it projects over USB (#504): the bus
+// stays healthy, so only the missing answers to our pings show it. The real
+// USB endpoint and transport run over a scripted bulk pipe, in real time.
+// ---------------------------------------------------------------------------
+
+class WiredRecoverySilentPhone : public ::testing::Test {
+  public:
+    using Clock = std::chrono::steady_clock;
+    static constexpr auto kLimit = app::WiredSession::kPeerSilenceLimit;
+
+    void SetUp() override {
+        trust_.set(kApproved, aa::trust::Decision::approved);
+        auto factory = std::make_unique<aa::test::usb_aoa::FakeLinkFactory>();
+        auto *link = factory.get();
+        auto endpoint = tr::usb_adapter::UsbAoaEndpoint::make(
+            std::move(factory), tr::UsbDeviceSelector{"1-2.1"}, tr::AoaAccessoryInfo{},
+            [](const aa::trust::WiredIdentity &) { return true; });
+        ASSERT_TRUE(endpoint.has_value());
+        auto framed = tr::UsbByteTransport::over_endpoint(std::move(endpoint).value());
+        ASSERT_TRUE(framed.has_value());
+        transport_ = std::move(framed).value();
+        pipe_ = link->pipe();
+        ASSERT_TRUE(session_.configure(wiredtest::golden_services()).has_value());
+        session_.attach_transport(transport_.get());
+        ASSERT_NO_FATAL_FAILURE(drive_to_active(session_, *this));
+    }
+
+    // The phone's side of the pipe.
+    void push_inbound(const std::vector<std::byte> &frame) { pipe_->push_in(frame); }
+
+    [[nodiscard]] int pings_received() {
+        const auto out = pipe_->state()->out_bytes();
+        auto frames = phone_parser_.feed(std::span{out}.subspan(phone_read_));
+        phone_read_ = out.size();
+        int pings = 0;
+        wiredtest::FakeHandshakeCipher cipher{1};
+        (void)cipher.step_handshake();
+        for (const auto &bytes : frames.value()) {
+            const auto frame = tr::decode_frame(bytes).value();
+            if (frame.header.channel != 0 || frame.header.encryption != tr::Encryption::encrypted) { continue; }
+            if (proto::decode_ping_request(cipher.open(frame.payload).value())) { ++pings; }
+        }
+        return pings;
+    }
+
+    void answer_pings() {
+        for (int ping = pings_received(); ping > 0; --ping) {
+            push_inbound(wiredtest::encrypted_control_frame(proto::encode(proto::PingResponse{1, {}}).value()));
+        }
+    }
+
+    // Runs the session for `span`, calling `phone` after every short poll.
+    template <typename PhoneTurn>
+    aa::core::Result<void> run_for(Clock::duration span, PhoneTurn phone) {
+        for (const auto end = Clock::now() + span; Clock::now() < end;) {
+            if (auto polled = session_.poll_transport(Clock::now() + std::chrono::milliseconds{20}); !polled) {
+                return polled.error();
+            }
+            phone();
+        }
+        return {};
+    }
+
+    void answer_first_ping() {
+        // Sent at once, not after the interval: until its answer a dead phone goes unnoticed.
+        ASSERT_TRUE(run_for(app::WiredSession::kPingInterval / 2, [&] { answer_pings(); }).has_value());
+        ASSERT_TRUE(session_.slowest_ping().has_value());
+    }
+
+    aa::ErrorCode poll_until_error() {
+        for (;;) {
+            if (auto polled = session_.poll_transport(); !polled) { return polled.error().code(); }
+        }
+    }
+
+    ss::test::MapTrustStore trust_;
+    ss::test::ManualClock clock_;
+    CaptureSink capture_;
+    diag::Diagnostics diagnostics_{capture_};
+    std::unique_ptr<tr::Transport> transport_;
+    aa::test::usb_aoa::FakeBulkPipe *pipe_{};
+    app::WiredSession session_{{trust_, clock_, diagnostics_}, app::WiredSessionConfig{}};
+    tr::FrameStreamParser phone_parser_;
+    std::size_t phone_read_{};
+};
+
+TEST_F(WiredRecoverySilentPhone, SilenceEndsTheLinkInTimeAndAFreshLinkRecovers) {
+    ASSERT_NO_FATAL_FAILURE(answer_first_ping());
+    const auto silent_since = Clock::now();
+    EXPECT_EQ(poll_until_error(), aa::ErrorCode::transport_peer_silent);
+    const auto took = Clock::now() - silent_since;
+    EXPECT_GT(took, kLimit - std::chrono::milliseconds{800});
+    EXPECT_LT(took, kLimit + std::chrono::milliseconds{1000});
+    EXPECT_LT(*session_.slowest_ping(), kLimit);
+
+    ScriptedTransport fresh;
+    ASSERT_TRUE(session_.apply(ss::Event::link_lost).has_value());
+    session_.attach_transport(&fresh);
+    complete_recovery(session_, fresh);
+    // This double cannot watch for silence, as Wi-Fi: no pings go out on it.
+    const auto sent = fresh.sent_count();
+    for (int turn = 0; turn < 2; ++turn) {
+        fresh.push_inbound(wiredtest::encrypted_control_frame({std::byte{0}, std::byte{255}}));
+        EXPECT_TRUE(session_.poll_transport().has_value());
+        std::this_thread::sleep_for(app::WiredSession::kPingInterval + std::chrono::milliseconds{50});
+    }
+    EXPECT_EQ(fresh.sent_count(), sent);
+}
+
+TEST_F(WiredRecoverySilentPhone, SlowPhoneThatStillSendsBytesIsKept) {
+    ASSERT_NO_FATAL_FAILURE(answer_first_ping());
+    auto next = Clock::now();
+    const auto ran = run_for(kLimit * 2, [&] { // never answers a ping again
+        if (Clock::now() < next) { return; }
+        next = Clock::now() + std::chrono::milliseconds{800};
+        push_inbound(wiredtest::encrypted_control_frame({std::byte{0}, std::byte{255}}));
+    });
+    EXPECT_TRUE(ran.has_value()) << aa::to_string(ran.error().code());
+}
+
+TEST_F(WiredRecoverySilentPhone, PhoneThatNeverAnsweredAPingIsKept) {
+    int pings = 0;
+    const auto ran = run_for(kLimit + std::chrono::milliseconds{700}, [&] { pings += pings_received(); });
+    EXPECT_TRUE(ran.has_value()) << aa::to_string(ran.error().code());
+    EXPECT_GE(pings, 2);
+    EXPECT_FALSE(session_.slowest_ping().has_value());
+}
+
+TEST_F(WiredRecoverySilentPhone, OwnStallIsNotPhoneSilence) {
+    ASSERT_NO_FATAL_FAILURE(answer_first_ping());
+    std::this_thread::sleep_for(kLimit + std::chrono::milliseconds{300});
+    const auto ran = run_for(std::chrono::milliseconds{700}, [&] { answer_pings(); });
+    EXPECT_TRUE(ran.has_value()) << aa::to_string(ran.error().code());
+}
+
+TEST_F(WiredRecoverySilentPhone, DeadAppThatStopsReadingIsFoundInTheBlockedPing) {
+    ASSERT_NO_FATAL_FAILURE(answer_first_ping());
+    pipe_->block_writes = true;
+    const auto silent_since = Clock::now();
+    EXPECT_EQ(poll_until_error(), aa::ErrorCode::transport_peer_silent);
+    EXPECT_LT(Clock::now() - silent_since, kLimit + std::chrono::milliseconds{1000});
+}
+
+TEST_F(WiredRecoverySilentPhone, SilenceFoundByAnotherSendIsReportedByTheNextPoll) {
+    ASSERT_NO_FATAL_FAILURE(answer_first_ping());
+    pipe_->block_writes = true;
+    // As for a touch, whose result the receiver only logs.
+    const auto sent = session_.send_audio_focus({proto::AudioFocusState::gain, false});
+    ASSERT_FALSE(sent.has_value());
+    EXPECT_EQ(sent.error().code(), aa::ErrorCode::transport_peer_silent);
+    EXPECT_EQ(poll_until_error(), aa::ErrorCode::transport_peer_silent);
 }
 
 } // namespace

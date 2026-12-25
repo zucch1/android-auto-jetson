@@ -5,6 +5,7 @@
 #include <aa/core/Deadline.hpp>
 #include <aa/core/Result.hpp>
 
+#include <chrono>
 #include <cstddef>
 #include <functional>
 #include <memory>
@@ -30,6 +31,11 @@ public:
     // recursively operate the endpoint/transport. Empty preserves other callers.
     // NOLINTNEXTLINE(performance-unnecessary-value-param): overrides take ownership.
     virtual void set_io_checkpoint(std::function<void()> checkpoint) { (void)checkpoint; }
+    // See Transport::set_peer_silence_limit().
+    [[nodiscard]] virtual bool set_peer_silence_limit(std::optional<std::chrono::milliseconds> limit) noexcept {
+        (void)limit;
+        return false;
+    }
     virtual ~ByteEndpoint() = default;
     ByteEndpoint() = default;
     ByteEndpoint(const ByteEndpoint&) = delete;

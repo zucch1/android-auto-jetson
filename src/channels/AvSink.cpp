@@ -172,6 +172,8 @@ core::Result<void> AvSink::request_video_idr(bool focus_transition) {
     if (auto restore = send(protocol::encode(protocol::VideoFocusNotification{prior_focus, true}));
         !restore) {
         if (!screen_visible_) return {};
+        // A dead phone has no focus to restore; the owner reconnects.
+        if (restore.error().code() == ErrorCode::transport_peer_silent) return restore.error();
         // The phone may have already received native focus while restore failed;
         // do not claim projected focus or allow replay — escalate as terminal.
         focus_ = protocol::VideoFocusMode::native;

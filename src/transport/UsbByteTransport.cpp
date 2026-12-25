@@ -69,6 +69,10 @@ void UsbByteTransport::set_io_checkpoint(std::function<void()> checkpoint) {
     }
 }
 
+bool UsbByteTransport::set_peer_silence_limit(std::optional<std::chrono::milliseconds> limit) noexcept {
+    return impl_ && impl_->endpoint->set_peer_silence_limit(limit);
+}
+
 core::Result<void> UsbByteTransport::send(std::span<const std::byte> frame) {
     if (!impl_) {
         return Error{ErrorCode::transport_closed};
