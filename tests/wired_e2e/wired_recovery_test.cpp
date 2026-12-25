@@ -971,7 +971,8 @@ class WiredRecoverySilentPhone : public ::testing::Test {
     }
 
     void answer_first_ping() {
-        ASSERT_TRUE(run_for(std::chrono::milliseconds{700}, [&] { answer_pings(); }).has_value());
+        // Sent at once, not after the interval: until its answer a dead phone goes unnoticed.
+        ASSERT_TRUE(run_for(app::WiredSession::kPingInterval / 2, [&] { answer_pings(); }).has_value());
         ASSERT_TRUE(session_.slowest_ping().has_value());
     }
 

@@ -611,8 +611,8 @@ core::Result<void> WiredSession::service_ping() {
     const auto now = core::Deadline::Clock::now();
     if (!ping_due_) {
         // A link that cannot watch for silence (Wi-Fi watches TCP instead) gets no pings.
-        if (transport_->set_peer_silence_limit(std::nullopt)) { ping_due_ = now + kPingInterval; }
-        return {};
+        if (!transport_->set_peer_silence_limit(std::nullopt)) { return {}; }
+        ping_due_ = now; // at once: a phone that dies before its first answer goes unnoticed
     }
     if (now < *ping_due_ || outbound_in_progress()) { return {}; }
     ping_due_ = now + kPingInterval;
