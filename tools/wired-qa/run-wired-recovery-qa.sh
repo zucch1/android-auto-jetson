@@ -844,6 +844,17 @@ dip_attributed() {
 # (dip/rejection) + recovery inside the budget window (bounded-wait evidence)
 # + real media delivery. Anything unobservable is BLOCKED, never PASS.
 
+# The bus can say projecting a moment before the log has the active record.
+wait_active_event() {
+    probe_deadline "$1" || return 1
+    local deadline="$PROBE_DEADLINE_NS"
+    while before_deadline "$deadline"; do
+        remote "grep -q '\"event\":\"active\"' /dev/shm/aa-wired-receiver.log 2>/dev/null" >/dev/null 2>&1 && return 0
+        sleep 0.1
+    done
+    return 1
+}
+
 scenario_receiver_restart() {
     local recovery="" offset retries_before restart_ns
     # The stack is already up and projecting (item 4 setup): this scenario only
@@ -885,7 +896,7 @@ scenario_receiver_restart() {
     # records emitted after the relaunch count (#90 review 4).
     offset="0@${restart_ns}"
     if wait_projecting "${SCENARIO_BUDGET_MS}"; then
-        if ! remote "grep -q '\"event\":\"active\"' /dev/shm/aa-wired-receiver.log 2>/dev/null && echo ok" >/dev/null 2>&1; then
+        if ! wait_active_event 2000; then
             record receiver_restart FAILED "${recovery}" "$(retry_delta "${retries_before}")" "session_active_not_observed" "no_active_event"
             return
         fi
@@ -1490,6 +1501,12 @@ row_audit() { # name -> flags for that row's logs
         "$complete" "$state" "$media" "$runtime" "$late"
 }
 log_flag() { [[ " ${row_flags} " == *" $1=1 "* ]]; }
+# The restarted session's active record was not seen: lost, or only late?
+missing_active_taint() {
+    if ! log_flag complete; then echo receiver_log_incomplete
+    elif log_flag state_lost; then echo receiver_state_log_lost
+    elif log_flag late_delivery; then echo receiver_log_late; fi
+}
 log_taint() { # status detail evidence -> prints the taint reason, or nothing
     local status="$1" detail="$2" evidence="${3:-}"
     if [[ "$status" == PASS ]]; then
@@ -1499,7 +1516,9 @@ log_taint() { # status detail evidence -> prints the taint reason, or nothing
     fi
     [[ "$status" == FAILED ]] || return 0
     case "$detail" in
-        no_active_event|dip_not_attributed_to_intended_device)
+        no_active_event)
+            missing_active_taint ;;
+        dip_not_attributed_to_intended_device)
             if ! log_flag complete; then echo receiver_log_incomplete
             elif log_flag state_lost; then echo receiver_state_log_lost; fi ;;
         no_media_evidence_after_recovery)
@@ -1513,6 +1532,7 @@ log_taint() { # status detail evidence -> prints the taint reason, or nothing
             # whose content failed it (approved or other port, activation):
             # only the passing attributed rejection is timed by its log.
             case "$evidence" in
+                session_active_not_observed) missing_active_taint ;;
                 *pump*|*input*|*media*|attributed_rejection|attributed_rejection+approved_control|dip+*)
                     if log_flag late_delivery; then echo receiver_log_late; fi ;;
             esac ;;
