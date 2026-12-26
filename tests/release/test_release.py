@@ -134,7 +134,7 @@ class ReleaseWorkflowTests(unittest.TestCase):
             self.assertIn("provenance_diff:        none", out)
             self.assertIn("5. Required Evidence & Pre-Release Checklist", out)
             self.assertIn("NOT Jetson or phone qualification", out)
-            self.assertIn("[MISSING] wired-qualification", out)
+            self.assertIn("[VALID_FORMAT_UNBOUND] wired-qualification", out)
             self.assertIn("[MISSING] wireless-qualification", out)
             self.assertIn("[OPEN] historical-key-counsel", out)
             self.assertIn("[OPEN] old-local-key-copies-cleanup", out)
