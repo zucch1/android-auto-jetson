@@ -760,6 +760,7 @@ adb_port_map() {
 # store unless another is named: an unapproved device fails admission and the receiver records the
 # link-error event (exit 3). Distinct sockets and --no-bus keep the attempt
 # from contending with the live session's endpoints.
+# The receiver opens sockets only in a folder of this user's with mode 0700.
 ATTEMPT_RC=0
 drive_admission_attempt() { # port [approved list; default: the run's own]
     local args="--port $(shq "$1")" store="${2:-$STORE}"
@@ -768,7 +769,7 @@ drive_admission_attempt() { # port [approved list; default: the run's own]
     ATTEMPT_LAUNCHED=1 SCENARIO_ATTEMPT=1
     # A stale attempt log from an earlier run must never be audited as this one.
     remote "rm -f /dev/shm/aa-wired-receiver-attempt.log; true" >/dev/null 2>&1 || true
-    remote "$(shq "$RECEIVER") ${args} --no-bus --duration-ms 3000 --video-socket /dev/shm/aa-attempt-video.sock --input-socket /dev/shm/aa-attempt-input.sock > /dev/shm/aa-wired-receiver-attempt.log 2>&1" >/dev/null 2>&1 || ATTEMPT_RC=$?
+    remote "$(shq "$RECEIVER") ${args} --no-bus --duration-ms 3000 --video-socket /run/user/\$(id -u)/aa-attempt-video.sock --input-socket /run/user/\$(id -u)/aa-attempt-input.sock > /dev/shm/aa-wired-receiver-attempt.log 2>&1" >/dev/null 2>&1 || ATTEMPT_RC=$?
 }
 
 attempt_window() {
@@ -1196,15 +1197,18 @@ remove_unlisted_store() {
     UNLISTED_DIR=""
 }
 
-# Accessory mode is Google's vendor id; anything else is the phone's own mode.
-wait_phone_mode() {
-    local vendor
+# Puts the phone back in its own USB mode, as if just plugged in. In accessory
+# mode (18d1:2d00 to 2d05) it is off adb for a few seconds and shows another
+# identity. Leaving the mode drops the bus, which can fail the adb command.
+return_to_phone_mode() { # adb serial
+    local id
+    remote "timeout 15 adb -s $(shq "$1") wait-for-device && adb -s $(shq "$1") shell svc usb setFunctions mtp" >/dev/null 2>&1 || true
     probe_deadline 15000 || return 1
     local deadline="$PROBE_DEADLINE_NS"
     while before_deadline "$deadline"; do
         sleep 1
-        vendor="$(remote "cat /sys/bus/usb/devices/${PORT_Q}/idVendor 2>/dev/null" || true)"
-        [[ -n "$vendor" && "$vendor" != 18d1* ]] && return 0
+        id="$(remote "cd /sys/bus/usb/devices/${PORT_Q} && echo \$(cat idVendor):\$(cat idProduct)" 2>/dev/null || true)"
+        [[ "$id" =~ ^[0-9a-f]{4}:[0-9a-f]{4}$ && ! "$id" =~ ^18d1:2d0[0-5]$ ]] && return 0
     done
     return 1
 }
@@ -1219,6 +1223,8 @@ unlisted_approved_phone() {
         record unknown_phone BLOCKED "" "" "" "second_device_absent_and_no_store_named"
         return
     fi
+    # A phone that just entered accessory mode is off adb for a few seconds.
+    settle_session unlisted_approved_phone
     if ! serial="$(stimulus_serial)"; then
         record unknown_phone BLOCKED "" "" "" "approved_phone_not_on_adb"
         return
@@ -1231,9 +1237,7 @@ unlisted_approved_phone() {
         return
     fi
     RECEIVER_PID=""
-    # The phone leaves the bus while it switches, which can fail the adb command.
-    adb_stimulus "$serial" "shell svc usb setFunctions mtp" >/dev/null 2>&1 || true
-    if ! wait_phone_mode; then
+    if ! return_to_phone_mode "$serial"; then
         record unknown_phone BLOCKED "" "" "" "phone_did_not_leave_accessory_mode"
         return
     fi
@@ -1249,8 +1253,14 @@ unlisted_approved_phone() {
     drive_admission_attempt "$PORT" "$UNLISTED_DIR/phones.json"
     judge_unknown_attempt || return 0
     complete_scenario || true
-    # The control is not part of the timed refusal.
-    if ! start_receiver || ! STIMULUS_NS="" DEADLINE_NS="" wait_projecting "$RESTART_BUDGET_MS"; then
+    # A refusal past its deadline has failed; the control's log must not blur that.
+    if [[ -n "$TERMINAL_NS" ]] && (( TERMINAL_NS >= DEADLINE_NS )); then
+        record unknown_phone PASS "" "" "attributed_rejection" "refused_late"   # record() fails it
+        return
+    fi
+    # The control starts from the same USB mode as the refused attempt and is not
+    # part of its time.
+    if ! STIMULUS_NS="" DEADLINE_NS="" return_to_phone_mode "$serial" || ! start_receiver || ! STIMULUS_NS="" DEADLINE_NS="" wait_projecting "$RESTART_BUDGET_MS"; then
         record unknown_phone BLOCKED "" "" "attributed_rejection" "approved_control_not_projecting"
         return
     fi

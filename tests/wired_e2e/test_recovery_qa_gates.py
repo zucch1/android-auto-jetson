@@ -184,7 +184,7 @@ case "$cmd" in
         echo '### end'
         exit 0 ;;
     *mkdtemp*) printf '%s\n' "${FAKE_UNLISTED_DIR-/dev/shm/aa-unlisted-test1}"; exit "${FAKE_UNLISTED_RC:-0}" ;;
-    *idVendor*|*idProduct*) if [ -n "${FAKE_STUCK_ACCESSORY:-}" ] && [ -f "$state/stimulus" ]; then printf 18d1; exit 0; fi
+    *idVendor*|*idProduct*) if [ -n "${FAKE_STUCK_ACCESSORY:-}" ] && [ -f "$state/stimulus" ]; then echo 18d1:2d01; exit 0; fi
         printf '%s' "${FAKE_PHONE:-04e8:6860}"; exit 0 ;;
     *"/sys/class/drm"*) printf '%s\n' "${FAKE_DISPLAY:-connected}"; exit 0 ;;
     *70-android-auto-receiver.rules*) printf '%s' "${FAKE_POLICY:-installed}"; exit 0 ;;
@@ -935,13 +935,16 @@ class RecoveryQaGates(unittest.TestCase):
         self.assertEqual(row["detail"], "approved_phone_refused_while_unlisted")
         calls = self.last_calls
         # The order is the claim: stop the live receiver, return to phone mode,
-        # refuse with the copy, then project with the real list.
+        # refuse with the copy, return to phone mode, project with the real list.
         order = [calls.index("kill 4242"), calls.index("svc usb setFunctions mtp"), calls.index("mkdtemp"),
-                 calls.index("--no-bus --duration-ms"), calls.rindex("nohup"), calls.rindex("rm -rf -- /dev/shm/aa-unlisted-test1")]
+                 calls.index("--no-bus --duration-ms"), calls.rindex("svc usb setFunctions mtp"), calls.rindex("nohup"), calls.rindex("rm -rf -- /dev/shm/aa-unlisted-test1")]
         self.assertEqual(order, sorted(order), calls)
         attempt = next(line for line in calls.splitlines() if "--no-bus --duration-ms" in line)
         self.assertIn("aa-unlisted-test1/phones.json", attempt)
         self.assertNotIn(self.STORE, attempt)
+        # The receiver refuses a socket outside a private folder of its user.
+        for name in ("video", "input"):
+            self.assertIn(f"--{name}-socket /run/user/$(id -u)/aa-attempt-{name}.sock", attempt)
         control = [line for line in calls.splitlines() if "nohup" in line and "aa-wired-receiver.log" in line][-1]
         self.assertIn(self.STORE, control)
         self.assertNotIn("aa-unlisted", control)
@@ -964,6 +967,16 @@ class RecoveryQaGates(unittest.TestCase):
                 self.assertEqual(row["status"], expected, doc)
                 self.assertTrue(row["detail"].startswith(detail), doc)
                 self.assertNotIn("rm -rf -- /home", self.last_calls)
+
+    def test_unlisted_google_phone_in_its_own_mode_is_not_in_accessory_mode(self) -> None:
+        code, doc, _ = self.run_unlisted(FAKE_PHONE="18d1:4ee2")
+        self.assertEqual(code, 0, doc)
+
+    def test_unlisted_refusal_past_its_deadline_fails_without_a_control(self) -> None:
+        code, doc, row = self.run_unlisted(SETTLE_MS="0", FAKE_TERMINAL_MS="6000",
+                                           FAKE_LOG_AUDIT_gen2=self.audit(max_delivery_lag_ms=900))
+        self.assertEqual((code, row["status"], row["detail"]), (1, "FAILED", "recovery_exceeded_budget"), doc)
+        self.assertEqual(sum("nohup" in line and "aa-wired-receiver.log" in line for line in self.last_calls.splitlines()), 1)
 
     def test_unlisted_copy_changes_only_the_attached_phones_serial(self) -> None:
         text = self.script.read_text(encoding="utf-8")
