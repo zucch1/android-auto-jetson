@@ -183,7 +183,9 @@ case "$cmd" in
         done
         echo '### end'
         exit 0 ;;
-    *idVendor*|*idProduct*) printf '%s' "${FAKE_PHONE:-04e8:6860}"; exit 0 ;;
+    *mkdtemp*) printf '%s\n' "${FAKE_UNLISTED_DIR-/dev/shm/aa-unlisted-test1}"; exit "${FAKE_UNLISTED_RC:-0}" ;;
+    *idVendor*|*idProduct*) if [ -n "${FAKE_STUCK_ACCESSORY:-}" ] && [ -f "$state/stimulus" ]; then printf 18d1; exit 0; fi
+        printf '%s' "${FAKE_PHONE:-04e8:6860}"; exit 0 ;;
     *"/sys/class/drm"*) printf '%s\n' "${FAKE_DISPLAY:-connected}"; exit 0 ;;
     *70-android-auto-receiver.rules*) printf '%s' "${FAKE_POLICY:-installed}"; exit 0 ;;
     *'adb devices -l'*) printf '%s\n' "${FAKE_ADB_LONG:-FAKEAPPROVED device usb:1-2.1 product:fake model:FakeApproved device:fake transport_id:1
@@ -232,6 +234,7 @@ FAKEDEV2 device usb:1-2.3 product:fake model:FakeS9Edge device:fake transport_id
         exit 0 ;;
     *busctl*)
         [ -n "${FAKE_STATE_DELAY:-}" ] && sleep "${FAKE_STATE_DELAY}"
+        if [ -n "${FAKE_CONTROL_FAILS:-}" ] && [ -f "$state/stimulus" ]; then echo 'string "stopped"'; exit 0; fi
         if [ -f "$state/stimulus" ] && [ ! -f "$state/recv" ]; then echo 'string "stopped"'; else printf '%s' "${FAKE_STATE:-string \"projecting\"}"; fi
         exit 0 ;;
     # pgrep -f REAL matching semantics: the remote command line contains the
@@ -240,6 +243,8 @@ FAKEDEV2 device usb:1-2.3 product:fake model:FakeS9Edge device:fake transport_id
     # trusts pgrep -f is wrong by construction - the regression model below.
     *pgrep*) echo alive; exit 0 ;;
     *pkill*) exit 0 ;;
+    # Stop and wait in one command: the TERM comes first.
+    *'kill 4242 '*'kill -0 4242'*) [ "${FAKE_RECV_ALIVE:-0}" = "1" ] || rm -f "${FAKE_SSH_STATE:-/tmp}/recv"; exit 0 ;;
     *'kill -0 4242'*) [ "${FAKE_PROC_ALIVE:-1}" = "0" ] && { echo gone; exit 0; }; [ -f "${FAKE_SSH_STATE:-/tmp}/recv" ] && echo alive || echo gone; exit 0 ;;
     *'kill -0 4243'*) [ "${FAKE_PROC_ALIVE:-1}" = "0" ] && { echo gone; exit 0; }; [ -f "${FAKE_SSH_STATE:-/tmp}/disp" ] && echo alive || echo gone; exit 0 ;;
     *'kill -0'*) [ "${FAKE_PROC_ALIVE:-1}" = "1" ] && echo alive || echo gone; exit 0 ;;
@@ -913,6 +918,87 @@ class RecoveryQaGates(unittest.TestCase):
         self.assertEqual(code, 3, doc)
         self.assertEqual(doc["status"], "BLOCKED")
         self.assertIn("second_device_absent", doc["blocked_on"])
+
+    # ---- no second device: the approved phone, left off a copy of the list ----
+    ALONE = "FAKEAPPROVED device usb:1-2.1 product:fake model:Fake device:fake"
+    STORE = "/home/x/approved-phones.json"
+
+    def run_unlisted(self, **env: str) -> tuple[int, dict, dict]:
+        code, doc = self.run_qa(["--only", "unknown_phone", "--store", self.STORE],
+                                **({"FAKE_ADB_LONG": self.ALONE, "FAKE_ATTEMPT_LOG": self.attempt_log()} | env))
+        return code, doc, doc["scenarios"][0]
+
+    def test_unlisted_approved_phone_is_refused_then_accepted_with_the_real_list(self) -> None:
+        code, doc, row = self.run_unlisted()
+        self.assertEqual((code, row["status"]), (0, "PASS"), doc)
+        self.assertEqual(row["evidence"], "attributed_rejection+approved_control")
+        self.assertEqual(row["detail"], "approved_phone_refused_while_unlisted")
+        calls = self.last_calls
+        # The order is the claim: stop the live receiver, return to phone mode,
+        # refuse with the copy, then project with the real list.
+        order = [calls.index("kill 4242"), calls.index("svc usb setFunctions mtp"), calls.index("mkdtemp"),
+                 calls.index("--no-bus --duration-ms"), calls.rindex("nohup"), calls.rindex("rm -rf -- /dev/shm/aa-unlisted-test1")]
+        self.assertEqual(order, sorted(order), calls)
+        attempt = next(line for line in calls.splitlines() if "--no-bus --duration-ms" in line)
+        self.assertIn("aa-unlisted-test1/phones.json", attempt)
+        self.assertNotIn(self.STORE, attempt)
+        control = [line for line in calls.splitlines() if "nohup" in line and "aa-wired-receiver.log" in line][-1]
+        self.assertIn(self.STORE, control)
+        self.assertNotIn("aa-unlisted", control)
+
+    def test_unlisted_approved_phone_never_passes_without_its_evidence(self) -> None:
+        accepted = '{"event":"connecting","port":"id-0123456789abcdef"}\n{"event":"active"}'
+        for name, env, expected, detail in (
+                ("admitted", {"FAKE_ATTEMPT_RC": "0", "FAKE_ATTEMPT_LOG": accepted}, "FAILED", "unknown_device_admitted"),
+                ("no refusal", {"FAKE_ATTEMPT_LOG": ""}, "BLOCKED", "no_rejection_observed_cannot_claim_fail_closed"),
+                ("no copy", {"FAKE_UNLISTED_DIR": "", "FAKE_UNLISTED_RC": "1"}, "BLOCKED", "approval_of_attached_phone_not_found"),
+                ("odd copy path", {"FAKE_UNLISTED_DIR": "/home/x"}, "BLOCKED", "approval_of_attached_phone_not_found"),
+                ("accessory mode", {"FAKE_STUCK_ACCESSORY": "1"}, "BLOCKED", "phone_did_not_leave_accessory_mode"),
+                ("receiver still up", {"FAKE_RECV_ALIVE": "1"}, "BLOCKED", "receiver_did_not_stop"),
+                ("control", {"FAKE_CONTROL_FAILS": "1"}, "BLOCKED", "approved_control_not_projecting"),
+                ("lost control log", {"FAKE_LOG_MISSING": "gen2"}, "BLOCKED", "receiver_log_incomplete"),
+                ("lost attempt log", {"FAKE_LOG_MISSING": "attempt"}, "BLOCKED", "receiver_log_incomplete")):
+            with self.subTest(name):
+                code, doc, row = self.run_unlisted(**env)
+                self.assertNotEqual(code, 0, doc)
+                self.assertEqual(row["status"], expected, doc)
+                self.assertTrue(row["detail"].startswith(detail), doc)
+                self.assertNotIn("rm -rf -- /home", self.last_calls)
+
+    def test_unlisted_copy_changes_only_the_attached_phones_serial(self) -> None:
+        text = self.script.read_text(encoding="utf-8")
+        code = text.split("UNLISTED_STORE_PY='", 1)[1].split("\n'\n", 1)[0]
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "1-2.1").mkdir()
+            (root / "1-2.1" / "serial").write_text("TESTSERIAL0\n", encoding="utf-8")
+            code = code.replace("/sys/bus/usb/devices/", f"{root}/").replace('dir="/dev/shm"', f'dir="{root}"')
+            wired = {"kind": "wired", "usb_vendor_id": "04e8", "usb_product_id": "6860", "usb_serial": "TESTSERIAL0",
+                     "aoa_manufacturer": "é", "aoa_model": "m", "aoa_serial": "", "port_context": "1-2.1"}
+            wireless = {"kind": "wireless", "bond_address": "02:00:00:00:00:01", "adapter": "hci0"}
+            doc = {"schema_version": 3, "next_phone_id": 3, "phones": [
+                {"phone_id": 1, "identity": wired, "strength": "serial-backed"},
+                {"phone_id": 2, "identity": wireless, "strength": "bond-backed"}]}
+            store = root / "approved.json"
+            store.write_text(json.dumps(doc), encoding="utf-8")
+            before = store.read_bytes()
+            run = lambda: subprocess.run([sys.executable, "-I", "-c", code, str(store), "1-2.1"],
+                                         capture_output=True, text=True, timeout=TIMEOUT_S)
+            done = run()
+            self.assertEqual(done.returncode, 0, done.stderr)
+            copy = Path(done.stdout.strip()) / "phones.json"
+            self.assertEqual((copy.stat().st_mode & 0o777, copy.parent.stat().st_mode & 0o777), (0o600, 0o700))
+            wired["usb_serial"] = "TESTSERIAL1"
+            self.assertEqual(json.loads(copy.read_text(encoding="utf-8")), doc)
+            self.assertEqual(store.read_bytes(), before)
+            # A list that does not name the attached phone proves nothing.
+            store.write_text(json.dumps(doc), encoding="utf-8")
+            self.assertNotEqual(run().returncode, 0)
+            # A serial that survives anywhere else would leave the phone approved.
+            wired["usb_serial"] = "TESTSERIAL0"
+            doc["phones"].append({"phone_id": 3, "identity": {"kind": "opaque", "key": "w1:TESTSERIAL0"}, "strength": "opaque"})
+            store.write_text(json.dumps(doc), encoding="utf-8")
+            self.assertNotEqual(run().returncode, 0)
 
     # ---- item 2: the unknown-phone case must prove the SECOND device's OWN
     #      attempt is rejected, attributed by identity+port (never shim-only) ----

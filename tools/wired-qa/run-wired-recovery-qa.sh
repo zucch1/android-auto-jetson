@@ -29,9 +29,11 @@
 #   consumer_restart   bounce the dummy consumer (display) process
 #   phone_lock_unlock  ADB keyevent lock + wake/unlock
 #   phone_aa_restart   ADB force-stop Android Auto (phone-side restart)
-#   unknown_phone      a second (S9 Edge) device must fail closed with an
-#                      OBSERVED admission rejection; BLOCKED when the second
-#                      device is absent or no rejection is observable
+#   unknown_phone      a device that is not on the approved list must fail closed
+#                      with an OBSERVED admission rejection. Uses a second device
+#                      when one is attached; otherwise the approved phone itself,
+#                      with a copy of the list that names another serial, and then
+#                      the real list as the control (needs --store)
 #   malformed_input    host-covered by the logic matrix; reported N/A with reason
 #                      (no portable way to inject a malformed AAP frame from shell)
 #
@@ -754,14 +756,14 @@ adb_port_map() {
     done <<< "${listing}"
 }
 
-# One bounded admission attempt against the device on `port`, with the same
-# store: an unapproved device fails admission and the receiver records the
+# One bounded admission attempt against the device on `port`, with the run's
+# store unless another is named: an unapproved device fails admission and the receiver records the
 # link-error event (exit 3). Distinct sockets and --no-bus keep the attempt
 # from contending with the live session's endpoints.
 ATTEMPT_RC=0
-drive_admission_attempt() {
-    local args="--port $(shq "$1")"
-    [[ -n "${STORE}" ]] && args="${args} --store $(shq "$STORE")"
+drive_admission_attempt() { # port [approved list; default: the run's own]
+    local args="--port $(shq "$1")" store="${2:-$STORE}"
+    [[ -n "${store}" ]] && args="${args} --store $(shq "$store")"
     ATTEMPT_RC=0
     ATTEMPT_LAUNCHED=1 SCENARIO_ATTEMPT=1
     # A stale attempt log from an earlier run must never be audited as this one.
@@ -1098,7 +1100,7 @@ scenario_unknown_phone() {
         break
     done <<< "${map}"
     if [[ -z "${d2_serial}" ]]; then
-        record unknown_phone BLOCKED "" "" "" "second_device_absent_phase_a_fixture_covers_logic"
+        unlisted_approved_phone
         return
     fi
     # (b) drive the SECOND device through admission: one bounded receiver run
@@ -1109,16 +1111,23 @@ scenario_unknown_phone() {
     # receiver's: an empty generation range leaves just the attempt.
     SCENARIO_GEN_LO=$(( RECEIVER_GENERATION + 1 ))
     drive_admission_attempt "${d2_port}"
+    judge_unknown_attempt || return 0
+    complete_scenario || true
+    record unknown_phone PASS "" "" "attributed_rejection" "unknown_device_rejected_fail_closed"
+}
+
+# Returns 0 only for an attributed rejection; otherwise records the row.
+judge_unknown_attempt() {
     local window attribution phone_id attempt_port startup_port
     window="$(attempt_window)"
     case "${ATTEMPT_RC}" in
         3) ;;
         0)
             record unknown_phone FAILED "" "" "admission_accepted" "unknown_device_admitted"
-            return ;;
+            return 1 ;;
         *)
             record unknown_phone BLOCKED "" "" "" "admission_attempt_not_observable"
-            return ;;
+            return 1 ;;
     esac
     # (c) assert the attributed rejection: the identity/port name the second
     # device's OWN attempt and differ from the approved phone's.
@@ -1134,25 +1143,118 @@ scenario_unknown_phone() {
         # ADB device selection stays raw-port based and independent of this.
         if ! startup_port="$(attempt_startup_port "${window}")"; then
             record unknown_phone BLOCKED "" "" "rejection_unattributed" "attempt_port_pseudonym_unobserved"
-            return
+            return 1
         fi
         if [[ "${attempt_port}" != "${startup_port}" ]]; then
             record unknown_phone FAILED "" "" "rejection+other_port" "rejection_attributed_to_other_device"
-            return
+            return 1
         fi
         if [[ "${window}" == *'"event":"active"'* || "${window}" == *'"event":"ready"'* ]]; then
             record unknown_phone FAILED "" "" "rejection+activation" "unknown_device_reached_active"
-            return
+            return 1
         fi
-        complete_scenario || true
-        record unknown_phone PASS "" "" "attributed_rejection" "unknown_device_rejected_fail_closed"
-        return
+        return 0
     fi
     if rejection_shape "${window}"; then
         record unknown_phone BLOCKED "" "" "rejection_unattributed" "rejection_unattributed_cannot_claim_fail_closed"
-        return
+        return 1
     fi
     record unknown_phone BLOCKED "" "" "rejection_unobserved" "no_rejection_observed_cannot_claim_fail_closed"
+    return 1
+}
+
+# Writes a private copy of the approved list in which the phone on `port` has a
+# different serial, and prints its directory. Everything else stays equal, so the
+# serial alone decides. The real list is only read. No serial is ever printed.
+UNLISTED_STORE_PY='
+import json, os, sys, tempfile
+store, port = sys.argv[1:]
+with open("/sys/bus/usb/devices/" + port + "/serial", encoding="utf-8") as f:
+    serial = f.read().strip()
+with open(store, encoding="utf-8") as f:
+    doc = json.load(f)
+other = serial[:-1] + ("1" if serial[-1:] == "0" else "0")
+changed = False
+for phone in doc["phones"]:
+    identity = phone["identity"]
+    for name in ("usb_serial", "aoa_serial"):
+        if identity.get(name) == serial:
+            identity[name] = other
+            changed = True
+text = json.dumps(doc, ensure_ascii=False, separators=(",", ":"))
+if not serial or not changed or serial in text:
+    sys.exit(1)
+directory = tempfile.mkdtemp(prefix="aa-unlisted-", dir="/dev/shm")
+with open(os.open(directory + "/phones.json", os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w", encoding="utf-8") as f:
+    f.write(text)
+print(directory)
+'
+UNLISTED_DIR=""
+remove_unlisted_store() {
+    [[ "$UNLISTED_DIR" =~ ^/dev/shm/aa-unlisted-[A-Za-z0-9_]+$ ]] || return 0
+    remote "rm -rf -- ${UNLISTED_DIR}" >/dev/null 2>&1 || true
+    UNLISTED_DIR=""
+}
+
+# Accessory mode is Google's vendor id; anything else is the phone's own mode.
+wait_phone_mode() {
+    local vendor
+    probe_deadline 15000 || return 1
+    local deadline="$PROBE_DEADLINE_NS"
+    while before_deadline "$deadline"; do
+        sleep 1
+        vendor="$(remote "cat /sys/bus/usb/devices/${PORT_Q}/idVendor 2>/dev/null" || true)"
+        [[ -n "$vendor" && "$vendor" != 18d1* ]] && return 0
+    done
+    return 1
+}
+
+# Without a second device, the approved phone stands in for an unknown one: the
+# receiver gets a list that does not name it and must refuse it. Then the same
+# phone on the same port must project with the real list, so nothing but the list
+# explains the refusal. This does not cover two phones attached at once.
+unlisted_approved_phone() {
+    local serial
+    if [[ -z "$STORE" ]]; then
+        record unknown_phone BLOCKED "" "" "" "second_device_absent_and_no_store_named"
+        return
+    fi
+    if ! serial="$(stimulus_serial)"; then
+        record unknown_phone BLOCKED "" "" "" "approved_phone_not_on_adb"
+        return
+    fi
+    # The live receiver holds the port. Start as a phone just plugged in would:
+    # in its own USB mode, not in the accessory mode the last session left.
+    stop_receiver_for_audit
+    if [[ -n "$RECEIVER_PID" ]] && ! wait_gone "$RECEIVER_PID"; then
+        record unknown_phone BLOCKED "" "" "" "receiver_did_not_stop"
+        return
+    fi
+    RECEIVER_PID=""
+    # The phone leaves the bus while it switches, which can fail the adb command.
+    adb_stimulus "$serial" "shell svc usb setFunctions mtp" >/dev/null 2>&1 || true
+    if ! wait_phone_mode; then
+        record unknown_phone BLOCKED "" "" "" "phone_did_not_leave_accessory_mode"
+        return
+    fi
+    UNLISTED_DIR="$(remote "python3 -I -c $(shq "$UNLISTED_STORE_PY") $(shq "$STORE") ${PORT_Q}" 2>/dev/null)" || UNLISTED_DIR=""
+    if [[ ! "$UNLISTED_DIR" =~ ^/dev/shm/aa-unlisted-[A-Za-z0-9_]+$ ]]; then
+        UNLISTED_DIR=""
+        record unknown_phone BLOCKED "" "" "" "approval_of_attached_phone_not_found"
+        return
+    fi
+    arm_scenario || { record unknown_phone FAILED "" "" "" timing_error_clock; return; }
+    # Evidence: the attempt, and the control's receiver generation.
+    SCENARIO_GEN_LO=$(( RECEIVER_GENERATION + 1 ))
+    drive_admission_attempt "$PORT" "$UNLISTED_DIR/phones.json"
+    judge_unknown_attempt || return 0
+    complete_scenario || true
+    # The control is not part of the timed refusal.
+    if ! start_receiver || ! STIMULUS_NS="" DEADLINE_NS="" wait_projecting "$RESTART_BUDGET_MS"; then
+        record unknown_phone BLOCKED "" "" "attributed_rejection" "approved_control_not_projecting"
+        return
+    fi
+    record unknown_phone PASS "" "" "attributed_rejection+approved_control" "approved_phone_refused_while_unlisted"
 }
 
 scenario_malformed_input() {
@@ -1173,6 +1275,7 @@ rebind_unbound() {
 cleanup_target() {
     CLEANING=1
     rebind_unbound
+    remove_unlisted_store
     # Teardown by tracked PID (item 5): pattern kills (pkill -f) self-match the
     # remote wrapper shell and can kill the wrong process.
     [[ -n "${CONSUMER_PID}" ]] && remote "kill ${CONSUMER_PID} 2>/dev/null || true" >/dev/null 2>&1 || true
@@ -1400,7 +1503,7 @@ log_taint() { # status detail evidence -> prints the taint reason, or nothing
             # whose content failed it (approved or other port, activation):
             # only the passing attributed rejection is timed by its log.
             case "$evidence" in
-                *pump*|*input*|*media*|attributed_rejection|dip+*)
+                *pump*|*input*|*media*|attributed_rejection|attributed_rejection+approved_control|dip+*)
                     if log_flag late_delivery; then echo receiver_log_late; fi ;;
             esac ;;
     esac

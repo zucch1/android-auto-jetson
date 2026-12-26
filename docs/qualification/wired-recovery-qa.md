@@ -18,7 +18,7 @@ per-scenario recovery time and retry counts.
 | Receiver restart | bounce the receiver process | `WiredRecoveryReceiverRestart.*` (no stale trust/session; re-admit) | `receiver_restart` |
 | Dummy consumer restart | bounce the display process | `WiredRecoveryConsumerRestart.*` (degrade/recover; media path resumes) | `consumer_restart` |
 | Malformed input | malformed AAP frame | `WiredRecoveryMalformed.*` (`transport_malformed_frame`/`transport_io`, no delivery) | `malformed_input` (N/A: host-covered, no shell injector) |
-| Unknown phone | second unapproved device | `WiredRecoveryUnknownPhone.*` (synthetic identity fails closed) | `unknown_phone` (BLOCKED when a distinct second device is absent) |
+| Unknown phone | second unapproved device | `WiredRecoveryUnknownPhone.*` (synthetic identity fails closed) | `unknown_phone` (without a second device: the approved phone, left off a copy of the approved list) |
 | Phone lock/unlock + AA restart | ADB keyevent / `am force-stop` | `WiredRecoveryPhoneLockUnlock.*` (degrade/recover + link restart) | `phone_lock_unlock`, `phone_aa_restart` |
 | Android Auto dies on the phone | `am force-stop` while projecting | `WiredRecoverySilentPhone.*` (silent, slow and blocked phone over the real USB endpoint) | `phone_aa_restart` |
 
@@ -170,6 +170,14 @@ normal operation.
   OBSERVED admission rejection (transport_unauthorized_peer /
   session_unknown_phone / code 302 / connect failure); a quiet log records
   `BLOCKED` `rejection_unobserved`, not a vacuous fail-closed `PASS`.
+
+  With no second device attached, the approved phone stands in for an unknown
+  one. The script stops the receiver, returns the phone to its own USB mode, and
+  runs one attempt with a private copy of the approved list in which only this
+  phone's serial differs. The receiver must refuse it. The same phone must then
+  project again with the real list; the row passes with
+  `attributed_rejection+approved_control`. This needs `--store`, never writes the
+  real list, and does not cover two phones attached at the same time.
 - Scenario `status`: `PASS` (recovered within budget with full evidence),
   `FAILED` (did not recover, partially recovered, or media evidence missing),
   `BLOCKED` (prerequisite missing or the claim is unobservable), or `N/A`.

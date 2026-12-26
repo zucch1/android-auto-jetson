@@ -159,6 +159,24 @@ class WiredTests(PackageTest):
                         with self.assertRaises(EvidenceError):
                             check(manifest)
 
+    def test_unknown_phone_may_be_the_unlisted_approved_phone_only_with_its_control(self) -> None:
+        for evidence, accepted in (('attributed_rejection+approved_control', True),
+                                   ('attributed_rejection', True), ('approved_control', False)):
+            with self.subTest(evidence=evidence):
+                manifest = make_package(self.root)
+                path = self.root / 'recovery.json'
+                result = load(path)
+                rows = [Document.parse(raw) for raw in result.array('scenarios')]
+                next(row for row in rows if row.text('name') == 'unknown_phone').values['evidence'] = evidence
+                result.values['scenarios'] = [row.values for row in rows]
+                write(path, result.values)
+                rebind(manifest, 'task31')
+                if accepted:
+                    check(manifest)
+                else:
+                    with self.assertRaises(EvidenceError):
+                        check(manifest)
+
     def test_recovery_matrix_requires_all_observations_within_deadline(self) -> None:
         # Given: missing/duplicate rows, incomplete evidence, or late terminal evidence.
         for mutation in ('missing', 'duplicate', 'evidence', 'deadline', 'blocked', 'retries'):
