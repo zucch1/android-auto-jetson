@@ -116,7 +116,7 @@ recorded Jetson and phone evidence under `docs/qualification/` or
 | --- | --- | --- | --- |
 | `installed-jetson-e2e` | Installed Jetson E2E & service supervision | `PENDING` | Installed `.deb` on target lags `main`; log-retention sudo setup and post-package soak equivalence remain open in [#191](https://github.com/zucch1/android-auto-jetson/issues/191) and [docs/deploy.md](deploy.md) |
 | `gpu-zero-copy` | GPU zero-copy decode comparison matrix | `PENDING` | Hardware decode and GPU zero-copy paths are built; synthetic and live comparison runs (PRs 9–10) remain open in [#85](https://github.com/zucch1/android-auto-jetson/issues/85) and [docs/gpu-video.md](gpu-video.md) |
-| `video-profile-1080p60` | Shipped video profile (1080p60 target / 1440p60) | `PENDING` | 1080p60 passed 30-minute and 2-hour runs on the A26 over Wi-Fi ([docs/qualification/wireless.md](qualification/wireless.md)) and over USB ([docs/qualification/wired.md](qualification/wired.md), first reported in [#326](https://github.com/zucch1/android-auto-jetson/issues/326#issuecomment-8032392907)). 1440p60 remains open in [#79](https://github.com/zucch1/android-auto-jetson/issues/79) and [docs/video-pipeline.md](video-pipeline.md) |
+| `video-profile-1080p60` | Shipped video profile (1080p60) | `OWNER-SIGNED-REDUCED-SCOPE` | 1080p60 passed 30-minute and 2-hour runs on the A26 over Wi-Fi ([docs/qualification/wireless.md](qualification/wireless.md)) and over USB ([docs/qualification/wired.md](qualification/wired.md)). Withdrawn claim: 1440p60 is not qualified for v1.0 ([owner sign-off, 2026-12-26](https://github.com/zucch1/android-auto-jetson/issues/79#issuecomment-8090235163)) |
 | `managed-mode` | Managed mode (infotainment lends hardware) | `PENDING` | Rows 2–7 and 9 merged with host tests only; live phone checks (including [#455](https://github.com/zucch1/android-auto-jetson/issues/455)), row 8 (audio), and row 10 (production enablement) remain open in [#269](https://github.com/zucch1/android-auto-jetson/issues/269) and [docs/resource-handoff.md](resource-handoff.md) |
 | `audio-handoff` | Audio handoff to infotainment | `PENDING` | Test-only prototypes merged; production audio wiring and bench capture remain open in [#235](https://github.com/zucch1/android-auto-jetson/issues/235) and [docs/installation-modes.md](installation-modes.md) |
 | `navigation-focus` | Navigation focus dual-route guidance | `PENDING` | D-Bus and protocol landed; dual-route guidance muting depends on `#235` in [#430](https://github.com/zucch1/android-auto-jetson/issues/430) |
@@ -242,6 +242,10 @@ Every out-of-scope boundary from the original plan and
 - **Operator Wi-Fi driver rebuild for channel 36:** Stock Jetson RTL8822CE
   drivers relocate channel 36 to 44; fixed channel 36 requires the documented
   operator driver rebuild ([docs/jetson-wifi-driver.md](jetson-wifi-driver.md)).
+- **1440p60 is not qualified:** The one 10-minute drive test at 1440p60 with
+  H.265 over Wi-Fi failed on two short A/V spikes, each a very large picture
+  that arrived late. The profile stays selectable
+  ([#79](https://github.com/zucch1/android-auto-jetson/issues/79#issuecomment-8090235163)).
 - **External HFP prerequisite for wireless handoff:** Wireless admission
   requires an active Bluetooth HFP link owned by infotainment or an explicit
   operator test helper ([docs/qualification/wireless-recovery-qa.md](qualification/wireless-recovery-qa.md)).
@@ -270,6 +274,7 @@ claimed complete for v1.0:
   - Audio quantum tuning ([#80](https://github.com/zucch1/android-auto-jetson/issues/80),
     [docs/audio-quantum.md](audio-quantum.md))
   - Screen description follow-up ([#86](https://github.com/zucch1/android-auto-jetson/issues/86))
+  - 1440p60 qualification ([#79](https://github.com/zucch1/android-auto-jetson/issues/79))
   - Open post-v1.0 follow-up ([#61](https://github.com/zucch1/android-auto-jetson/issues/61))
 - **Unsettled milestone items (owner decides before v1.0 freeze):**
   - Physical A/V sync check ([#58](https://github.com/zucch1/android-auto-jetson/issues/58))
