@@ -61,14 +61,16 @@ for `owner-signed-reduced-scope` continuation on L4T R39.2.1):
     ([docs/jetson-wifi-driver.md](jetson-wifi-driver.md)); session reconnect
     remained unmeasured at Task 13.
 
-Final-release resolution of the capability gate awaits live wired, wireless,
-and installed-system qualification tracked in
+Final-release resolution of the capability gate awaits live wireless and
+installed-system qualification tracked in
 [#196](https://github.com/zucch1/android-auto-jetson/issues/196).
 
 ## Wired evidence
 
-- **Status:** `PENDING` — `docs/qualification/wired.json` and
-  `docs/qualification/wired.md` are not yet published
+- **Status:** `COMPLETE`
+- **Evidence:** [docs/qualification/wired.json](qualification/wired.json),
+  explained in [docs/qualification/wired.md](qualification/wired.md), for commit
+  `9d3b552f` with the Galaxy A26 at 1080p60
   ([#188](https://github.com/zucch1/android-auto-jetson/issues/188)).
 - **Checker:** [tools/qualification/check_wired.py](../tools/qualification/check_wired.py)
   and [tools/qualification/check_privacy.py](../tools/qualification/check_privacy.py).
@@ -78,12 +80,11 @@ and installed-system qualification tracked in
   [docs/qualification/wired-perf-runbook.md](qualification/wired-perf-runbook.md).
   Moving-map soak tooling is merged
   ([#152](https://github.com/zucch1/android-auto-jetson/issues/152)).
-- **Open blockers:** wired evidence export
-  ([#188](https://github.com/zucch1/android-auto-jetson/issues/188)), Jetson
-  sound-server audio write stall
-  ([#154](https://github.com/zucch1/android-auto-jetson/issues/154)), and
-  long-soak rerun after Jetson NVMe stalls are resolved
-  ([#90](https://github.com/zucch1/android-auto-jetson/issues/90)).
+- **Still open, outside this evidence:** Jetson SSD stalls
+  ([#90](https://github.com/zucch1/android-auto-jetson/issues/90)); the two-hour
+  soak kept its logs in RAM to avoid them. The Jetson sound-server stall
+  ([#154](https://github.com/zucch1/android-auto-jetson/issues/154)) did not
+  occur in the soaks.
 
 ## Wireless evidence
 
@@ -115,7 +116,7 @@ recorded Jetson and phone evidence under `docs/qualification/` or
 | --- | --- | --- | --- |
 | `installed-jetson-e2e` | Installed Jetson E2E & service supervision | `PENDING` | Installed `.deb` on target lags `main`; log-retention sudo setup and post-package soak equivalence remain open in [#191](https://github.com/zucch1/android-auto-jetson/issues/191) and [docs/deploy.md](deploy.md) |
 | `gpu-zero-copy` | GPU zero-copy decode comparison matrix | `PENDING` | Hardware decode and GPU zero-copy paths are built; synthetic and live comparison runs (PRs 9–10) remain open in [#85](https://github.com/zucch1/android-auto-jetson/issues/85) and [docs/gpu-video.md](gpu-video.md) |
-| `video-profile-1080p60` | Shipped video profile (1080p60 target / 1440p60) | `PENDING` | 1080p60 passed 30-minute and 2-hour runs on the A26 over Wi-Fi ([docs/qualification/wireless.md](qualification/wireless.md)) and over USB (reported in [#326](https://github.com/zucch1/android-auto-jetson/issues/326#issuecomment-8032392907), evidence package open in [#188](https://github.com/zucch1/android-auto-jetson/issues/188)). 1440p60 remains open in [#79](https://github.com/zucch1/android-auto-jetson/issues/79) and [docs/video-pipeline.md](video-pipeline.md) |
+| `video-profile-1080p60` | Shipped video profile (1080p60 target / 1440p60) | `PENDING` | 1080p60 passed 30-minute and 2-hour runs on the A26 over Wi-Fi ([docs/qualification/wireless.md](qualification/wireless.md)) and over USB ([docs/qualification/wired.md](qualification/wired.md), first reported in [#326](https://github.com/zucch1/android-auto-jetson/issues/326#issuecomment-8032392907)). 1440p60 remains open in [#79](https://github.com/zucch1/android-auto-jetson/issues/79) and [docs/video-pipeline.md](video-pipeline.md) |
 | `managed-mode` | Managed mode (infotainment lends hardware) | `PENDING` | Rows 2–7 and 9 merged with host tests only; live phone checks (including [#455](https://github.com/zucch1/android-auto-jetson/issues/455)), row 8 (audio), and row 10 (production enablement) remain open in [#269](https://github.com/zucch1/android-auto-jetson/issues/269) and [docs/resource-handoff.md](resource-handoff.md) |
 | `audio-handoff` | Audio handoff to infotainment | `PENDING` | Test-only prototypes merged; production audio wiring and bench capture remain open in [#235](https://github.com/zucch1/android-auto-jetson/issues/235) and [docs/installation-modes.md](installation-modes.md) |
 | `navigation-focus` | Navigation focus dual-route guidance | `PENDING` | D-Bus and protocol landed; dual-route guidance muting depends on `#235` in [#430](https://github.com/zucch1/android-auto-jetson/issues/430) |
@@ -247,8 +248,8 @@ Every out-of-scope boundary from the original plan and
 - **Target environment stalls:** Wired audio write stalls
   ([#154](https://github.com/zucch1/android-auto-jetson/issues/154)) and Jetson
   NVMe I/O stalls
-  ([#90](https://github.com/zucch1/android-auto-jetson/issues/90)) remain open
-  for long wired soak qualification.
+  ([#90](https://github.com/zucch1/android-auto-jetson/issues/90)) remain open.
+  The wired two-hour soak passed with its logs in RAM.
 - **Historical head-unit credential in Git history:** Pre-2026-10-10 Git
   history retains a removed public compatibility key; counsel review and local
   copy cleanup remain open before tagging
@@ -297,7 +298,7 @@ executed commands and exit codes.
 | Capability gate (Task 13 snapshot) | Continuation (`owner-signed-reduced-scope`) | [docs/capability-gate.md](capability-gate.md), [docs/capability-gate.json](capability-gate.json) |
 | Protocol provenance and notices | Verified (host/CI) | [PROVENANCE.md](../PROVENANCE.md), [THIRD_PARTY_NOTICES.md](../THIRD_PARTY_NOTICES.md) |
 | Protobuf and wire conformance audits | Verified (host/CI) | [docs/evidence/protobuf-audit-report.md](evidence/protobuf-audit-report.md), [docs/evidence/wire-conformance-matrix.md](evidence/wire-conformance-matrix.md) |
-| Wired qualification runbooks and package | Pending (`#188`) | [docs/qualification/wired-live-qa.md](qualification/wired-live-qa.md), [docs/qualification/wired-recovery-qa.md](qualification/wired-recovery-qa.md), [docs/qualification/wired-perf-runbook.md](qualification/wired-perf-runbook.md), [#188](https://github.com/zucch1/android-auto-jetson/issues/188) |
+| Wired qualification runbooks and package | Complete (`#188`) | [docs/qualification/wired.md](qualification/wired.md), [docs/qualification/wired-live-qa.md](qualification/wired-live-qa.md), [docs/qualification/wired-recovery-qa.md](qualification/wired-recovery-qa.md), [docs/qualification/wired-perf-runbook.md](qualification/wired-perf-runbook.md), [#188](https://github.com/zucch1/android-auto-jetson/issues/188) |
 | Wireless qualification package and recovery | Pending (`#186`, `#187`) | [docs/qualification/wireless.md](qualification/wireless.md), [docs/qualification/wireless.json](qualification/wireless.json), [docs/qualification/wireless-recovery-qa.md](qualification/wireless-recovery-qa.md), [#186](https://github.com/zucch1/android-auto-jetson/issues/186), [#187](https://github.com/zucch1/android-auto-jetson/issues/187) |
 | GPU video and higher profiles | Pending (`#85`, `#79`) | [docs/gpu-video.md](gpu-video.md), [docs/video-pipeline.md](video-pipeline.md), [#85](https://github.com/zucch1/android-auto-jetson/issues/85), [#79](https://github.com/zucch1/android-auto-jetson/issues/79) |
 | Managed mode, audio, and nav handoff | Pending (`#269`, `#235`, `#430`) | [docs/resource-handoff.md](resource-handoff.md), [docs/installation-modes.md](installation-modes.md), [#269](https://github.com/zucch1/android-auto-jetson/issues/269), [#235](https://github.com/zucch1/android-auto-jetson/issues/235), [#430](https://github.com/zucch1/android-auto-jetson/issues/430) |

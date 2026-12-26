@@ -1,0 +1,93 @@
+{
+  "schema": "aa-wired-qualification/1",
+  "target": {
+    "model": "NVIDIA Jetson Orin Nano Engineering Reference Developer Kit Super",
+    "jetpack_version": "7.2.2-b56",
+    "l4t_version": "R39.2.2",
+    "kernel_version": "6.8.12-1029-tegra"
+  },
+  "phone": {
+    "model": "Samsung Galaxy A26",
+    "android_version": "16",
+    "android_auto_version": "18.2.664664-release"
+  },
+  "usb_topology": {
+    "controller": "tegra-xusb",
+    "port": "1-2.3",
+    "hub": "Realtek 4-port USB 2.0 hub on the developer kit",
+    "cable": "USB data cable at 480 Mb/s; make and length not recorded"
+  },
+  "session_trace": {
+    "path": "wired/soak-2h-session.jsonl",
+    "sha256": "db1a52ee8dd15d8aee77bcffed3f90338260fa22f05d4b558cc10766a8e4f0c5"
+  },
+  "redacted_log": {
+    "path": "wired/recovery-log.jsonl",
+    "sha256": "aebc60f6609e97d8294bf10744252a0ae85ea71058f69a53ef6f3343265dc9d8"
+  },
+  "task30": {
+    "path": "wired/projection-result.json",
+    "sha256": "0a741e9c98178f520d9c0babeec8455d0eaa84582a05f6f6d2268cd0c2f55bab"
+  },
+  "task31": {
+    "path": "wired/recovery-result.json",
+    "sha256": "3917af7ec8eac681d161ccff1bb52b3462e264b319a2829da49fcbb2b0e46234"
+  },
+  "perf_30m": {
+    "path": "wired/perf-30m-result.json",
+    "sha256": "0b5a5dfeecb66f7061910f4068cd74621c7bbbf353e66d464e9cbe9e1ff48ec7"
+  },
+  "soak_2h": {
+    "path": "wired/soak-2h-result.json",
+    "sha256": "3d88c5ce441fd1a27f75fc1d20e3d409fa5693def92102bcac503d6452dccb98"
+  },
+  "limitations": [
+    "Unknown phone: no second phone was available. The A26 was refused while the approved list named another serial, then accepted with the real list. Two phones attached at the same time were not tested.",
+    "The recovery run in this package was the third full run that evening on this build. In the first two only receiver_restart failed. In the first, starting the receiver took 8.0 s because the test's commands went over Wi-Fi; one shared SSH connection cut that to about 1 s in the second. In the second, the script looked once for a log record that came a moment later; it now waits up to 2 s. Both failures were in the test, and the limits were not changed.",
+    "Receiver, display and Android Auto restarts have a 10 s limit. Cable, screen lock and unknown phone have 5 s (owner decision, 2026-12-25).",
+    "The cable test unbinds and rebinds the phone in the kernel's USB driver. Nobody pulled the cable.",
+    "The phone has a secure lock screen, so the lock test covers the screen going off and on during projection, not unlocking the phone.",
+    "Malformed input was tested on the host only.",
+    "The provenance object names aa-wireless-receiver among its hashed programs, not aa-wired-receiver. The wired receiver's SHA-256 (8eb1da995502593b395cfdfed55d5969590672873d377e622d5fb1ee86ec6094) was recorded separately when the performance runs started, and was the same after the recovery run. The display's hash is in the provenance object.",
+    "Performance was measured on 2026-12-24, projection and recovery on 2026-12-25, on the same build of commit 9d3b552f.",
+    "Performance used 1920x1080 at 60 with GPU zero copy. Other sizes and video paths are not covered.",
+    "Nobody listened to the audio. All runs played into a private null sink on the Jetson.",
+    "A/V sync compares software timestamps. Sync at the screen and speaker was not measured. https://github.com/zucch1/android-auto-jetson/issues/58",
+    "Logs were kept in RAM, so these runs do not show how projection copes with an SSD stall. https://github.com/zucch1/android-auto-jetson/issues/90",
+    "Phone calls were not tested. One phone model was tested.",
+    "The software was run from a build directory. Whether the release package behaves the same is still to be shown. https://github.com/zucch1/android-auto-jetson/issues/191"
+  ],
+  "provenance": {
+    "build_artifact_digest": "3c34b4313025aa37051e0c5bfc0b8b876df0919120e4ad350d01b9a240a08110",
+    "configuration_digest": "5ef6440ffbc0b3eba7d5dc71e8848485e8696d54a2738b785639dae019eeb364",
+    "dependency_versions": {
+      "bluez": "5.72-0ubuntu5.8",
+      "gstreamer": "1.24.2-1ubuntu0.3",
+      "hostapd_or_nm_ap": "NetworkManager AP",
+      "kernel": "6.8.12-1029-tegra",
+      "network-manager": "1.46.0-1ubuntu2.9",
+      "openssl": "3.0.13-0ubuntu3.18",
+      "pipewire": "1.0.5-1ubuntu3.3",
+      "qt6": "6.4.2+dfsg-21.1build5",
+      "source_commit": "9d3b552f5156516ea450eaac873d4bcb57737896",
+      "wireplumber": "0.4.17-1ubuntu4.1"
+    },
+    "equivalence_status": "provisional",
+    "package_digest": null,
+    "service_definitions": [
+      {
+        "digest": "174910a5dcff82b1b4b70764e5f83a17f2aae35017d22669e53df2b9ed7f1ea2",
+        "name": "aa-system-helper.service"
+      }
+    ],
+    "source_digest": "f9c7e7c6ac6b1c3860c4f091686306575e39c2881dd3434260943242801f2d09",
+    "target_hardware_state": {
+      "cpufreq_governor": "schedutil",
+      "kernel_release": "6.8.12-1029-tegra",
+      "l4t_release": "# R39 (release), REVISION: 2.2, GCID: 48648412, BOARD: generic, EABI: aarch64, DATE: Fri Nov 13 07:17:33 AM UTC 2026",
+      "machine": "aarch64",
+      "model": "NVIDIA Jetson Orin Nano Engineering Reference Developer Kit Super",
+      "power_mode": "NV Power Mode: MAXN_SUPER\n2"
+    }
+  }
+}

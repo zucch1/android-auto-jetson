@@ -1,0 +1,16 @@
+{
+  "task": "30. Qualify wired end-to-end projection",
+  "phase": "B (live device)",
+  "host": "sha256:555edd5e9c943770",
+  "port": "1-2.3",
+  "status": "PASS",
+  "blocked_on": "",
+  "observables": {
+    "projection_reached": true,
+    "video_present": true,
+    "audio_present": true,
+    "input_evidence": true,
+    "startup_budget_ms": 4221
+  },
+  "note": "phase-A host-side acceptance is separate; this is the live record"
+}
