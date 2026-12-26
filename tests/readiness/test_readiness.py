@@ -210,7 +210,9 @@ class ReadinessCheckerTests(unittest.TestCase):
         self.assertNotIn("[scope]", out)
         self.assertNotIn("[privacy]", out)
         # Must plainly list missing evidence, pending sign-offs, and pending F1-F4.
-        self.assertIn("wired qualification manifest missing", out)
+        self.assertNotIn("wired qualification manifest", out)
+        self.assertNotIn("wired manifest failed", out)
+        self.assertNotIn("'Wired evidence' status", out)
         self.assertIn("wireless manifest failed check_wireless.py", out)
         # Sign-offs arrive one at a time: each todo is either signed (link printed) or listed as missing.
         for tid in readiness_check.REQUIRED_REDUCED_SCOPE_TODOS:

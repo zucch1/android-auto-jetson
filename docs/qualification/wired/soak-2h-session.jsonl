@@ -1,0 +1,11 @@
+{"event":"connecting","port":"id-3314f7446e5bcaae"}
+{"event":"diag","kind":"session_state_changed","session":1,"mono_ns":1218806639153144,"to_state":"discovering","transport":"usb","emit_ns":1218806639170168}
+{"event":"diag","kind":"session_state_changed","session":1,"mono_ns":1218806639187577,"to_state":"connecting","transport":"usb","phone_id":"id-ee9bebbacba3450d","emit_ns":1218806639194489}
+{"event":"diag","kind":"session_state_changed","session":1,"mono_ns":1218806639198297,"to_state":"negotiating","transport":"usb","emit_ns":1218806639199961}
+{"event":"diag","kind":"session_state_changed","session":1,"mono_ns":1218811590872068,"to_state":"active","transport":"usb","emit_ns":1218811590887588}
+{"event":"active","startup_ms":5908,"emit_ns":1218811590900037}
+{"event":"video_profile","width":1920,"height":1080,"fps":60,"codec":"h264","ingress_ns":1218811876450729,"stream_epoch":1,"emit_ns":1218811876476618}
+{"event":"diag","kind":"session_state_changed","session":1,"mono_ns":1226021536151697,"to_state":"stopping","transport":"usb","emit_ns":1226021536168049}
+{"event":"diag","kind":"session_state_changed","session":1,"mono_ns":1226021536254901,"to_state":"disconnected","transport":"usb","emit_ns":1226021536258645}
+{"event":"stopping","duration_ms":7215969,"startup_ms":5908,"input_sends":37720,"input_failures":0,"channel_opens":7,"version_responses":1,"unhandled_controls":0,"slowest_ping_ms":18}
+{"event":"log_complete","runtime_dropped":0,"state_overflow":0,"media_rate_limited":0,"media_backpressure":0,"shutdown_dropped":0,"max_delivery_lag_ms":7}

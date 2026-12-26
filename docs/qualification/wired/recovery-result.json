@@ -1,0 +1,24 @@
+{
+  "task": "31. Implement wired reconnect and recovery matrix",
+  "phase": "B (live device)",
+  "host": "sha256:555edd5e9c943770",
+  "port": "1-2.3",
+  "budget_ms": 5000,
+  "restart_budget_ms": 10000,
+  "wall_ms": 121004,
+  "only": null,
+  "subset": false,
+  "status": "PASS",
+  "blocked_on": "",
+  "scenarios": [
+    {"name": "usb_unplug_replug", "status": "PASS", "recovery_ms": 4382.906156, "retries": 1, "evidence": "dip+frames+pump+input", "detail": "recovered_on_replug", "frames_painted_baseline": 673, "elapsed_ms": 4420},
+    {"name": "receiver_restart", "status": "PASS", "recovery_ms": 7732.740998, "retries": 0, "evidence": "process_dip+active+frames+pump+input", "detail": "recovered", "frames_painted_baseline": 1453, "elapsed_ms": 7772},
+    {"name": "consumer_restart", "status": "PASS", "recovery_ms": 5667.400984, "retries": 0, "evidence": "process_dip+frames+pump+input", "detail": "recovered", "frames_painted_baseline": 0, "elapsed_ms": 5756},
+    {"name": "phone_lock_unlock", "status": "PASS", "recovery_ms": 4371.722193, "retries": 0, "evidence": "phone_slept+frames+pump+input", "detail": "projection_continued", "frames_painted_baseline": 943, "elapsed_ms": 4481},
+    {"name": "phone_aa_restart", "status": "PASS", "recovery_ms": 5483.305244, "retries": 1, "evidence": "dip+frames+pump+input", "detail": "recovered_after_aa_restart", "frames_painted_baseline": 1718, "elapsed_ms": 5577},
+    {"name": "unknown_phone", "status": "PASS", "recovery_ms": 1382.614809, "retries": null, "evidence": "attributed_rejection+approved_control", "detail": "approved_phone_refused_while_unlisted", "frames_painted_baseline": null, "elapsed_ms": 5211},
+    {"name": "malformed_input", "status": "N/A", "recovery_ms": null, "retries": null, "evidence": "", "detail": "host_covered_by_ctest_wired_recovery_no_shell_injector", "frames_painted_baseline": null, "elapsed_ms": null}
+  ],
+  "budget_note": "recovery_ms is host-monotonic first-stimulus to COMPLETE terminal observation, ENFORCED strictly < 5000 ms (receiver_restart, consumer_restart and phone_aa_restart: < 10000 ms) on every PASS; exactly the boundary is FAILED; elapsed_ms includes partial observation and wall_ms includes setup and completed cleanup",
+  "note": "phase-A host-side acceptance is separate (ctest -R wired_recovery); this is the live record"
+}

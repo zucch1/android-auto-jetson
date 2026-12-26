@@ -61,14 +61,16 @@ for `owner-signed-reduced-scope` continuation on L4T R39.2.1):
     ([docs/jetson-wifi-driver.md](jetson-wifi-driver.md)); session reconnect
     remained unmeasured at Task 13.
 
-Final-release resolution of the capability gate awaits live wired, wireless,
-and installed-system qualification tracked in
+Final-release resolution of the capability gate awaits live wireless and
+installed-system qualification tracked in
 [#196](https://github.com/zucch1/android-auto-jetson/issues/196).
 
 ## Wired evidence
 
-- **Status:** `PENDING` — `docs/qualification/wired.json` and
-  `docs/qualification/wired.md` are not yet published
+- **Status:** `COMPLETE`
+- **Evidence:** [docs/qualification/wired.json](qualification/wired.json),
+  explained in [docs/qualification/wired.md](qualification/wired.md), for commit
+  `9d3b552f` with the Galaxy A26 at 1080p60
   ([#188](https://github.com/zucch1/android-auto-jetson/issues/188)).
 - **Checker:** [tools/qualification/check_wired.py](../tools/qualification/check_wired.py)
   and [tools/qualification/check_privacy.py](../tools/qualification/check_privacy.py).
@@ -78,12 +80,11 @@ and installed-system qualification tracked in
   [docs/qualification/wired-perf-runbook.md](qualification/wired-perf-runbook.md).
   Moving-map soak tooling is merged
   ([#152](https://github.com/zucch1/android-auto-jetson/issues/152)).
-- **Open blockers:** wired evidence export
-  ([#188](https://github.com/zucch1/android-auto-jetson/issues/188)), Jetson
-  sound-server audio write stall
-  ([#154](https://github.com/zucch1/android-auto-jetson/issues/154)), and
-  long-soak rerun after Jetson NVMe stalls are resolved
-  ([#90](https://github.com/zucch1/android-auto-jetson/issues/90)).
+- **Still open, outside this evidence:** Jetson SSD stalls
+  ([#90](https://github.com/zucch1/android-auto-jetson/issues/90)); the two-hour
+  soak kept its logs in RAM to avoid them. The Jetson sound-server stall
+  ([#154](https://github.com/zucch1/android-auto-jetson/issues/154)) did not
+  occur in the soaks.
 
 ## Wireless evidence
 
@@ -247,8 +248,8 @@ Every out-of-scope boundary from the original plan and
 - **Target environment stalls:** Wired audio write stalls
   ([#154](https://github.com/zucch1/android-auto-jetson/issues/154)) and Jetson
   NVMe I/O stalls
-  ([#90](https://github.com/zucch1/android-auto-jetson/issues/90)) remain open
-  for long wired soak qualification.
+  ([#90](https://github.com/zucch1/android-auto-jetson/issues/90)) remain open.
+  The wired two-hour soak passed with its logs in RAM.
 - **Historical head-unit credential in Git history:** Pre-2026-10-10 Git
   history retains a removed public compatibility key; counsel review and local
   copy cleanup remain open before tagging
