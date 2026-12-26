@@ -1501,6 +1501,12 @@ row_audit() { # name -> flags for that row's logs
         "$complete" "$state" "$media" "$runtime" "$late"
 }
 log_flag() { [[ " ${row_flags} " == *" $1=1 "* ]]; }
+# The restarted session's active record was not seen: lost, or only late?
+missing_active_taint() {
+    if ! log_flag complete; then echo receiver_log_incomplete
+    elif log_flag state_lost; then echo receiver_state_log_lost
+    elif log_flag late_delivery; then echo receiver_log_late; fi
+}
 log_taint() { # status detail evidence -> prints the taint reason, or nothing
     local status="$1" detail="$2" evidence="${3:-}"
     if [[ "$status" == PASS ]]; then
@@ -1510,7 +1516,9 @@ log_taint() { # status detail evidence -> prints the taint reason, or nothing
     fi
     [[ "$status" == FAILED ]] || return 0
     case "$detail" in
-        no_active_event|dip_not_attributed_to_intended_device)
+        no_active_event)
+            missing_active_taint ;;
+        dip_not_attributed_to_intended_device)
             if ! log_flag complete; then echo receiver_log_incomplete
             elif log_flag state_lost; then echo receiver_state_log_lost; fi ;;
         no_media_evidence_after_recovery)
@@ -1524,6 +1532,7 @@ log_taint() { # status detail evidence -> prints the taint reason, or nothing
             # whose content failed it (approved or other port, activation):
             # only the passing attributed rejection is timed by its log.
             case "$evidence" in
+                session_active_not_observed) missing_active_taint ;;
                 *pump*|*input*|*media*|attributed_rejection|attributed_rejection+approved_control|dip+*)
                     if log_flag late_delivery; then echo receiver_log_late; fi ;;
             esac ;;

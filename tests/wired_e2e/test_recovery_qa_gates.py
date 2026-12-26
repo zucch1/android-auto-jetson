@@ -440,6 +440,21 @@ class RecoveryQaGates(unittest.TestCase):
         code, doc = self.run_qa(["--only", "receiver_restart"], **env, FAKE_ACTIVE="0")
         self.assertEqual((code, doc["scenarios"][0]["detail"]), (1, "no_active_event"), doc)
 
+    def test_missing_active_record_is_blocked_when_the_log_could_have_hidden_it(self) -> None:
+        # 1 s leaves the lookup cut short by the scenario deadline, not by its own 2 s.
+        for budget, detail in (("10000", "no_active_event"), ("1000", "recovery_exceeded_budget")):
+            env = self.passing_env() | {"FAKE_CLOCK": "1", "FAKE_REAL_LOG": "1", "FAKE_ACTIVE": "0",
+                                        "RESTART_BUDGET_MS": budget}
+            for audit, taint in (({}, ""), ({"max_delivery_lag_ms": 900}, "receiver_log_late"),
+                                 ({"runtime_dropped": 1, "state_overflow": 1}, "receiver_state_log_lost")):
+                with self.subTest(budget=budget, audit=audit):
+                    code, doc = self.run_qa(["--only", "receiver_restart"], **env,
+                                            FAKE_LOG_AUDIT_gen2=self.audit(**audit))
+                    row = doc["scenarios"][0]
+                    self.assertEqual((code, row["status"]), (3, "BLOCKED") if taint else (1, "FAILED"), doc)
+                    self.assertTrue(row["detail"].startswith(taint or detail), doc)
+                    self.assertIn(detail, row["detail"])
+
     CLEAN = ('{"event":"log_complete","runtime_dropped":0,"state_overflow":0,'
              '"media_rate_limited":0,"media_backpressure":0,"shutdown_dropped":0,'
              '"max_delivery_lag_ms":1}')
