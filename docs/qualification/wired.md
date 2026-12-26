@@ -21,7 +21,7 @@ Everything was measured on a Jetson Orin Nano with the Samsung Galaxy A26 on a U
 | Receiver memory, peak | 58.3 MB | 58.4 MB | 250 MB |
 | Receiver memory growth | 1.3% | 1.3% | 10% |
 | Receiver processor use, sustained | 7.0% of one core | 7.0% of one core | 50% |
-| Pictures decoded per second, average | 52.2 | 52.2 | not judged |
+| Pictures decoded per second, average | 52.2 | 52.1 | not judged |
 
 | Recovery case | Time | Limit |
 | --- | --- | --- |
