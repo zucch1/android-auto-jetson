@@ -27,7 +27,8 @@ RECOVERY: Final = {
     # A session that keeps running while the phone's screen is off needs no recovery.
     'phone_lock_unlock': ('dip+frames+pump+input', 'phone_slept+frames+pump+input'),
     'phone_aa_restart': ('dip+frames+pump+input',),
-    'unknown_phone': ('attributed_rejection',),
+    # A second device, or the approved phone with a list that does not name it.
+    'unknown_phone': ('attributed_rejection', 'attributed_rejection+approved_control'),
 }
 # The owner's limit for these is 10 s, not 5 s (2026-12-25).
 RESTARTS: Final = frozenset({'receiver_restart', 'consumer_restart', 'phone_aa_restart'})
