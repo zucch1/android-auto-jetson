@@ -419,6 +419,81 @@ TEST_F(InBandSession, CloseNotificationsAreCountedAndNeverFailEvenForUnknownChan
     EXPECT_FALSE(session.failure());
 }
 
+TEST_F(InBandSession, ClosingSensorChannelEndsSubscriptionsReopenWorksAndKeepsDayNight) {
+    const std::vector<std::byte> location_request{
+        std::byte{0x80}, std::byte{0x01}, std::byte{0x08}, std::byte{0x01},
+        std::byte{0x10}, std::byte{0xe8}, std::byte{0x07}}; // type=LOCATION(1), period=1000ms
+    ASSERT_TRUE(sensor_sink.offer_location(true));
+    sensor_sink.preset_night_mode(true);
+
+    // Open sensor channel and subscribe to both night mode and location.
+    ASSERT_TRUE(receive(105, proto::encode(proto::ChannelOpenRequest{1, {105}}).value()));
+    expect_open(105, proto::ChannelOpenStatus::success);
+    ASSERT_TRUE(receive(105, sensor_request));
+    ASSERT_TRUE(receive(105, location_request));
+    EXPECT_TRUE(sensor_sink.night_mode_requested());
+    EXPECT_TRUE(sensor_sink.location_requested());
+
+    const aa::core::Location fix1{10000, 123456789, -987654321, 500};
+    const auto before_fix1 = transport.sent_count();
+    const auto sent1 = sensor_sink.poll_location(fix1, 10000);
+    ASSERT_TRUE(sent1);
+    EXPECT_TRUE(sent1.value());
+    EXPECT_EQ(transport.sent_count(), before_fix1 + 1);
+
+    // Phone closes the sensor channel.
+    const auto before_close = transport.sent_count();
+    ASSERT_TRUE(receive(105, {std::byte{0}, std::byte{9}}));
+    EXPECT_EQ(session.channel_closes(), 1u);
+    EXPECT_FALSE(sensor_sink.location_requested());
+    EXPECT_FALSE(sensor_sink.night_mode_requested());
+    EXPECT_TRUE(sensor_sink.night_mode());
+
+    // Position updates and direct sends must not go out on the closed channel.
+    const aa::core::Location fix2{12000, 123456800, -987654300, 500};
+    const auto sent_closed = sensor_sink.poll_location(fix2, 12000);
+    ASSERT_TRUE(sent_closed);
+    EXPECT_FALSE(sent_closed.value());
+    EXPECT_EQ(transport.sent_count(), before_close);
+
+    const auto direct_send = session.send_channel_payload(
+        proto::ChannelRole::sensors, {std::byte{0x80}, std::byte{0x03}});
+    ASSERT_FALSE(direct_send);
+    EXPECT_EQ(direct_send.error().code(), aa::ErrorCode::channel_not_registered);
+
+    // Changing day/night while closed stores the choice without sending.
+    const auto stored = sensor_sink.set_night_mode(false);
+    ASSERT_TRUE(stored);
+    EXPECT_FALSE(stored.value());
+    EXPECT_FALSE(sensor_sink.night_mode());
+    EXPECT_EQ(transport.sent_count(), before_close);
+
+    // Reopening the sensor channel on the same link and re-subscribing works,
+    // keeps the location offer, and reports the saved day/night choice.
+    ASSERT_TRUE(receive(105, proto::encode(proto::ChannelOpenRequest{1, {105}}).value()));
+    expect_open(105, proto::ChannelOpenStatus::success);
+    ASSERT_TRUE(receive(105, location_request));
+    EXPECT_TRUE(sensor_sink.location_requested());
+    const auto before_fix2 = transport.sent_count();
+    const auto sent2 = sensor_sink.poll_location(fix2, 12000);
+    ASSERT_TRUE(sent2);
+    EXPECT_TRUE(sent2.value());
+    EXPECT_EQ(transport.sent_count(), before_fix2 + 1);
+
+    ASSERT_TRUE(receive(105, sensor_request));
+    EXPECT_TRUE(sensor_sink.night_mode_requested());
+    const auto batch_msg = last_message();
+    ASSERT_TRUE(batch_msg);
+    ASSERT_GE(batch_msg.value().payload.size(), 2u);
+    EXPECT_EQ(batch_msg.value().payload[0], std::byte{0x80});
+    EXPECT_EQ(batch_msg.value().payload[1], std::byte{0x03});
+    sensor::SensorBatch batch;
+    ASSERT_TRUE(batch.ParseFromArray(batch_msg.value().payload.data() + 2,
+                                     static_cast<int>(batch_msg.value().payload.size() - 2)));
+    ASSERT_EQ(batch.night_mode_data_size(), 1);
+    EXPECT_FALSE(batch.night_mode_data(0).night_mode());
+}
+
 TEST_F(InBandSession, UnknownDataRejectReachesGetterAndExistingPollErrorLog) {
     const auto received = receive(250, sensor_request);
     ASSERT_FALSE(received);

@@ -675,10 +675,14 @@ core::Result<void> WiredSession::route(const transport::Message &message) {
         return {};
     }
     if (id == static_cast<std::uint16_t>(protocol::ControlMessageId::channel_close_notification)) {
+        negotiator_->close(service);
         for (const auto &descriptor : descriptors_) {
             if (descriptor.id != service) { continue; }
-            const auto sink = av_sinks_.find(descriptor.role);
-            if (sink != av_sinks_.end()) { sink->second->reset(); }
+            if (const auto av = av_sinks_.find(descriptor.role); av != av_sinks_.end()) {
+                av->second->reset();
+            } else if (const auto sink = sinks_.find(descriptor.role); sink != sinks_.end()) {
+                sink->second->on_channel_close();
+            }
         }
         ++channel_closes_;
         return {};
