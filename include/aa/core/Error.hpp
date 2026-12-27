@@ -94,6 +94,9 @@ enum class ErrorCode : std::uint16_t {
     // 705 (#133): GetPairingCandidate on a request whose directory presents
     // no wired candidate (a wireless request). The request is left untouched.
     trust_not_wired_candidate = 705,
+    // 706 (#90): the approval is accepted but its store write is still running
+    // on a slow disk. Nothing is approved until the pairing outcome says so.
+    trust_approval_pending = 706,
 
     // config
     config_invalid = 800,

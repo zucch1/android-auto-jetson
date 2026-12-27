@@ -9,6 +9,7 @@
 #include <aa/trust/Store.hpp>
 
 #include "../dbus/fakes.hpp"
+#include "confirm_settled.hpp"
 #include "fakes.hpp"
 #include "syscall_faults.hpp"
 #include "../helper/confirmation_fixture.hpp"
@@ -62,7 +63,7 @@ TEST(ControlFlow, ApproveOnceThenReconnectAndForget) {
     const auto before = f.store.lookup(test::identity_of(trust::TransportIdentity{test::kWired}));
     EXPECT_EQ(before, trust::Decision::unknown);
 
-    ASSERT_TRUE(f.service.confirm_phone_pairing(connection, request.value()).has_value());
+    ASSERT_TRUE(aa::trust::test::confirm_settled(f.service, connection, request.value()).has_value());
     const auto identity = test::identity_of(trust::TransportIdentity{test::kWired});
     EXPECT_EQ(f.store.lookup(identity), trust::Decision::approved);
 
@@ -187,7 +188,7 @@ TEST(ControlFlow, ExpiredConfirmIsRejectedAndNotPersisted) {
 
     f.clock.advance(aa::core::Milliseconds{
         trust::PairingPolicy::kConfirmWindow.count + 1});
-    const auto expired = f.service.confirm_phone_pairing(connection, request.value());
+    const auto expired = aa::trust::test::confirm_settled(f.service, connection, request.value());
 
     ASSERT_FALSE(expired.has_value());
     EXPECT_EQ(expired.error().code(), ErrorCode::ipc_consumer_rejected);
@@ -210,7 +211,7 @@ TEST(ControlFlow, CancelledPairingLeavesStoreUnmodified) {
     ASSERT_TRUE(request.has_value());
     ASSERT_TRUE(f.service.cancel_phone_pairing(connection, request.value()).has_value());
 
-    const auto late = f.service.confirm_phone_pairing(connection, request.value());
+    const auto late = aa::trust::test::confirm_settled(f.service, connection, request.value());
     ASSERT_FALSE(late.has_value());
     EXPECT_TRUE(f.store.phones().empty());
     EXPECT_FALSE(std::filesystem::exists(f.dir.file()));
@@ -277,7 +278,7 @@ TEST(ControlFlow, ExpiredRequestsReleaseGateCapacity) {
     EXPECT_TRUE(f.store.phones().empty());
 
     for (const auto request : expired) {
-        const auto confirm = f.service.confirm_phone_pairing(connection, request);
+        const auto confirm = aa::trust::test::confirm_settled(f.service, connection, request);
         ASSERT_FALSE(confirm.has_value());
     }
     EXPECT_TRUE(f.store.phones().empty());
@@ -323,12 +324,12 @@ TEST(ControlFlow, ForgetPhoneInvalidatesPendingClosesGateOnceAndSparesUnrelated)
     ASSERT_FALSE(forgotten); EXPECT_EQ(forgotten.error().code(), ErrorCode::helper_unavailable);
     EXPECT_EQ(f.service.pending_revocations(), 1U);
 
-    const auto stale_first = f.service.confirm_phone_pairing(connection, first.value());
+    const auto stale_first = aa::trust::test::confirm_settled(f.service, connection, first.value());
     ASSERT_FALSE(stale_first.has_value());
-    const auto stale_second = f.service.confirm_phone_pairing(connection, second.value());
+    const auto stale_second = aa::trust::test::confirm_settled(f.service, connection, second.value());
     ASSERT_FALSE(stale_second.has_value());
 
-    ASSERT_TRUE(f.service.confirm_phone_pairing(connection, unrelated.value()).has_value());
+    ASSERT_TRUE(aa::trust::test::confirm_settled(f.service, connection, unrelated.value()).has_value());
 
     std::vector<aa::core::PairingRequestId> expected{first.value(), second.value()};
     std::sort(expected.begin(), expected.end(),
@@ -364,7 +365,7 @@ TEST(ControlFlow, ForgottenPhoneCanBeRequestedAndApprovedAgain) {
     f.policy.note_candidate(trust::TransportIdentity{test::kWired});
     const auto fresh = f.service.request_add_phone(connection);
     ASSERT_TRUE(fresh.has_value());
-    ASSERT_TRUE(f.service.confirm_phone_pairing(connection, fresh.value()).has_value());
+    ASSERT_TRUE(aa::trust::test::confirm_settled(f.service, connection, fresh.value()).has_value());
 
     ASSERT_EQ(f.store.phones().size(), 1U);
     EXPECT_EQ(f.store.phones()[0].phone_id, aa::core::PhoneId{2});
@@ -395,7 +396,7 @@ TEST(ControlFlow, ForgetUnknownOrZeroPhoneEmitsNoGateClosures) {
     EXPECT_EQ(zero.error().code(), ErrorCode::invalid_argument);
 
     EXPECT_TRUE(closed_requests(f).empty());
-    ASSERT_TRUE(f.service.confirm_phone_pairing(connection, request.value()).has_value());
+    ASSERT_TRUE(aa::trust::test::confirm_settled(f.service, connection, request.value()).has_value());
 }
 
 TEST(ControlFlow, ForgetPreReplacementFailureEmitsNoGateClosures) {
@@ -425,7 +426,7 @@ TEST(ControlFlow, ForgetPreReplacementFailureEmitsNoGateClosures) {
     EXPECT_EQ(f.policy.pending_count(), 1U);
     EXPECT_EQ(f.store.lookup(test::identity_of(trust::TransportIdentity{test::kWired})),
               trust::Decision::approved);
-    ASSERT_TRUE(f.service.confirm_phone_pairing(connection, request.value()).has_value());
+    ASSERT_TRUE(aa::trust::test::confirm_settled(f.service, connection, request.value()).has_value());
 }
 
 TEST(ControlFlow, BoundDeadlineCheckedBeforeAndAfterHelperRpc) {
@@ -454,7 +455,7 @@ TEST(ControlFlow, BoundDeadlineCheckedBeforeAndAfterHelperRpc) {
         else if (expiry_point == 0) expire();
         else policy.pairing_cancelled(request.value());
         bridge.cancel_result = aa::Error{ErrorCode::helper_unavailable};
-        const auto result = service.confirm_phone_pairing(caller, request.value());
+        const auto result = aa::trust::test::confirm_settled(service, caller, request.value());
         ASSERT_FALSE(result);
         // Expired before the call: the expiry sweep (run on entry) already retired the request and
         // closed its gate, so confirm reports the gate rejection; zero helper confirmations either way.

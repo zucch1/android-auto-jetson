@@ -139,9 +139,11 @@ void WiredPhoneControl::settle() {
     persistence_.join();
     auto written = job_->result;
     job_.reset();
-    if (store_.superseded(*prepared_) && attempts_ < kMaxAttempts) {
+    const bool landed = written.has_value() ||
+                        written.error().code() == ErrorCode::trust_store_not_durable;
+    if (!landed && store_.superseded(*prepared_) && attempts_ < kMaxAttempts) {
         // Another mutation landed while the write ran: the document is stale
-        // and was either discarded or overwritten. Prepare and write again,
+        // and was discarded. Prepare and write again,
         // still off the owner (never a synchronous persist here).
         prepared_.reset();
         start_job();

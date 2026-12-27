@@ -20,18 +20,23 @@
 #include <aa/ipc/PeerCredentials.hpp>
 
 #include <cctype>
+#include <chrono>
 #include <functional>
 #include <map>
 #include <optional>
 #include <ostream>
 #include <string>
+#include <thread>
 
 namespace aa::tools::enrol {
 
-enum class Outcome { approved = 0, declined = 1, failed = 3 };
+enum class Outcome { approved = 0, declined = 1, failed = 3, pending = 4 };
 
 // Leave headroom inside the receiver's 60 s confirm window for the round trip.
 inline constexpr core::Milliseconds kAnswerBudget{50'000};
+// How long to wait for an approval the receiver is still saving. Disk stalls
+// of up to about 30 s have been seen (#90).
+inline constexpr core::Milliseconds kSaveBudget{60'000};
 
 [[nodiscard]] inline bool explicit_yes(std::string answer) {
     while (!answer.empty() && std::isspace(static_cast<unsigned char>(answer.back()))) answer.pop_back();
@@ -47,7 +52,8 @@ using ReadAnswer = std::function<std::optional<std::string>(core::Milliseconds)>
 
 template <class Client>
 [[nodiscard]] Outcome run(Client& client, const ipc::BusName& consumer_name, std::ostream& out,
-                          const ReadAnswer& read_answer, core::Milliseconds budget = kAnswerBudget) {
+                          const ReadAnswer& read_answer, core::Milliseconds budget = kAnswerBudget,
+                          core::Milliseconds save_budget = kSaveBudget) {
     if (const auto registered = client.register_consumer(consumer_name); !registered) {
         out << "error: could not register as the receiver consumer ("
             << to_string(registered.error().code()) << ")\n";
@@ -86,7 +92,26 @@ template <class Client>
         (void)client.unregister_consumer();
         return Outcome::declined;
     }
-    const auto confirmed = client.confirm_phone_pairing(request.value());
+    auto confirmed = client.confirm_phone_pairing(request.value());
+    if (!confirmed && confirmed.error().code() == ErrorCode::trust_approval_pending) {
+        // The receiver's disk is slow (#90): the yes counts, but nothing is saved yet.
+        out << "saving the approval...\n" << std::flush;
+        std::string outcome = "pending";
+        const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds{save_budget.count};
+        while (outcome == "pending" && std::chrono::steady_clock::now() < until) {
+            std::this_thread::sleep_for(std::chrono::milliseconds{100});
+            const auto polled = client.pairing_outcome(request.value());
+            if (!polled) break;  // the receiver has left; its result is unknown here
+            outcome = polled.value();
+        }
+        if (outcome == "pending") {
+            out << "unknown: the approval was still being saved; check ListPhones once the receiver is back\n";
+            (void)client.unregister_consumer();
+            return Outcome::pending;
+        }
+        if (outcome == "approved") confirmed = {};
+        else confirmed = Error{outcome == "not_durable" ? ErrorCode::trust_store_not_durable : ErrorCode::trust_store_io};
+    }
     if (!confirmed) {
         if (confirmed.error().code() == ErrorCode::trust_store_not_durable) {
             out << "error: the receiver wrote the approval but could not make it durable "

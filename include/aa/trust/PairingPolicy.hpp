@@ -41,6 +41,17 @@
 // locks: note_candidate(), forget(), pairing_requested/pairing_confirmed/
 // pairing_cancelled, reap_expired() and take_invalidated_pairings() (and
 // therefore gate reconciliation) MUST all run serialized on that thread.
+//
+// Slow disk (#90): the approval's file write runs on a worker with a private
+// copy of the store. A confirm that outlives kReplyBudget returns
+// trust_approval_pending: the request is spent, the phone is not approved yet,
+// and poll_approval() publishes the result once the write has ended. Until
+// then every other mutation of the store fails with ipc_queue_full.
+//
+// Durable or withdrawn: the worker itself takes a Bluetooth approval out of the
+// file again when it could not be made durable, before anyone hears a result.
+// So such an approval never reaches approved_wireless() (what the helper is
+// offered), whether or not a consumer, the bus or this object is still there.
 
 #include <aa/core/Ids.hpp>
 #include <aa/core/Result.hpp>
@@ -49,8 +60,11 @@
 #include <aa/trust/Identity.hpp>
 #include <aa/trust/Store.hpp>
 
+#include <chrono>
 #include <cstddef>
+#include <memory>
 #include <optional>
+#include <thread>
 #include <vector>
 
 namespace aa::trust {
@@ -91,6 +105,8 @@ public:
 class PairingPolicy final : public ipc::PhoneDirectory {
 public:
     static constexpr core::Milliseconds kConfirmWindow{60'000};
+    // How long a confirm waits for its write before trust_approval_pending.
+    static constexpr std::chrono::milliseconds kReplyBudget{250};
 
     PairingPolicy(ApprovedPhoneStore& store, const Clock& clock)
         : store_(store), clock_(clock) {}
@@ -136,6 +152,17 @@ public:
     [[nodiscard]] core::Result<void> pairing_requested(core::PairingRequestId request) override;
     [[nodiscard]] core::Result<core::PhoneId> pairing_confirmed(
         core::PairingRequestId request) override;
+    // Same, with up to `retries` more directory syncs after a not-durable write.
+    [[nodiscard]] core::Result<core::PhoneId> confirm_with_retries(core::PairingRequestId request,
+                                                                   int retries);
+    [[nodiscard]] core::Result<core::PhoneId> poll_approval() override;
+    [[nodiscard]] std::optional<ipc::StoreRetraction> approval_withdrawn() const override { return withdrawn_; }
+    // The write goes on without this object, on its own copy, and the store
+    // refuses every later mutation. For a receiver that is about to exit.
+    void abandon_approval() override;
+    // Waits up to ipc::kApprovalStopWait for an approval that is still being
+    // written (consent was given, so a clean shutdown keeps it), then abandons it.
+    ~PairingPolicy() override;
     core::Result<void> validate_pairing(core::PairingRequestId request) override;
     std::optional<core::PhoneId> committed_pairing() const override { return committed_pairing_; }
     void pairing_cancelled(core::PairingRequestId request) override;
@@ -156,8 +183,12 @@ public:
     [[nodiscard]] bool has_pending(core::PairingRequestId request) const;
 
     static constexpr std::size_t kMaxPending = 8;
+    // How often the worker tries to withdraw an approval that is not durable.
+    static constexpr int kWithdrawAttempts = 3;
 
 private:
+    struct Write;
+    static void run_write(Write& write, const TransportIdentity& identity, int retries);
     struct Pending final {
         core::PairingRequestId request{};
         TransportIdentity identity{};
@@ -170,6 +201,9 @@ private:
     [[nodiscard]] bool expired(const Pending& pending) const;
 
     ApprovedPhoneStore& store_;
+    std::shared_ptr<Write> write_; // shared with writer_, which may outlive this object
+    std::thread writer_;
+    std::optional<ipc::StoreRetraction> withdrawn_;
     const Clock& clock_;
     std::optional<TransportIdentity> candidate_{};
     std::vector<Pending> pending_{};

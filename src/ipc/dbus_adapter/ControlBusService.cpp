@@ -218,6 +218,24 @@ core::Result<std::size_t> ControlBusService::cycle(core::Milliseconds idle_inter
     return std::size_t{1};
 }
 
+bool ControlBusService::settle_approval(const std::function<bool()>& stopping, std::chrono::milliseconds limit) {
+    using Clock = std::chrono::steady_clock;
+    constexpr core::Milliseconds kTurn{100};
+    if (closed() || !service().approval_pending()) return true;
+    std::optional<Clock::time_point> give_up;
+    while (service().approval_pending()) {
+        if (!give_up && stopping()) give_up = Clock::now() + limit;
+        if (give_up && Clock::now() >= *give_up) {
+            service().abandon_approval();
+            return false;
+        }
+        if (!cycle(kTurn)) return false;
+    }
+    const auto grace = Clock::now() + std::chrono::seconds{1};
+    while (Clock::now() < grace && cycle(kTurn)) {}
+    return true;
+}
+
 void ControlBusService::close() noexcept {
     if (!impl_ || impl_->closed) {
         return;

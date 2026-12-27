@@ -58,6 +58,19 @@ def control(bus: Gio.DBusConnection, method: str, params: GLib.Variant | None = 
                          Gio.DBusCallFlags.NO_AUTO_START, 2500, None)
 
 
+def confirm(bus: Gio.DBusConnection, request: int) -> None:
+    """Confirm, asking on when the reply is "pending": the disk may be slow (#90)."""
+    params = GLib.Variant("(t)", (request,))
+    try:
+        control(bus, "ConfirmPhonePairing", params)
+    except GLib.Error as error:
+        if "ApprovalPending" not in str(error):
+            raise
+        wait(lambda: control(bus, "GetPairingOutcome", params).unpack()[0] != "pending", 30)
+        outcome = control(bus, "GetPairingOutcome", params).unpack()[0]
+        assert outcome == "approved", outcome
+
+
 def rejected(bus: Gio.DBusConnection, method: str, params: GLib.Variant | None = None) -> None:
     try:
         control(bus, method, params)
@@ -117,7 +130,7 @@ class Surface:
         return control(self.consumer, "RequestAddPhone").unpack()[0]
 
     def confirm(self, request: int) -> None:
-        control(self.consumer, "ConfirmPhonePairing", GLib.Variant("(t)", (request,)))
+        confirm(self.consumer, request)
 
     def cancel(self, request: int) -> None:
         control(self.consumer, "CancelPhonePairing", GLib.Variant("(t)", (request,)))

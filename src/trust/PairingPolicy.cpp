@@ -2,8 +2,30 @@
 #include <aa/trust/PairingPolicy.hpp>
 
 #include <chrono>
+#include <condition_variable>
+#include <mutex>
+#include <system_error>
 
 namespace aa::trust {
+
+struct PairingPolicy::Write final {
+    explicit Write(std::filesystem::path path) : copy(std::move(path)) {}
+    ApprovedPhoneStore copy;                    // the worker's until done
+    core::Result<core::PhoneId> result{Error{ErrorCode::trust_approval_pending}};
+    std::optional<ipc::StoreRetraction> withdrawn;
+    std::mutex mutex;
+    std::condition_variable ended;
+    bool done{false};
+
+    bool wait(std::chrono::milliseconds budget) {
+        std::unique_lock lock(mutex);
+        return ended.wait_for(lock, budget, [this] { return done; });
+    }
+    bool has_ended() {
+        const std::lock_guard lock(mutex);
+        return done;
+    }
+};
 
 core::Nanoseconds SteadyClock::now() const noexcept {
     const auto ticks = std::chrono::steady_clock::now().time_since_epoch();
@@ -59,13 +81,10 @@ core::Result<void> PairingPolicy::retract_adopted(core::PhoneId phone) {
     return store_.forget_phone(phone);
 }
 std::optional<std::vector<helper::PeerIdentity>> PairingPolicy::approved_wireless() const {
-    if (!store_.usable()) return std::nullopt;
+    const auto offered = store_.offered_wireless();
+    if (!offered) return std::nullopt;
     std::vector<helper::PeerIdentity> approved;
-    for (const auto& entry : store_.phones()) {
-        if (entry.adoption_pending) continue;
-        if (const auto* wireless = std::get_if<WirelessIdentity>(&entry.identity))
-            approved.push_back({wireless->bond_address, wireless->adapter});
-    }
+    for (const auto& phone : *offered) approved.push_back({phone.bond_address, phone.adapter});
     return approved;
 }
 std::optional<helper::PeerIdentity> PairingPolicy::pairing_wireless_identity(core::PairingRequestId request) const {
@@ -234,7 +253,50 @@ core::Result<void> PairingPolicy::validate_pairing(core::PairingRequestId reques
 }
 
 core::Result<core::PhoneId> PairingPolicy::pairing_confirmed(core::PairingRequestId request) {
+    return confirm_with_retries(request, 0);
+}
+
+PairingPolicy::~PairingPolicy() {
+    if (!write_) return;
+    if (write_->wait(ipc::kApprovalStopWait)) (void)poll_approval();
+    else abandon_approval();
+}
+
+void PairingPolicy::abandon_approval() {
+    if (!write_) return;
+    writer_.detach();
+    write_.reset(); // store_.approving_ stays set: the file is the worker's now
+}
+
+void PairingPolicy::run_write(Write& write, const TransportIdentity& identity, int retries) {
+    const auto not_durable = [](const auto& result) {
+        return !result && result.error().code() == ErrorCode::trust_store_not_durable;
+    };
+    auto& copy = write.copy;
+    write.result = copy.approve(identity);
+    if (!not_durable(write.result)) return;
+    const core::PhoneId phone = copy.phones().back().phone_id;
+    for (int attempt = 0; attempt < retries; ++attempt) {
+        if (copy.sync_directory()) {
+            write.result = phone;
+            return;
+        }
+    }
+    if (kind_of(identity) != TransportKind::wireless) return;
+    // Durable or withdrawn (PairingPolicy.hpp).
+    write.withdrawn = ipc::StoreRetraction::failed;
+    for (int attempt = 0; attempt < kWithdrawAttempts; ++attempt) {
+        const auto forgotten = copy.forget_phone(phone);
+        if (!forgotten && !not_durable(forgotten)) continue;
+        write.withdrawn = forgotten ? ipc::StoreRetraction::durable : ipc::StoreRetraction::not_durable;
+        return;
+    }
+}
+
+core::Result<core::PhoneId> PairingPolicy::confirm_with_retries(core::PairingRequestId request, int retries) {
+    if (store_.approving_) return Error{ErrorCode::ipc_queue_full};
     committed_pairing_.reset();
+    withdrawn_.reset();
     const auto live = validate_pairing(request);
     if (!live) return live.error();
     const auto index = find(request);
@@ -243,12 +305,50 @@ core::Result<core::PhoneId> PairingPolicy::pairing_confirmed(core::PairingReques
     // SNAPSHOT-ONLY PAIRING CONTRACT in PairingPolicy.hpp).
     const TransportIdentity identity = std::move(pending_[index].identity);
     drop_at(index);
-    const auto approved = store_.approve(identity);
-    if (!approved && approved.error().code() == ErrorCode::trust_store_not_durable) {
-        for (const auto& phone : store_.phones())
-            if (match_key(phone.identity) == match_key(identity)) committed_pairing_ = phone.phone_id;
+    // The worker owns a private copy; only the file is shared with the live store,
+    // through the write sequencer. The live store refuses every other mutation
+    // until poll_approval() publishes the result, except a revocation that was
+    // already being written: the sequencer keeps that one out of this write too.
+    auto write = std::make_shared<Write>(store_.path_);
+    write->copy.phones_ = store_.phones_;
+    write->copy.next_phone_id_ = store_.next_phone_id_;
+    write->copy.usable_ = store_.usable_;
+    write->copy.sequencer_ = store_.sequencer_;
+    write->copy.off_owner_ = true;
+    try {
+        writer_ = std::thread([write, identity, retries] {
+            run_write(*write, identity, retries);
+            const std::lock_guard lock(write->mutex);
+            write->done = true;
+            write->ended.notify_all();
+        });
+    } catch (const std::system_error&) {
+        return Error{ErrorCode::trust_store_io};
     }
-    return approved;
+    write_ = std::move(write);
+    store_.approving_ = true;
+    (void)write_->wait(kReplyBudget);
+    return poll_approval();
+}
+
+core::Result<core::PhoneId> PairingPolicy::poll_approval() {
+    if (!write_) return Error{store_.approving_ ? ErrorCode::trust_approval_pending : ErrorCode::trust_rejected};
+    if (!write_->has_ended()) return Error{ErrorCode::trust_approval_pending};
+    writer_.join();
+    const auto write = std::move(write_);
+    store_.approving_ = false;
+    withdrawn_ = write->withdrawn;
+    // Only the new record is taken over. A revocation may have been applied to
+    // the live store meanwhile, and the copy can still list that phone.
+    for (const auto& entry : write->copy.phones_) {
+        if (withdrawn_ || entry.phone_id.value < store_.next_phone_id_) continue;
+        store_.phones_.push_back(entry);
+        ++store_.mutation_epoch_;
+        if (!write->result) committed_pairing_ = entry.phone_id;
+        else store_.unconfirmed_ = false;
+    }
+    store_.next_phone_id_ = write->copy.next_phone_id_;
+    return write->result;
 }
 
 void PairingPolicy::pairing_cancelled(core::PairingRequestId request) {

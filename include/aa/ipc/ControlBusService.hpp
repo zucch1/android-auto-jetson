@@ -76,6 +76,16 @@ public:
     // transport errors are typed; a closed export yields transport_closed.
     [[nodiscard]] core::Result<std::size_t> cycle(core::Milliseconds idle_interval);
 
+    // Serves the bus until an approval that is still being written has ended
+    // (#90), then for one more second so a client that polls can read the
+    // outcome. Returns at once when nothing is being written. Once `stopping`
+    // answers true it waits at most `limit` more, then gives the write up: the
+    // outcome stays "pending", and the next start loads the complete old or new
+    // file. False when the outcome was not reported. Call it before
+    // ControlService::shutdown().
+    bool settle_approval(const std::function<bool()>& stopping,
+                         std::chrono::milliseconds limit = kApprovalStopWait);
+
     // Releases the bus name and connection; idempotent.
     void close() noexcept;
 
