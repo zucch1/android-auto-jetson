@@ -30,6 +30,7 @@ void BluezBackend::Impl::method(GDBusConnection*, const gchar* sender, const gch
     if (profile && method == "Release") {
         self.close_connection(); self.registered = false; self.profile_unknown = false;
         if (self.managed_mode) {
+            self.close_all_refused();
             self.profile_requested = false;
             self.bluetooth_grant_active = false;
         }
@@ -47,16 +48,29 @@ void BluezBackend::Impl::method(GDBusConnection*, const gchar* sender, const gch
     g_variant_get_child(args, 0, "&o", &device);
     if (profile) {
         if (method == "RequestDisconnection") {
+            if (self.managed_mode && self.close_refused(device)) {
+                g_dbus_method_invocation_return_value(invocation, nullptr); return;
+            }
             if ((!self.connected || self.connected->device.path != device) &&
                 (!self.allowed || self.allowed->device.path != device)) { reject(); return; }
             // Completed RFCOMM teardown is not Bluetooth link loss (contract v2.6).
             if (!self.bootstrap || !self.bootstrap->complete()) self.close_connection();
             g_dbus_method_invocation_return_value(invocation, nullptr); return;
         }
-        if (method != "NewConnection" || !self.registered ||
-            (self.managed_mode && !self.bluetooth_grant_active) ||
-            !self.permitted(device, false) ||
-            self.connection >= 0 || (self.bootstrap && self.bootstrap->live())) { reject(); return; }
+        if (method != "NewConnection" || !self.registered) { reject(); return; }
+        const bool welcome = (!self.managed_mode || self.bluetooth_grant_active) && self.permitted(device, false);
+        if (!welcome) {
+            if (self.managed_mode) {
+                ++self.refused_count;
+                if (self.hold_refusal(device, invocation)) {
+                    g_dbus_method_invocation_return_value(invocation, nullptr);
+                    return;
+                }
+            }
+            reject();
+            return;
+        }
+        if (self.connection >= 0 || (self.bootstrap && self.bootstrap->live())) { reject(); return; }
         self.connection = socket_fd(invocation);
         if (self.connection < 0) { reject(); return; }
         const auto handle = crypto_adapter::random_id();

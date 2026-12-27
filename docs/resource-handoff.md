@@ -334,12 +334,14 @@ user prompt. The transaction:
   in managed mode (#535): closing the RFCOMM listening socket while a phone is connecting deadlocks kernel 6.8
   `rfcomm` and hangs `bluetoothd` until reboot. Instead, the helper registers the profile on the first live grant
   (and again only if BlueZ drops it), closes any active RFCOMM connection and bootstrap window on revoke or cleanup,
-  and refuses every subsequent `Profile1.NewConnection` per connection (`org.bluez.Error.Rejected`, with no credentials
-  sent, no session started and no presence reported) while no `bluetooth` grant is live or for any phone other than the
+  and refuses every subsequent `Profile1.NewConnection` slowly per connection (taking the socket silently with no
+  credentials sent, no session started and no presence reported, closing it after 5 s — or earlier on hangup, when
+  `StartSession` makes a phone welcome, or when the helper stops; bounded to 4 held sockets total and 1 per device,
+  with `org.bluez.Error.Rejected` beyond that) while no `bluetooth` grant is live or for any phone other than the
   one named in `StartSession`. Release proof (`GetBluetoothBaselineV1` = `3`, `refusing`) confirms the helper holds no
-  connection and is refusing; an older `1.9.0` helper (`1`, `clean`) is never mistaken for that, and after a helper
-  restart the first check reports `unproven` (`helper_unavailable`) before a later check accepts the returning helper's
-  `refusing` baseline.
+  active session connection and is refusing (and does not wait for held refused sockets); an older `1.9.0` helper
+  (`1`, `clean`) is never mistaken for that, and after a helper restart the first check reports `unproven`
+  (`helper_unavailable`) before a later check accepts the returning helper's `refusing` baseline.
   **Remaining gaps:** stopping, crashing, or bus-error exit of `aa-system-helper`, stopping or restarting `bluetoothd`,
   and removal of the Bluetooth adapter all still close the listening socket and retain the kernel 6.8 `rfcomm` exposure.
 

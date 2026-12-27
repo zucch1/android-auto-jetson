@@ -289,8 +289,14 @@ phone connects while `UnregisterProfile` closes the listening socket:
   without calling `UnregisterProfile`.
 - `GetBluetoothBaselineV1() → ut` adds state `3` (`refusing`): authenticated,
   read-only proof on the current BlueZ owner that no `bluetooth` grant is
-  active, no connection/bootstrap/window/adoption is held, and every incoming
-  `Profile1.NewConnection` is rejected per connection (`org.bluez.Error.Rejected`).
+  active, no active connection/bootstrap/window/adoption is held, and incoming
+  `Profile1.NewConnection` attempts are refused per connection (taken silently
+  and closed after 5 s — or earlier on hangup, when a phone becomes welcome, or
+  on helper stop; bounded to 4 held sockets total and 1 per device, with
+  `org.bluez.Error.Rejected` beyond that; held sockets do not delay proof).
+  When a refusing period ends (a phone becomes welcome or the helper stops) and
+  at least one connection was refused, the helper logs one address-free line to
+  stderr: `system-helper: wireless_refused count=<n>`.
   Managed `1.31.0` receivers accept only `(0, 3)` as proof, so an older `1.9.0`
   helper returning `(0, 1)` (`clean`) is never mistaken for refusing proof.
 - Ambiguous `RegisterProfile` timeouts in managed mode do not call

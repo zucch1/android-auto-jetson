@@ -40,6 +40,23 @@ struct BluezBackend::Impl {
     bool profile_requested{true};
     bool bluetooth_grant_active{false};
     bool registered{}, profile_unknown{}, agent_registered{};
+    // Slow per-connection refusal in managed mode (#535): hold refused RFCOMM
+    // sockets silently for refuse_hold (default 5 s) so a retrying phone cannot
+    // hammer the shared radio, bounded in total and one per device.
+    static constexpr std::size_t kMaxHeldRefusals = 4;
+    struct HeldRefusal {
+        std::string device_path;
+        int fd{-1};
+        Clock::time_point until{};
+    };
+    std::chrono::milliseconds refuse_hold{std::chrono::seconds{5}};
+    std::vector<HeldRefusal> refused_connections;
+    std::uint64_t refused_count{};
+    bool hold_refusal(const char* device_path, GDBusMethodInvocation* invocation);
+    void reap_refused();
+    bool close_refused(const char* device_path);
+    void close_all_refused();
+    void flush_refused_log();
     std::vector<std::string> adapters;
     std::map<std::uint64_t, Observation> observations;
     // Bond states (docs/enrolment-ordering.md). Admitted: on `managed`, durably synced, and not
@@ -134,7 +151,8 @@ struct BluezBackend::Impl {
     SnapshotFence fence;
     HandoffFailure last_failure{HandoffFailure::none};
     Clock::time_point next_check{};
-    Impl(const std::string&, Now, const std::string&, std::uint32_t, bool managed_mode);
+    Impl(const std::string&, Now, const std::string&, std::uint32_t, bool managed_mode,
+         std::chrono::milliseconds refuse_hold);
     ~Impl();
     // Bounded at 150 ms.
     GVariant* call(const char*, const char*, const char*, GVariant*, const GVariantType* = nullptr);

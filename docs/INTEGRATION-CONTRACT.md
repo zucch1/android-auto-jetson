@@ -465,18 +465,22 @@ unchanged.
   receiver or losing registration never calls `UnregisterProfile` in managed
   mode: the helper calls `Execute(12)` (`retire_bluetooth`) / `cleanup()`,
   closes any active RFCOMM connection and bootstrap window, and refuses every
-  subsequent `Profile1.NewConnection` per connection (`org.bluez.Error.Rejected`,
-  without closing the listening socket, sending credentials or reporting
-  presence) until a new live `bluetooth` grant names a phone. Release proof
-  requires `GetBluetoothBaselineV1` = `3` (`refusing`: no connection, window,
-  bootstrap or adoption held, and refusing) from the same helper incarnation
-  fenced to the retirement; an older `1.9.0` helper (`1`, `clean`) is never
-  mistaken for release proof, and after a helper restart the first check reports
-  `unproven` (`helper_unavailable`) before a later check accepts the returning
-  helper's `refusing` baseline. Remaining kernel 6.8 `rfcomm` gaps: stopping,
-  crashing, or bus-error exit of `aa-system-helper`, stopping or restarting
-  `bluetoothd`, and removal of the Bluetooth adapter all still close the
-  listening socket.
+  subsequent `Profile1.NewConnection` slowly per connection (taking the socket
+  silently without sending credentials, reading session data, starting a
+  session or reporting presence, and closing it after 5 s — or earlier if the
+  phone hangs up, or immediately when `StartSession` makes a phone welcome or
+  the helper stops; bounded to 4 held connections total and 1 per device,
+  returning `org.bluez.Error.Rejected` beyond that) without closing the
+  listening socket. Release proof requires `GetBluetoothBaselineV1` = `3`
+  (`refusing`: no active session connection, window, bootstrap or adoption
+  held, and refusing; held refused connections do not delay proof) from the
+  same helper incarnation fenced to the retirement; an older `1.9.0` helper
+  (`1`, `clean`) is never mistaken for release proof, and after a helper
+  restart the first check reports `unproven` (`helper_unavailable`) before a
+  later check accepts the returning helper's `refusing` baseline. Remaining
+  kernel 6.8 `rfcomm` gaps: stopping, crashing, or bus-error exit of
+  `aa-system-helper`, stopping or restarting `bluetoothd`, and removal of the
+  Bluetooth adapter all still close the listening socket.
 - **Letting the phone in:** BlueZ asks infotainment's default agent before it
   accepts the phone's connection to the AA service. That agent must answer
   `AuthorizeService` for UUID `4de17a00-52cb-11e6-bdf4-0800200c9a66` on an
