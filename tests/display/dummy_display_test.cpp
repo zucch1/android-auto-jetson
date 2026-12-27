@@ -1451,10 +1451,11 @@ struct ServiceHarness final {
     std::atomic<bool> running{true};
 
     static std::unique_ptr<ServiceHarness> start(aa::config::ContentMargins* margins = nullptr,
-                                                 aa::ipc::ProjectionPolicy* policy = nullptr) {
+                                                 aa::ipc::ProjectionPolicy* policy = nullptr,
+                                                 aa::ipc::ResourceModePolicy mode = {}) {
         auto harness = std::make_unique<ServiceHarness>();
         auto started = aa::ipc::ControlBusService::start(
-            aa::ipc::ControlBusService::Config{aa::ipc::current_uid()},
+            aa::ipc::ControlBusService::Config{aa::ipc::current_uid(), false, std::move(mode)},
             aa::ipc::ControlBusService::Deps{harness->ids, harness->phones, nullptr, {}, policy, {}, margins});
         if (!started.has_value()) {
             return nullptr;
@@ -2431,6 +2432,76 @@ TEST(DummyDisplayContractRender, VideoSettingsPollsDoNotWaitForAStalledReceiver)
     }
     EXPECT_TRUE(got_settings);
     EXPECT_TRUE(got_options);
+}
+
+// docs/resource-handoff.md §3.2: the screen attaches beside the registered consumer.
+TEST(DummyDisplayContractControl, ScreenOnlyLeavesTheControlContractToTheConsumer) {
+    auto service = ServiceHarness::start(nullptr, nullptr, {aa::ipc::ResourceMode::managed, "org.custom.Grantor"});
+    ASSERT_NE(service, nullptr);
+    auto grantor = ControlBusClient::connect();
+    ASSERT_TRUE(grantor);
+    const auto registered = grantor.value().register_consumer(BusName{"org.custom.Grantor"});
+    ASSERT_TRUE(registered);
+    const auto runtime = private_runtime_dir();
+    ASSERT_FALSE(runtime.empty());
+    const auto socket = aa::ipc::video_socket_path_in(runtime);
+    auto server = aa::ipc::VideoServer::listen(socket, {{}, aa::ipc::current_uid()});
+    ASSERT_TRUE(server);
+
+    auto client = ControlBusClient::connect();
+    ASSERT_TRUE(client);
+    RecordingFrameTarget frames{};
+    auto config = test_config("ScreenOnly");
+    config.screen_only = true;
+    auto controller = DisplayController::attach(
+        DisplayController::Deps{client.value(), rejecting_factory(), frames}, config);
+    ASSERT_TRUE(controller);
+    EXPECT_EQ(controller.value().state(), DisplayState::idle);
+    controller.value().defer_decode_until_video();
+
+    std::optional<aa::ipc::VideoProducer> producer;
+    const auto start = [&] {
+        std::thread accept([&] {
+            if (auto accepted = server.value().accept_consumer(Milliseconds{2000})) {
+                producer.emplace(std::move(accepted.value()));
+            }
+        });
+        ThreadGuard guard(accept);
+        return controller.value().start_projection(socket);
+    };
+    ASSERT_TRUE(start());
+    EXPECT_EQ(controller.value().state(), DisplayState::projecting);
+    // No StartProjection, and the grantor stays the consumer throughout.
+    EXPECT_EQ(grantor.value().get_state().value().projection, aa::ipc::ProjectionState::stopped);
+    ASSERT_TRUE(controller.value().stop_projection());
+    EXPECT_EQ(controller.value().state(), DisplayState::idle);
+    producer.reset();
+    ASSERT_TRUE(start());
+    ASSERT_TRUE(producer);
+
+    // The receiver ends the session: the media goes and the owner attaches again.
+    producer.reset();
+    const auto pumped = controller.value().pump(Milliseconds{1000});
+    ASSERT_FALSE(pumped);
+    EXPECT_EQ(pumped.error().code(), ErrorCode::transport_closed);
+    EXPECT_EQ(controller.value().state(), DisplayState::unavailable);
+    controller.value().shutdown();
+    EXPECT_EQ(grantor.value().get_state().value().consumer, registered.value());
+}
+
+TEST(DummyDisplayContractControl, ScreenOnlyRefusesAStandaloneReceiver) {
+    auto service = ServiceHarness::start();
+    ASSERT_NE(service, nullptr);
+    auto client = ControlBusClient::connect();
+    ASSERT_TRUE(client);
+    RecordingFrameTarget frames{};
+    auto config = test_config("ScreenOnlyStandalone");
+    config.screen_only = true;
+    const auto controller = DisplayController::attach(
+        DisplayController::Deps{client.value(), rejecting_factory(), frames}, config);
+    ASSERT_FALSE(controller);
+    EXPECT_EQ(controller.error().code(), ErrorCode::session_illegal_transition);
+    EXPECT_EQ(client.value().get_state().value().consumer, aa::core::ConsumerId{});
 }
 
 TEST(DummyDisplayContractRender, ManagedDecodeStartsWithTheWireProfile) {

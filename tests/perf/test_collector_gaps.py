@@ -8,12 +8,14 @@
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import json
 import os
 import random
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 from unittest.mock import patch
 
@@ -100,6 +102,10 @@ def run_gap(*, jumps: tuple[tuple[float, float], ...] = ((5, 30),), mode: str = 
         logs[name].write(json.dumps(event) + "\n")
         logs[name].flush()
 
+    def blocked_writing(_pid: int, path: Path) -> bool:
+        return (disk_stall_at is not None and clock[0] > disk_stall_at * NS
+                and not path.is_relative_to("/dev/shm"))
+
     def emit_stamp(stamp: int, *, second: int | None = None) -> None:
         if stamp < NS or (stop_after is not None and stamp > stop_after * NS):
             return
@@ -168,7 +174,8 @@ def run_gap(*, jumps: tuple[tuple[float, float], ...] = ((5, 30),), mode: str = 
               patch.object(collector.subprocess, "Popen", LoggingProcess),
               patch.object(collector, "_display_connected", return_value=True),
               patch.object(collector, "_thermal_zones", return_value=()),
-              patch.object(collector, "_target_hardware_state", return_value={})):
+              patch.object(collector, "_target_hardware_state", return_value={}),
+              patch.object(collector, "_blocked_writing", side_effect=blocked_writing)):
             return collector.collect(args)
 
 
@@ -653,7 +660,19 @@ def disk_stall_during_a_healthy_stage() -> None:
     # log writer, while the display paints and the receiver logs on. With the
     # logs on that disk the healthy run is lost...
     on_disk = run_gap(jumps=(), duration=30, disk_stall_at=5, log_root=Path("/tmp"))
-    assert on_disk["projection_failure"].startswith("media_stalled:"), on_disk
+    assert on_disk["projection_failure"] == "host_interference:display_log_blocked", on_disk
+    gap = on_disk["interference"][0]
+    assert gap["classification"] == "host_interference" and gap["gap_seconds"] > 10, gap
+    doc = report(on_disk)
+    assert doc["run_status"]["projection_failure"] == on_disk["projection_failure"], doc["run_status"]
+    assert doc["verdict"] == "FAIL", doc["verdict"]
+    assert any("could not write its log" in note for note in doc["notes"]), doc["notes"]
+    # One sample without the blocked write, or a capture that never recorded it,
+    # and it is a media stall again.
+    for blocked in (on_disk["display_log_blocked_ns"][:-1], on_disk["display_log_blocked_ns"][1:], None):
+        doubtful = report({**on_disk, "display_log_blocked_ns": blocked})
+        assert doubtful["run_status"]["projection_failure"].startswith("media_stalled:"), blocked
+        assert doubtful["verdict"] == "FAIL", blocked
     # ...and where the launcher really puts them, the same stall does not reach them.
     capture = run_gap(jumps=(), duration=30, disk_stall_at=5, log_root=launcher_state_dir().parent)
     assert capture["projection_failure"] is None, capture["projection_failure"]
@@ -661,19 +680,78 @@ def disk_stall_during_a_healthy_stage() -> None:
 
 
 def real_stalls_stay_media_failures() -> None:
-    # Logs in RAM cannot stall, so a log that ends is the program's own doing.
+    # Even with the logs on a disk, a log that ends while nothing is stuck in
+    # write() is the program's own doing.
     # The display hung or stopped painting; the receiver stopped sending while
     # the display is alive; the link died and both fell silent.
     for silent in ({"display": 5}, {"receiver": 5}, {"display": 5, "receiver": 5}):
-        capture = run_gap(jumps=(), duration=30, silent_after=silent)
+        capture = run_gap(jumps=(), duration=30, silent_after=silent, log_root=Path("/tmp"))
         assert capture["projection_failure"].startswith("media_stalled:"), (silent, capture)
         assert capture["interference"] == [], (silent, capture["interference"])
         assert capture["active_projection_seconds"] < 30, (silent, capture)
         assert report(capture)["verdict"] == "FAIL", silent
+    # The disk stalls the display's log and the receiver stops sending as well.
+    both = run_gap(jumps=(), duration=30, silent_after={"receiver": 8}, disk_stall_at=5,
+                   log_root=Path("/tmp"))
+    assert both["projection_failure"].startswith("media_stalled:"), both
+    assert both["interference"] == [], both["interference"]
+    # The disk block must cover the whole stall, in one session. Each case is
+    # (presentations, pairs) at 0, 5, 10, 15 and 20 s, with the log blocked from 15 s.
+    def judged(counts, blocked=(15, 20), last_active=True) -> str | None:
+        samples = [dataclasses.replace(progress_sample(second, pairs), video_presentations=shown)
+                   for second, (shown, pairs) in zip(range(0, 25, 5), counts)]
+        samples[-1] = dataclasses.replace(samples[-1], projection_active=last_active)
+        samples[-1] = dataclasses.replace(samples[-1], t_ns=samples[-1].t_ns + NS // 10)
+        progress = collector.ProjectionProgress.replay(samples)
+        progress.judge_display_log(samples, [*(s * NS for s in blocked), samples[-1].t_ns])
+        return progress.failure
+    held = ((1, 1), (6, 6), (11, 11), (11, 11), (11, 11))
+    assert judged(held) == "host_interference:display_log_blocked", judged(held)
+    # Pairs had stopped at 5 s, before the disk did; the session ended; a counter restarted.
+    assert judged(((1, 1), (6, 6), (11, 6), (11, 6), (11, 6))) == "media_stalled:av_pairs"
+    assert judged(held, last_active=False) == "media_stalled:av_pairs"
+    assert judged((*held[:4], (5, 11))) == "media_stalled:av_pairs"
     # The display crashed: the run ends at once and is never excused.
     crashed = run_gap(jumps=(), duration=30, silent_after={"display": 5}, display_crash_at=6)
     assert crashed["display_survived"] is False and crashed["display_exit_code"] == -11, crashed
     assert crashed["interference"] == [] and report(crashed)["verdict"] == "FAIL", crashed
+
+
+def blocked_write_is_seen_in_proc() -> None:
+    # A real process stuck in write() on its log (a full pipe stands in for the
+    # disk), then the same process asleep outside write(), as a hung display is.
+    with tempfile.TemporaryDirectory(prefix="perf-blocked-write-") as directory:
+        log, other = Path(directory) / "display.log", Path(directory) / "other.log"
+        os.mkfifo(log)
+        other.touch()
+        reader = os.open(log, os.O_RDONLY | os.O_NONBLOCK)
+        try:
+            with open(log, "wb", buffering=0) as stdout:
+                child = subprocess.Popen(
+                    [sys.executable, "-c", "import os,time\nos.write(1, b'x' * (1 << 21))\ntime.sleep(60)"],
+                    stdout=stdout)
+            try:
+                give_up = time.monotonic() + 20
+                while not collector._blocked_writing(child.pid, log):
+                    assert child.poll() is None and time.monotonic() < give_up
+                    time.sleep(0.02)
+                assert not collector._blocked_writing(child.pid, other)
+                read = 0
+                while read < 1 << 21:
+                    assert time.monotonic() < give_up
+                    try:
+                        read += len(os.read(reader, 1 << 16))
+                    except BlockingIOError:
+                        time.sleep(0.01)
+                while collector._blocked_writing(child.pid, log):
+                    assert time.monotonic() < give_up
+                    time.sleep(0.02)
+            finally:
+                child.kill()
+                child.wait()
+            assert not collector._blocked_writing(child.pid, log)
+        finally:
+            os.close(reader)
 
 
 CASES = {name: globals()[name] for name in (
@@ -682,7 +760,8 @@ CASES = {name: globals()[name] for name in (
     "gap_reanchor_two_post_gap_samples", "gap_log_catches_up", "gap_log_never_catches_up",
     "stall_after_gap", "repeated_short_gaps", "repeated_long_gaps", "old_capture_replay",
     "gap_33_7s_healthy_continues", "real_media_stall_on_time", "gap_33_7s_followed_by_real_stall",
-    "disk_stall_during_a_healthy_stage", "real_stalls_stay_media_failures")}
+    "disk_stall_during_a_healthy_stage", "real_stalls_stay_media_failures",
+    "blocked_write_is_seen_in_proc")}
 
 
 if __name__ == "__main__":
