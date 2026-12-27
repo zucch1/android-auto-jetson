@@ -1467,6 +1467,46 @@ struct ManagedUiRun final {
     }
 };
 
+TEST(WirelessAudioRuntime, ManagedLogsOnlyTouchesForwardedWhileVisible) {
+    StdoutCapture capture;
+    ManagedUiRun run;
+    ASSERT_NO_FATAL_FAILURE(run.start());
+    auto video = run.connect_video();
+    ASSERT_TRUE(video.has_value());
+    ASSERT_TRUE(run.focus(proto::VideoFocusMode::projected));
+    const auto token = run.token();
+    const auto tap = [&](ipc::InputSender& sender) {
+        run.bind(sender, token);
+        ASSERT_TRUE(sender.send(ipc::TouchEvent{200, 200, ipc::TouchAction::down}).has_value());
+        ASSERT_TRUE(sender.send(ipc::TouchEvent{200, 200, ipc::TouchAction::up}).has_value());
+    };
+    ipc::InputSender visible;
+    ASSERT_NO_FATAL_FAILURE(tap(visible));
+    for (int i = 0; i < 100 && run.inputs < 2; ++i) ASSERT_TRUE(run.fence());
+    ASSERT_EQ(run.inputs, 2U);
+
+    ASSERT_TRUE(run.f.consumer_client->set_screen_visible(false).has_value());
+    ASSERT_TRUE(run.focus(proto::VideoFocusMode::native));
+    ASSERT_EQ(run.resource("screen.gate"), "closed");
+    ipc::InputSender hidden;
+    ASSERT_NO_FATAL_FAILURE(tap(hidden));
+    for (int i = 0; i < 5; ++i) ASSERT_TRUE(run.fence());
+    EXPECT_EQ(run.inputs, 2U);
+    run.stop();
+
+    std::istringstream lines(capture.stop());
+    unsigned forwarded = 0;
+    for (std::string line; std::getline(lines, line);) {
+        if (!line.starts_with(R"({"event":"input_forwarded",)")) continue;
+        constexpr std::string_view prefix = R"({"event":"input_forwarded","ok":"true","emit_ns":)";
+        ASSERT_TRUE(line.starts_with(prefix));
+        EXPECT_EQ(line.find_first_not_of("0123456789", prefix.size()), line.size() - 1);
+        EXPECT_EQ(line.back(), '}');
+        ++forwarded;
+    }
+    EXPECT_EQ(forwarded, 2U);
+}
+
 TEST(WirelessAudioRuntime, ManagedHideShowNeedsTheNewTokenAndNeverLogsIt) {
     StdoutCapture capture;
     std::uint64_t token1 = 0;

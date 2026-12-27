@@ -349,9 +349,15 @@ class Radio(RowFixture):
     def test_a_receiver_that_follows_the_rules(self):
         code = self.run_radio("4,7,5,496", "--video-path", "gpu_zero_copy")
         self.assertEqual([one["check"] for row in self.result["rows"] for one in row["checks"]
-                          if one["status"] != "PASS"], ["input"], json.dumps(self.result["rows"], indent=1))
-        self.assertEqual(code, 3)
+                          if one["status"] != "PASS"], [], json.dumps(self.result["rows"], indent=1))
+        self.assertEqual(code, 0)
         self.assertNotIn("AA:BB", json.dumps(self.result))
+        self.assert_clean()
+
+    def test_row_5_touches_while_hidden(self):
+        code = self.run_radio("5", faults="touch_hidden")
+        self.assertEqual(self.status("5", "input"), "FAIL", json.dumps(self.result["rows"], indent=1))
+        self.assertEqual(code, 1)
         self.assert_clean()
 
     def test_sleep_and_revoke(self):

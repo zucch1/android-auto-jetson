@@ -791,6 +791,11 @@ struct Runtime final {
                 if (receiver.active() && live.consumer == owner &&
                     live.projection == ipc::ProjectionState::projecting) {
                     const auto sent = receiver.session()->submit_input(*event);
+                    // A drag can generate a stream of moves. Give input its own
+                    // rate limit and never wait for stdout on the session thread.
+                    log_media("input_forwarded", sent
+                        ? R"({"event":"input_forwarded","ok":"true"})"
+                        : R"({"event":"input_forwarded","ok":"false"})");
                     if (!sent) {
                         queued_input.count_drop();
                         report("input forwarding", sent.error().code());

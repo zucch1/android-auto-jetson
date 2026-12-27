@@ -132,7 +132,8 @@ prints any that still fails, for you to run by hand. After a reboot, only the Wi
 - A managed wireless StartSession is one 15 s attempt. When the phone is too slow (`phone_handoff`), the runner asks
   again, up to three times, and notes it in the result. An attempt that ends in `ap_activation` or `bluetooth_link`
   counts against the check at once.
-- The receiver logs no forwarded touches over Wi-Fi, so row 5's input check is BLOCKED there.
+- On USB and Wi-Fi, row 5 requires a successful `input_forwarded` event for the visible tap and none
+  for the hidden tap. This checks submission to the phone session. It cannot confirm how the phone responded.
 - The bench screen process cannot ask for a keyframe by itself (resource-handoff.md §7). A picture that breaks in the
   middle of a session stays broken until the next open.
 - Row 5 counts a crash as "GPU work in flight" when frames were arriving over zero copy just before it. It cannot see

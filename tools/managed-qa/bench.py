@@ -596,9 +596,7 @@ class Bench:
         return len(self.session() if self.radio else self.receiver.events("active"))
 
     def forwarded(self):
-        """Touches the receiver sent on to the phone. None: this transport does not report them."""
-        if self.radio:
-            return None
+        """Count successful input submissions reported by the receiver."""
         return sum(event.get("ok") == "true" for event in self.receiver.events("input_forwarded"))
 
     def audio(self):
