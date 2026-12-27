@@ -1470,4 +1470,183 @@ TEST(ScreenGateWired, MalformedFirstRecordClosesWithoutForwarding) {
     ASSERT_NO_FATAL_FAILURE(
         expect_fresh_wired_bind_forwards(server.value(), queue, isock, kToken, 67));
 }
+
+TEST(ScreenGate, InputQueueKeepsFingerUpAfterMoveFloodAndCountsDrops) {
+    using aa::ipc::InputEvent;
+    using aa::ipc::TouchAction;
+    using aa::ipc::TouchEvent;
+
+    aa::tools::ScreenInputQueue queue;
+    const InputEvent down{TouchEvent{10, 20, TouchAction::down}};
+    queue.push(down);
+    ASSERT_EQ(queue.pop(), std::optional<InputEvent>{down});
+
+    // Forwarding stalls while 100 moves flood the 64-slot queue, then finger-up arrives.
+    for (std::uint32_t i = 1; i <= 100; ++i) {
+        queue.push(InputEvent{TouchEvent{10 + i, 20 + i, TouchAction::move}});
+    }
+    const InputEvent up{TouchEvent{110, 120, TouchAction::up}};
+    queue.push(up);
+
+    std::vector<InputEvent> drained;
+    while (auto ev = queue.pop()) {
+        drained.push_back(*ev);
+    }
+    ASSERT_EQ(drained.size(), 64u);
+    EXPECT_EQ(drained.back(), up);
+
+    // Remaining moves stay in strictly increasing arrival order and keep the latest position.
+    std::uint32_t prev_x = 0;
+    for (std::size_t i = 0; i + 1 < drained.size(); ++i) {
+        const auto* touch = std::get_if<TouchEvent>(&drained[i]);
+        ASSERT_NE(touch, nullptr);
+        EXPECT_EQ(touch->action, TouchAction::move);
+        EXPECT_GT(touch->x, prev_x);
+        prev_x = touch->x;
+    }
+    EXPECT_EQ(prev_x, 110u);
+
+    // 100 moves + 1 up pushed after down was popped; 64 drained => 37 drops counted.
+    EXPECT_EQ(queue.set_gate(false, 0), 37u);
+}
+
+TEST(ScreenGate, InputQueueKeepsKeyUpAfterMoveFloodAndPressOverflow) {
+    using aa::ipc::InputEvent;
+    using aa::ipc::KeyEvent;
+    using aa::ipc::TouchAction;
+    using aa::ipc::TouchEvent;
+
+    // Part A: key-down followed by a move flood and key-up.
+    {
+        aa::tools::ScreenInputQueue queue;
+        const InputEvent key_down{KeyEvent{23, true}};
+        const InputEvent key_up{KeyEvent{23, false}};
+        queue.push(key_down);
+        for (std::uint32_t i = 1; i <= 80; ++i) {
+            queue.push(InputEvent{TouchEvent{i, i, TouchAction::move}});
+        }
+        queue.push(key_up);
+
+        std::vector<InputEvent> drained;
+        while (auto ev = queue.pop()) {
+            drained.push_back(*ev);
+        }
+        ASSERT_EQ(drained.size(), 64u);
+        EXPECT_EQ(drained.front(), key_down);
+        EXPECT_EQ(drained.back(), key_up);
+        EXPECT_EQ(queue.set_gate(false, 0), 18u);
+    }
+
+    // Part B: 40 simultaneous key presses (no moves) followed by all 40 releases.
+    // Every accepted press must have its matching release delivered in order.
+    {
+        aa::tools::ScreenInputQueue queue;
+        constexpr int kKeys = 40;
+        for (int k = 0; k < kKeys; ++k) {
+            queue.push(InputEvent{KeyEvent{100 + k, true}});
+        }
+        for (int k = 0; k < kKeys; ++k) {
+            queue.push(InputEvent{KeyEvent{100 + k, false}});
+        }
+
+        std::vector<InputEvent> drained;
+        while (auto ev = queue.pop()) {
+            drained.push_back(*ev);
+        }
+        EXPECT_LE(drained.size(), 64u);
+        EXPECT_GT(drained.size(), 0u);
+
+        std::vector<std::int32_t> pressed_order;
+        std::vector<std::int32_t> released_order;
+        for (const auto& ev : drained) {
+            const auto* key = std::get_if<KeyEvent>(&ev);
+            ASSERT_NE(key, nullptr);
+            if (key->pressed) {
+                pressed_order.push_back(key->keycode);
+            } else {
+                released_order.push_back(key->keycode);
+            }
+        }
+        EXPECT_EQ(pressed_order, released_order);
+        EXPECT_EQ(queue.set_gate(false, 0), static_cast<std::uint64_t>(2 * kKeys - drained.size()));
+    }
+}
+
+TEST(ScreenGate, InputQueueMultiTouchPreservesAllAcceptedReleasesInOrder) {
+    using aa::ipc::InputEvent;
+    using aa::ipc::KeyEvent;
+    using aa::ipc::TouchAction;
+    using aa::ipc::TouchEvent;
+
+    aa::tools::ScreenInputQueue queue;
+    const InputEvent down1{TouchEvent{10, 10, TouchAction::down}};
+    const InputEvent down2{TouchEvent{20, 20, TouchAction::down}};
+    const InputEvent key_down{KeyEvent{66, true}};
+    queue.push(down1);
+    // Simulate first touch-down already sent to phone before stall.
+    ASSERT_EQ(queue.pop(), std::optional<InputEvent>{down1});
+    queue.push(down2);
+    queue.push(key_down);
+
+    for (std::uint32_t i = 1; i <= 80; ++i) {
+        queue.push(InputEvent{TouchEvent{30 + i, 40 + i, TouchAction::move}});
+    }
+    const InputEvent key_up{KeyEvent{66, false}};
+    const InputEvent up1{TouchEvent{110, 120, TouchAction::up}};
+    const InputEvent up2{TouchEvent{210, 220, TouchAction::up}};
+    queue.push(key_up);
+    queue.push(up1);
+    queue.push(up2);
+
+    std::vector<InputEvent> drained;
+    while (auto ev = queue.pop()) {
+        drained.push_back(*ev);
+    }
+    ASSERT_EQ(drained.size(), 64u);
+    EXPECT_EQ(drained[0], down2);
+    EXPECT_EQ(drained[1], key_down);
+    EXPECT_EQ(drained[drained.size() - 3], key_up);
+    EXPECT_EQ(drained[drained.size() - 2], up1);
+    EXPECT_EQ(drained[drained.size() - 1], up2);
+
+    // 85 events pushed after down1 popped, 64 drained => 21 drops counted.
+    EXPECT_EQ(queue.set_gate(false, 0), 21u);
+}
+
+TEST(ScreenGate, InputQueueScreenSwitchAwayWhileFullCountsAllDropsAndResetsState) {
+    using aa::ipc::InputEvent;
+    using aa::ipc::TouchAction;
+    using aa::ipc::TouchEvent;
+
+    aa::tools::ScreenInputQueue queue;
+    constexpr std::uint64_t kToken1 = 0x1111222233334444ULL;
+    constexpr std::uint64_t kToken2 = 0x5555666677778888ULL;
+    ASSERT_EQ(queue.set_gate(true, kToken1), 0u);
+    const auto epoch1 = queue.snapshot().epoch;
+
+    queue.push_for_epoch(InputEvent{TouchEvent{5, 5, TouchAction::down}}, epoch1);
+    for (std::uint32_t i = 1; i <= 80; ++i) {
+        queue.push_for_epoch(InputEvent{TouchEvent{5 + i, 5 + i, TouchAction::move}}, epoch1);
+    }
+
+    // Screen switches away while queue holds 64 events and 17 moves already overflowed.
+    const auto dropped_on_hide = queue.set_gate(false, 0);
+    EXPECT_EQ(dropped_on_hide, 81u);
+    EXPECT_FALSE(queue.pop().has_value());
+
+    // Late release from the old epoch after switch-away is rejected and counted.
+    queue.push_for_epoch(InputEvent{TouchEvent{85, 85, TouchAction::up}}, epoch1);
+    const auto dropped_on_show = queue.set_gate(true, kToken2);
+    EXPECT_EQ(dropped_on_show, 82u);
+
+    // Fresh open period starts clean with full capacity and no stale press state.
+    const auto epoch2 = queue.snapshot().epoch;
+    const InputEvent fresh_down{TouchEvent{1, 2, TouchAction::down}};
+    const InputEvent fresh_up{TouchEvent{3, 4, TouchAction::up}};
+    queue.push_for_epoch(fresh_down, epoch2);
+    queue.push_for_epoch(fresh_up, epoch2);
+    EXPECT_EQ(queue.pop(), std::optional<InputEvent>{fresh_down});
+    EXPECT_EQ(queue.pop(), std::optional<InputEvent>{fresh_up});
+    EXPECT_FALSE(queue.pop().has_value());
+}
 } // namespace
