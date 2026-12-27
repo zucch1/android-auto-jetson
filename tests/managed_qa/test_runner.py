@@ -231,6 +231,10 @@ class Rows(RowFixture):
     def test_row_455_an_approval_that_was_not_saved(self):
         self.check("455", "not_durable", "yes")
 
+    def test_row_455_an_approval_on_a_slow_disk(self):
+        self.run_rows("455", faults="slow_disk")
+        self.assertEqual(self.status("455", "yes"), "PASS")
+
     def test_row_455_never_touches_the_real_phone_list(self):
         before = self.approved.stat()
         self.run_rows("455")

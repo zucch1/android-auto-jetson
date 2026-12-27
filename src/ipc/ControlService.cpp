@@ -53,7 +53,7 @@ void ControlService::teardown(std::string_view reason, DiagnosticSeverity severi
     for (const auto request : gate_.close_all()) {
         phones_.pairing_cancelled(request);
         events_.emit(PairingClosed{request});
-        finalize_pairing_outcome(request, "cancelled");
+        if (!saving_ || saving_->request != request) finalize_pairing_outcome(request, "cancelled");
     }
     phone_navigation_focus_.store(true);
     verified_paused_generation_ = 0;
@@ -77,6 +77,7 @@ std::chrono::steady_clock::time_point ControlService::now() const {
 }
 
 void ControlService::refresh_consumer_owner(core::PhoneId skip_phone) {
+    poll_approval();
     completed_revocations_.clear();
     if (grants_) {
         grants_->poll_deadlines(now());

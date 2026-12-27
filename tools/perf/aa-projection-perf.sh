@@ -13,7 +13,7 @@
 #   --phone-serial SERIAL (or AA_PHONE_SERIAL): a passing
 #   tools/wired-qa/aa_drive_smoke.py result from that same phone, attached on
 #   --port, for the same binaries and video setup (#137).
-#   Optional --video-setup gpu-1080p60 (default: default), as in that smoke.
+#   Optional --video-setup NAME (default: default), as in that smoke.
 #   Every live stage drives the moving-map workload and needs --media-uri URI
 #   and --media-component PKG/ACTIVITY (the player the cleanup stops and
 #   verifies; optional --media-type, --geo-uri): media for the whole stage,
@@ -106,6 +106,7 @@ MEDIA_TYPE="${AA_MEDIA_TYPE:-}"
 MEDIA_COMPONENT="${AA_MEDIA_COMPONENT:-}"
 GEO_URI="${AA_GEO_URI:-}"
 VIDEO_PACING=0
+FORWARD_GRAPHICS_ENV=0
 VIDEO_SETUP=default
 video_setup_args=()  # what the reporter must find proven; empty for the default setup
 DIAGNOSTIC_TIMING=0
@@ -178,11 +179,12 @@ while (($# > 0)); do
         --geo-uri) require_value "$@"; GEO_URI="$2"; shift 2 ;;
         --allow-unoptimized-build) ALLOW_UNOPTIMIZED=1; shift ;;
         --video-pacing) VIDEO_PACING=1; shift ;;
+        --forward-graphics-env) FORWARD_GRAPHICS_ENV=1; shift ;;
         --video-setup)
             require_value "$@"
-            # The names in tools/perf/aa_video_setup.py; both values are safe in the remote command.
-            if [[ ! "$2" =~ ^(default|gpu-1080p60)$ ]]; then
-                echo "usage error: --video-setup must be default or gpu-1080p60" >&2
+            # Use the same allowlist as the collector before interpolating into ssh.
+            if ! "$PY" -B "$TOOL_DIR/aa_video_setup.py" "$2"; then
+                echo "usage error: unknown --video-setup" >&2
                 exit 2
             fi
             VIDEO_SETUP="$2"; video_setup_args=()
@@ -324,6 +326,15 @@ REMOTE_ENV='export DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$(id -u)/bus";'
 REMOTE_ENV+=" export DISPLAY=${DISPLAY_TARGET};"
 if [[ -n "$XAUTHORITY_TARGET" ]]; then
     REMOTE_ENV+=" export XAUTHORITY=${XAUTHORITY_TARGET};"
+fi
+# Forward graphics variables (QT_*, QSG_*, __GL*, LIBGL*) only when explicitly
+# requested (e.g. by aa_live_matrix.py, which records them with the run).
+if ((FORWARD_GRAPHICS_ENV)); then
+    while IFS= read -r gfx_var; do
+        [[ "$gfx_var" =~ ^(QT_|QSG_|__GL|LIBGL)[A-Za-z0-9_]*$ ]] || continue
+        printf -v gfx_val '%q' "${!gfx_var}"
+        REMOTE_ENV+=" export ${gfx_var}=${gfx_val};"
+    done < <(compgen -e)
 fi
 
 remote() { timeout 30 ssh "${SSH_OPTS[@]}" "$HOST" "${REMOTE_ENV} $*"; }

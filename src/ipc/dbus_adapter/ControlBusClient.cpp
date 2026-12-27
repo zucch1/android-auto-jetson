@@ -57,6 +57,9 @@ constexpr std::string_view kMarginsStatus = "GetContentMarginsStatus";
     if (error_name == "org.custom.AndroidAutoReceiver1.Error.NotWiredCandidate") {
         return ErrorCode::trust_not_wired_candidate;
     }
+    if (error_name == "org.custom.AndroidAutoReceiver1.Error.ApprovalPending") {
+        return ErrorCode::trust_approval_pending;
+    }
     if (error_name == "org.custom.AndroidAutoReceiver1.Error.NotDurable") {
         return ErrorCode::trust_store_not_durable;
     }

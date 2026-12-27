@@ -505,6 +505,8 @@ struct RuntimeFixture final {
     ss::SteadyClock clock;
     aa::trust::SteadyClock trust_clock;
     std::unique_ptr<aa::trust::PairingPolicy> phones;
+    // Serves the bus instead of `phones`, without the helper, when a test sets it.
+    ipc::PhoneDirectory* directory{};
     ipc::RandomPairingIdSource ids;
     std::optional<ipc::VideoSettings> video_settings;
     ipc::ProjectionPolicy video_policy{.ready = true};
@@ -645,7 +647,7 @@ struct RuntimeFixture final {
         }
         if (runtime_settings) video_policy.runtime = &*runtime_settings;
         auto bus_res = ipc::ControlBusService::start(
-            control, {ids, *phones, &receiver->confirmation(),
+            control, {ids, directory ? *directory : *phones, directory ? nullptr : &receiver->confirmation(),
                                    wr::projection_idr_gate(*receiver, wired),
                                    (video_settings || managed_selection || runtime_settings) ? &video_policy : nullptr,
                                    {}, nullptr, false,
@@ -902,6 +904,44 @@ TEST(WirelessAudioRuntime, NavigationWriteFailureRetiresOnlyTheWirelessLink) {
     ASSERT_TRUE(f.consumer_client->stop_projection());
     second.value()->close();
     EXPECT_EQ(f.stop_and_join(), 0);
+}
+
+// #90: SIGTERM while an approval is being written. The bus stays up until the
+// consumer has the result.
+TEST(WirelessAudioRuntime, StopReportsAnApprovalThatIsStillBeingWritten) {
+    struct Saving final : ipc::PhoneDirectory {
+        std::atomic<bool> written{false};
+        aa::core::Result<void> forget(aa::core::PhoneId) override { return aa::Error{aa::ErrorCode::trust_unknown_phone}; }
+        aa::core::Result<void> pairing_requested(aa::core::PairingRequestId) override { return {}; }
+        aa::core::Result<void> validate_pairing(aa::core::PairingRequestId) override { return {}; }
+        aa::core::Result<aa::core::PhoneId> pairing_confirmed(aa::core::PairingRequestId) override { return poll_approval(); }
+        aa::core::Result<aa::core::PhoneId> poll_approval() override {
+            if (!written) return aa::Error{aa::ErrorCode::trust_approval_pending};
+            return aa::core::PhoneId{7};
+        }
+        void pairing_cancelled(aa::core::PairingRequestId) override {}
+        std::vector<aa::core::PairingRequestId> reap_expired() override { return {}; }
+        std::vector<aa::core::PairingRequestId> take_invalidated_pairings() override { return {}; }
+    } saving;
+    RuntimeFixture f;
+    f.directory = &saving;
+    ASSERT_NO_FATAL_FAILURE(f.start());
+    const auto id = f.consumer_client->request_add_phone();
+    ASSERT_TRUE(id);
+    const auto confirmed = f.consumer_client->confirm_phone_pairing(id.value());
+    ASSERT_FALSE(confirmed);
+    ASSERT_EQ(confirmed.error().code(), aa::ErrorCode::trust_approval_pending);
+    wr::running.store(false);
+    std::this_thread::sleep_for(500ms);
+    const auto during = f.consumer_client->pairing_outcome(id.value());
+    ASSERT_TRUE(during) << "the registration ended before the write did";
+    EXPECT_EQ(during.value(), "pending");
+    saving.written = true;
+    std::this_thread::sleep_for(300ms);
+    const auto after = f.consumer_client->pairing_outcome(id.value());
+    ASSERT_TRUE(after);
+    EXPECT_EQ(after.value(), "approved");
+    EXPECT_EQ(f.join_runtime(), 0);
 }
 
 TEST(WirelessAudioRuntime, ManagedSleepEndsLiveSessionWithGoodbye) {

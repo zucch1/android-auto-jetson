@@ -128,6 +128,14 @@ public:
 //     The caller must release each id's gate entry and emit exactly one
 //     PairingClosed BEFORE returning the forget result; the drain clears the
 //     buffer. A pre-replacement forget failure invalidates nothing.
+// How withdrawing a stored approval ended.
+enum class StoreRetraction { failed, not_durable, durable };
+
+// How long a receiver that has to stop waits for an approval that is still
+// being written (#90). Longer than the stalls seen (about 30 s), shorter than
+// systemd's default stop timeout (90 s).
+inline constexpr std::chrono::seconds kApprovalStopWait{45};
+
 class PhoneDirectory {
 public:
     virtual ~PhoneDirectory() = default;
@@ -146,6 +154,15 @@ public:
         core::PairingRequestId request) = 0;
     [[nodiscard]] virtual core::Result<core::PhoneId> pairing_confirmed(
         core::PairingRequestId request) = 0;
+    // The result of a pairing_confirmed() that answered trust_approval_pending,
+    // or trust_approval_pending while its write is still running (#90).
+    [[nodiscard]] virtual core::Result<core::PhoneId> poll_approval() { return Error{ErrorCode::trust_rejected}; }
+    // Set when the last approval was written, was not durable, and was
+    // withdrawn again. Bluetooth approvals only: they are never left stored or
+    // offered to the helper unless durable, whoever is connected by then.
+    [[nodiscard]] virtual std::optional<StoreRetraction> approval_withdrawn() const { return std::nullopt; }
+    // Stop waiting for the write that is still running. Its result stays unknown.
+    virtual void abandon_approval() {}
     // Validate the bound request and expire it without persisting. Called
     // before privileged confirmation; pairing_confirmed rechecks after RPC.
     virtual core::Result<void> validate_pairing(core::PairingRequestId) {
@@ -534,6 +551,10 @@ public:
     }
     [[nodiscard]] std::optional<Viewport> viewport() const { return viewport_; }
 
+    // An accepted approval is still being written to disk (#90).
+    [[nodiscard]] bool approval_pending() const noexcept { return saving_.has_value(); }
+    void abandon_approval() { phones_.abandon_approval(); }
+
     // Pairing-window observability (the todo-27 machinery hooks this). Cached:
     // reflects the gate state as of the last control call.
     [[nodiscard]] bool pairing_window_open() const noexcept { return gate_.window_open(); }
@@ -562,10 +583,19 @@ private:
     void report_failed_saves();
     [[nodiscard]] core::Result<Registered> require_consumer(core::PhoneId skip_phone = {});
     [[nodiscard]] core::Result<void> admit(const BusName& caller, const Registered& active);
-    // durable (optional out): false when the approval landed only as a committed-but-not-durable
-    // store result (703).
-    core::Result<void> persist_pairing(const Registered&, core::PairingRequestId, bool* durable = nullptr);
-    enum class StoreRetraction { failed, not_durable, durable };
+    // An approval whose store write outlived the call (#90). refresh_consumer_owner()
+    // finishes it once the write has ended.
+    struct SavingApproval {
+        Registered owner;
+        core::PairingRequestId request;
+        bool comparison;
+        std::optional<helper::PeerIdentity> peer;
+    };
+    std::optional<SavingApproval> saving_;
+    void poll_approval();
+    void finish_comparison(core::PairingRequestId request);
+    [[nodiscard]] core::Result<void> finish_approval(const SavingApproval& job, core::Result<core::PhoneId> approved);
+    core::Result<void> persist_pairing(const Registered&, core::PairingRequestId);
 
     // Revokes an approved phone: store forget plus tracked external revocation (ForgetPhone's core).
     core::Result<void> revoke_phone(const Registered&, core::PhoneId,

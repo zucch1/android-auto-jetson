@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "confirmation_fixture.hpp"
+#include "../trust/confirm_settled.hpp"
 #include "../trust/syscall_faults.hpp"
 
 namespace {
@@ -9,7 +10,7 @@ using helper::test::HelperConfirmation;
 TEST_F(HelperConfirmation, CommittedRetirementKeepsOnlyUnacknowledgedExactSourcesAcrossRetries) {
     // Given: two matching sources, one unrelated request, and a partial cleanup acknowledgement.
     const auto open = control.request_add_phone(caller); ASSERT_TRUE(open);
-    ASSERT_TRUE(control.confirm_phone_pairing(caller, open.value()));
+    ASSERT_TRUE(aa::trust::test::confirm_settled(control, caller, open.value()));
     const auto matching = control.request_add_phone(caller); ASSERT_TRUE(matching);
     phones.note_candidate(trust::WirelessIdentity{"02:00:00:00:00:03", "adapter"});
     const auto unrelated = control.request_add_phone(caller); ASSERT_TRUE(unrelated);
@@ -51,7 +52,7 @@ TEST_F(HelperConfirmation, CommittedRetirementKeepsOnlyUnacknowledgedExactSource
 TEST_F(HelperConfirmation, Original703WinsEveryCleanupOnlyRetryAndFinalRetirement) {
     // Given
     const auto open = control.request_add_phone(caller); ASSERT_TRUE(open);
-    ASSERT_TRUE(control.confirm_phone_pairing(caller, open.value()));
+    ASSERT_TRUE(aa::trust::test::confirm_settled(control, caller, open.value()));
     const auto phone = store.phones().front().phone_id;
     bridge.retirement_limit = 0;
     // When
@@ -77,7 +78,7 @@ TEST_F(HelperConfirmation, Original703WinsEveryCleanupOnlyRetryAndFinalRetiremen
 TEST_F(HelperConfirmation, AcknowledgedRetirementIsNotResentAfterConsumerChangeWithApPending) {
     // Given
     const auto open = control.request_add_phone(caller); ASSERT_TRUE(open);
-    ASSERT_TRUE(control.confirm_phone_pairing(caller, open.value()));
+    ASSERT_TRUE(aa::trust::test::confirm_settled(control, caller, open.value()));
     const auto phone = store.phones().front().phone_id;
     bridge.ap = Error{ErrorCode::helper_unavailable};
     EXPECT_FALSE(control.forget_phone(caller, phone));

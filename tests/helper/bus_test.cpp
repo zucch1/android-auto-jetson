@@ -2,6 +2,7 @@
 #include <aa/helper/BusService.hpp>
 #include <aa/ipc/Contract.hpp>
 #include "../../src/ipc/dbus_adapter/BusConnection.hpp"
+#include "../trust/confirm_settled.hpp"
 #include <gtest/gtest.h>
 #include <cstdlib>
 #include <fstream>
@@ -23,6 +24,14 @@ ParsedMessage control(BusConnection& bus, const char* member, const char* signat
     const auto reply = bus.await_reply(sent.value(), owner.value());
     if (!reply) throw std::runtime_error("reply failed");
     return reply.value();
+}
+bool confirmed(BusConnection& bus, const MessageWriter& source) {
+    return trust::test::confirm_over_bus([&](const char* member) -> std::pair<std::string, std::string> {
+        const auto reply = control(bus, member, "t", source);
+        if (reply.type != MessageType::method_return) return {reply.error_name, ""};
+        if (reply.signature != "s") return {};
+        return {"", std::string{Cursor{reply.body}.read_string().value()}};
+    }) == "approved";
 }
 std::uint64_t request(BusConnection& bus) {
     const auto reply = control(bus, "RequestAddPhone");
@@ -65,7 +74,7 @@ protected:
     std::uint64_t confirm() {
         const auto source = request(*caller);
         MessageWriter body; body.put_u64(source);
-        EXPECT_EQ(control(*caller, "ConfirmPhonePairing", "t", body).type, MessageType::method_return);
+        EXPECT_TRUE(confirmed(*caller, body));
         return source;
     }
 };
@@ -108,10 +117,10 @@ TEST_F(HelperConcurrency, ControlConfirmationAndCancelOverlapWorkers) {
     ASSERT_EQ(command("wait-entered"), "entered");
     MessageWriter body; body.put_u64(source);
     // When confirmation queues behind a worker call on the very same client.
-    auto confirmation = std::async(std::launch::async, [&] { return control(*caller, "ConfirmPhonePairing", "t", body); });
+    auto confirmation = std::async(std::launch::async, [&] { return confirmed(*caller, body); });
     EXPECT_TRUE(queued(worker, true));
     EXPECT_EQ(command("release-held"), "released");
-    EXPECT_EQ(confirmation.get().type, MessageType::method_return);
+    EXPECT_TRUE(confirmation.get());
     EXPECT_EQ(command("join-first"), "0");
     command("worker-release");
     ASSERT_EQ(command("wait-entered"), "entered");
@@ -155,7 +164,7 @@ TEST(HelperBus, RegisteredConsumerTrustConfirmationAndRevocation) {
           .body_signature("t").put_u64(source);
     ASSERT_TRUE(rogue.value().send_message(MessageType::signal, forged));
     EXPECT_EQ(command("acquire"), "1001");
-    EXPECT_EQ(control(caller.value(), "ConfirmPhonePairing", "t", confirm).type, MessageType::method_return);
+    EXPECT_TRUE(confirmed(caller.value(), confirm));
     EXPECT_EQ(command("wrong-source"), "1001");
     EXPECT_EQ(command("cancelled"), "2");
     EXPECT_EQ(command("timeout"), "3");
@@ -174,7 +183,7 @@ TEST(HelperBus, RegisteredConsumerTrustConfirmationAndRevocation) {
     ASSERT_EQ(control(caller.value(), "CancelPhonePairing", "t", cancel).type, MessageType::method_return);
     auto second = request(caller.value());
     MessageWriter second_confirm; second_confirm.put_u64(second);
-    ASSERT_EQ(control(caller.value(), "ConfirmPhonePairing", "t", second_confirm).type, MessageType::method_return);
+    ASSERT_TRUE(confirmed(caller.value(), second_confirm));
     const auto phone_text = command("phone");
     ASSERT_EQ(phone_text.substr(0, 6), "phone ");
     MessageWriter phone; phone.put_u64(std::stoull(phone_text.substr(6)));
@@ -186,13 +195,13 @@ TEST(HelperBus, RegisteredConsumerTrustConfirmationAndRevocation) {
     // Confirm another source, then teardown must kill its still-pending grants.
     second = request(caller.value());
     MessageWriter third_confirm; third_confirm.put_u64(second);
-    ASSERT_EQ(control(caller.value(), "ConfirmPhonePairing", "t", third_confirm).type, MessageType::method_return);
+    ASSERT_TRUE(confirmed(caller.value(), third_confirm));
     ASSERT_EQ(control(caller.value(), "UnregisterConsumer").type, MessageType::method_return);
     EXPECT_EQ(command("acquire"), "1001");
     ASSERT_EQ(control(caller.value(), "RegisterConsumer", "s", name).type, MessageType::method_return);
     const auto last = request(caller.value());
     MessageWriter last_confirm; last_confirm.put_u64(last);
-    ASSERT_EQ(control(caller.value(), "ConfirmPhonePairing", "t", last_confirm).type, MessageType::method_return);
+    ASSERT_TRUE(confirmed(caller.value(), last_confirm));
     EXPECT_EQ(command("acquire"), "0");
 }
 TEST(HelperBus, WrongExecutableCannotIssueEvenWithKnownSource) {

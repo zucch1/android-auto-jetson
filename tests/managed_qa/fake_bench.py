@@ -326,6 +326,12 @@ def answer(s, incarnation, words):
         s["said_no"] = True
     if word == "yes":
         s["approved"] = True
+        if "slow_disk" in FAULTS:
+            s["saving"] = 2
+            return "err yes trust_approval_pending"
+    if word == "outcome" and s.get("saving"):
+        s["saving"] -= 1
+        return "ok outcome value=pending"
     if word == "outcome":
         return "ok outcome value=" + ("not_durable" if "not_durable" in FAULTS else "approved")
     return f"ok {word}"

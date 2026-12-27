@@ -132,7 +132,7 @@ step.
 | Commit sent, reply lost, or the helper's commit write failed | approval, journal entry (maybe also `managed-bonds`), bond | the receiver keeps its durable approval, retires the enrolment source (which parks the bond) and reconciles: admitted |
 | Helper wrote `managed-bonds`, crashed before removing the journal entry (window 2) | approval, managed and journal entries | the restarted helper admits nothing; the live receiver sees the new incarnation and reconciles: journal entry dropped, admitted, bond kept |
 | Trust write fails after the acknowledgement | journal entry, bond; no approval | the receiver revokes it (`RevokePeerV1` releases the entry) or its reconciliation releases it; the bond is kept and refused; no receiver record needed |
-| Approval only committed-but-not-durable (703) | approval (maybe lost), journal entry, bond | the receiver retracts (store forget, tracked revocation) and reconciles; if the retraction cannot be written either, the approval remains and reconciliation keeps the helper consistent with it; after a power loss the next start's reconciliation decides from what survived |
+| Approval only committed-but-not-durable (703) | approval (maybe lost), journal entry, bond | the write withdraws it before the helper is offered anything, whoever is still registered, and the receiver reconciles; if the withdrawal cannot be written either, this run still neither trusts nor offers the phone, but the record stays in the file; the next start syncs the directory and then reconciles from what survived |
 | ForgetPhone durable while the helper is down, then the receiver restarts (finding 2) | no approval; helper still on `managed-bonds` | the receiver's record is lost but not needed: its start-up reconciliation demotes and refuses it, the bond kept (#136); the phone can enrol again |
 | Forget only non-durable (703) and power lost: approval resurrected | approval; helper on `revoked-bonds` | revoked wins: not admitted, counted as unadmitted (diagnostic `bond_reconcile_unadmitted_enrol_again`); ForgetPhone completes |
 | Demotion's renames unsynced and power lost (finding 4) | managed entry back, maybe without history | the restarted helper admits nothing before reconciliation, which demotes again and reports success only once durable |
@@ -212,8 +212,10 @@ A failed or lost commit after a durable write keeps the approval: the store is t
 authority. The receiver emits `pairing_commit_failed`, retires the enrolment's source
 (the helper parks the bond, no services) and reconciles, which admits the bond. A write
 that landed only as a committed-but-not-durable store result (703) is never committed;
-the receiver retracts it through the same path as `ForgetPhone` (store forget plus
-tracked `RevokePeerV1`) and reconciles. A receiver crash after its store write and
+the write that failed withdraws it again (up to three attempts), the receiver retires the
+source with a tracked `RevokePeerV1` and reconciles. This does not depend on the consumer still
+being registered (#90). At start the receiver syncs the store's directory before it offers any
+approval to the helper, so an approval left by a killed receiver is durable or not offered. A receiver crash after its store write and
 before the commit is healed by its start-up reconciliation (crash window 1).
 
 `RevokePeerV1` accepts an admitted, revoked or journalled identity and never removes, cancels or

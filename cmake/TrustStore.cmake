@@ -44,9 +44,11 @@ set(AA_TRUST_TEST_SOURCES
     tests/trust/redaction_test.cpp
     tests/trust/control_flow_test.cpp
     tests/trust/store_durability_test.cpp
+    tests/trust/slow_approval_test.cpp
     tests/trust/syscall_faults.cpp)
 set(AA_TRUST_BUS_TEST_SOURCES
-    tests/trust/bus_flow_test.cpp)
+    tests/trust/bus_flow_test.cpp
+    tests/trust/syscall_faults.cpp)
 foreach(source IN LISTS AA_TRUST_SOURCES AA_TRUST_TEST_SOURCES AA_TRUST_BUS_TEST_SOURCES)
     if(NOT EXISTS "${CMAKE_SOURCE_DIR}/${source}")
         message(FATAL_ERROR "AA_TRUST_STORE_SOURCE_MISSING: ${source} (trust store source inventory)")
@@ -86,6 +88,7 @@ if(NOT CMAKE_CROSSCOMPILING)
     set_target_properties(aa_trust_bus_test PROPERTIES
         CXX_STANDARD 20 CXX_STANDARD_REQUIRED YES CXX_EXTENSIONS NO)
     target_include_directories(aa_trust_bus_test PRIVATE "${CMAKE_SOURCE_DIR}/src")
+    target_link_options(aa_trust_bus_test PRIVATE -Wl,--wrap=fsync -Wl,--wrap=renameat)
 
     list(APPEND AA_TRUST_WARN_TARGETS aa_trust_store_test aa_trust_bus_test)
 endif()
@@ -118,11 +121,12 @@ if(NOT CMAKE_CROSSCOMPILING)
     add_test(NAME trust_store_expiry COMMAND aa_trust_store_test --gtest_filter=PairingExpiry.*)
     add_test(NAME trust_store_redaction COMMAND aa_trust_store_test --gtest_filter=TrustRedaction.*)
     add_test(NAME trust_store_control_flow COMMAND aa_trust_store_test --gtest_filter=ControlFlow.*)
+    add_test(NAME trust_store_slow_approval COMMAND aa_trust_store_test --gtest_filter=SlowApproval.*)
     add_test(NAME trust_store_bus COMMAND "${AA_TRUST_DBUS_RUN_SESSION}" --
         "$<TARGET_FILE:aa_trust_bus_test>")
     set_tests_properties(trust_store_store trust_store_permissions trust_store_migration
         trust_store_schema trust_store_policy trust_store_expiry trust_store_redaction
-        trust_store_control_flow trust_store_bus PROPERTIES TIMEOUT 60)
+        trust_store_control_flow trust_store_slow_approval trust_store_bus PROPERTIES TIMEOUT 60)
 endif()
 
 unset(AA_TRUST_SOURCES)

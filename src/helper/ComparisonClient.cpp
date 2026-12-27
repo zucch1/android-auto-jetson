@@ -49,13 +49,11 @@ core::Result<void> BusClient::respond_comparison(core::ConsumerId generation, co
     const auto result = impl_->rpc("RespondPairingComparisonV1", "tttu", writer, until);
     return result ? core::Result<void>{} : core::Result<void>{result.error()};
 }
-std::vector<PeerIdentity> BusClient::approved_bonds(const trust::ApprovedPhoneStore& store) {
+core::Result<std::vector<PeerIdentity>> BusClient::approved_bonds(const trust::ApprovedPhoneStore& store) {
+    const auto offered = store.offered_wireless();
+    if (!offered) return Error{store.usable() ? ErrorCode::trust_store_not_durable : ErrorCode::trust_store_io};
     std::vector<PeerIdentity> approved;
-    for (const auto& phone : store.phones()) {
-        if (phone.adoption_pending) continue;
-        if (const auto* wireless = std::get_if<trust::WirelessIdentity>(&phone.identity))
-            approved.push_back({wireless->bond_address, wireless->adapter});
-    }
+    for (const auto& phone : *offered) approved.push_back({phone.bond_address, phone.adapter});
     return approved;
 }
 // Short lock wait: this runs from the receiver's paced refresh and must not stall control calls
