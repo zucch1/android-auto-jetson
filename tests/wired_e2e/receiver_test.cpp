@@ -2922,6 +2922,13 @@ TEST(WiredReceiver, ActiveFramesShutdownOrdersStopAndReset) {
             return std::string(std::istreambuf_iterator<char>{file}, {});
         };
         const auto store_before = read_store();
+        // A rewrite is a new file moved into place, even with the same content.
+        const auto store_inode = [&] {
+            struct stat found{};
+            EXPECT_EQ(::stat(path.c_str(), &found), 0);
+            return std::pair{found.st_ino, found.st_ctim.tv_nsec};
+        };
+        const auto inode_before = store_inode();
         runtime_phone = aa::app::wired_phone_identity(identity).value();
         runtime_quiet = false;
         runtime_recovers = false;
@@ -2931,9 +2938,7 @@ TEST(WiredReceiver, ActiveFramesShutdownOrdersStopAndReset) {
         g_running.store(true);
         ShutdownObservation observed;
         shutdown_observation = &observed;
-        std::atomic<int> mutations{0};
         faults::arm(faults::Fault::none);
-        faults::set_observer([&] { ++mutations; });
         std::vector<std::string> args{"receiver", "--port", "1-2.1", "--store", path.string(),
             "--video-socket", (root / "video").string(), "--input-socket", (root / "input").string(),
             "--duration-ms", stimulus == 0 ? "1000" : "0"};
@@ -3045,7 +3050,7 @@ TEST(WiredReceiver, ActiveFramesShutdownOrdersStopAndReset) {
         EXPECT_EQ(runtime_ciphers.load(), 1);
         EXPECT_TRUE(runtime_closed.load());
         EXPECT_EQ(observed.post_close_io, 0);
-        EXPECT_EQ(mutations.load(), 0);
+        EXPECT_EQ(store_inode(), inode_before);
         EXPECT_EQ(read_store(), store_before);
         aa::trust::ApprovedPhoneStore persisted{path};
         EXPECT_TRUE(persisted.load().has_value());
