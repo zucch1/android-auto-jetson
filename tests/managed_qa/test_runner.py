@@ -31,21 +31,8 @@ import managed_qa  # noqa: E402
 import rows  # noqa: E402
 
 EMPTY = '{"schema_version":2,"next_phone_id":1,"phones":[]}\n'
-PROGRAMS = ("aa-qa-receiver", "aa-qa-worker", "aa-qa-display", "aa-test-grantor")
-SHIM = """#!/bin/sh
-echo "$(basename "$0") $*" >> "$SHIM_LOG"
-case "$(basename "$0") $*" in
-"pactl load-module"*) echo 42 ;;
-"pactl unload-module 42") ;;
-"systemctl is-active"*"aa-system-helper"*) test -e "$FAKE_DIR/helper" ;;
-"systemctl --user is-active"*) test -e "$FAKE_DIR/installed-receiver" ;;
-"sudo -n true") test ! -e "$FAKE_DIR/no-sudo" ;;
-"sudo -n systemctl stop"*) rm "$FAKE_DIR/helper" ;;
-"sudo -n systemctl start"*) test ! -e "$FAKE_DIR/helper-broken" && touch "$FAKE_DIR/helper" ;;
-"sudo -n rtcwake"*) exit 0 ;;
-*) exit 1 ;;
-esac
-"""
+PROGRAMS = ("aa-qa-receiver", "aa-qa-worker", "aa-qa-helper", "aa-qa-display", "aa-test-grantor")
+TOOLS = ("pactl", "systemctl", "sudo", "busctl", "nmcli", "iw", "ip", "resolvectl", "pgrep", "aa-hfp-link")
 
 
 class Judging(unittest.TestCase):
@@ -93,9 +80,13 @@ class Fixture(unittest.TestCase):
         self.dir = Path(holder.name)
         for name in ("bin", "build", "usb/1-1", "state", "etc", "run"):
             (self.dir / name).mkdir(parents=True, mode=0o700)
-        for name in ("pactl", "systemctl", "sudo"):
-            (self.dir / "bin" / name).write_text(SHIM)
-            (self.dir / "bin" / name).chmod(0o755)
+        for name in TOOLS:
+            (self.dir / "bin" / name).symlink_to(ROOT / "tests/managed_qa/fake_bench.py")
+        # The helper's standard input is a directory, the lease, which a Python program cannot start with.
+        (self.dir / "bin/sudo").rename(self.dir / "etc/sudo")
+        (self.dir / "bin/sudo").write_text('#!/bin/sh\ncase "$*" in *aa-qa-helper\\ --*) exec </dev/null;; esac\n'
+                                           'exec "$FAKE_DIR/etc/sudo" "$@"\n')
+        (self.dir / "bin/sudo").chmod(0o755)
         for name in PROGRAMS:
             (self.dir / "build" / name).symlink_to(ROOT / "tests/managed_qa/fake_bench.py")
         self.phone = self.dir / "usb/1-1/idVendor"
@@ -111,7 +102,11 @@ class Fixture(unittest.TestCase):
         patched = unittest.mock.patch.dict(os.environ, environment)
         patched.start()
         self.addCleanup(patched.stop)
+        self.patch(bench, RUN=self.dir / "helper-run", HFP_TOOL=self.dir / "bin/aa-hfp-link")
         self.patch(bench, INSTALLED=self.dir / "etc", USB=self.dir / "usb", RECEIVERS=(), BUILDS=(), UNPLUGGED=0.2)
+        everywhere = bench.running  # other tests may run at the same time
+        self.patch(bench, running=lambda names: [(name, pid) for name, pid in everywhere(names)
+                                                 if self.owned(Path(f"/proc/{pid}/environ"))])
         self.patch(rows, QUIET=0.4, SETTLE=0.15, START=6.0, WAIT=3.0, RELEASE_MS=2000)
 
     def patch(self, target, **values):
@@ -153,6 +148,27 @@ class Fixture(unittest.TestCase):
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)  # the lease was given back
         os.close(fd)
 
+    def kill_runner(self, *arguments):
+        """Kills a runner while its screen process shows row 5."""
+        code = ("import sys, pathlib; sys.path.insert(0, sys.argv[1]); import bench, managed_qa;"
+                "root = pathlib.Path(sys.argv[2]); bench.INSTALLED = root / 'etc'; bench.USB = root / 'usb';"
+                "bench.RUN = root / 'helper-run'; bench.HFP_TOOL = root / 'bin/aa-hfp-link';"
+                "bench.RECEIVERS = bench.BUILDS = (); managed_qa.main(sys.argv[3:])")
+        runner = subprocess.Popen(
+            [sys.executable, "-c", code, ROOT / "tools/managed-qa", self.dir, "run", "--build", self.dir / "build",
+             "--out", self.dir / "out", "--rows", "5", "--store", self.dir / "state", "--credential",
+             self.dir / "key", "--usb-port", "1-1", "--busy-flag", self.dir / "busy", *arguments],
+            stdout=subprocess.DEVNULL)
+        try:
+            bench.wait_for(lambda: (self.dir / "out/raw/display.log").exists(), 20, "the screen process")
+        finally:
+            runner.kill()
+            runner.wait()
+
+    def restore(self):
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(managed_qa.main(["restore", "--out", str(self.dir / "out")]), 0)
+
     def owned(self, entry):
         try:
             return f"FAKE_DIR={self.dir}".encode() in entry.read_bytes().split(b"\0")
@@ -191,6 +207,18 @@ class Rows(RowFixture):
         self.assertEqual(self.status("9", "suspend"), "BLOCKED")
         self.assertEqual(self.status("9", "restart"), "PASS")
         self.assertIn("sudo -n rtcwake -m mem -s 10", self.log.read_text())
+
+    def test_row_9_a_proof_after_the_deadline(self):
+        self.patch(rows, RELEASE_MS=500)
+        self.check("9", "late_proof", "cycles")
+
+    def test_row_455_other_usb_devices(self):
+        for name, kind in (("1-2", "02"), ("1-3", "09")):
+            (self.dir / "usb" / name).mkdir()
+            (self.dir / "usb" / name / "bDeviceClass").write_text(kind + "\n")
+        (self.dir / "usb/1-2/serial").write_text("1\n")
+        self.run_rows("455")
+        self.assertEqual((self.status("455", "prompt"), self.status("455", "yes")), ("PASS", "PASS"))
 
     def test_row_455_a_probe_under_the_barrier(self):
         self.check("455", "early_probe", "barrier")
@@ -240,11 +268,101 @@ class ScreenRow(RowFixture):
     def test_row_5_a_crash_that_ends_the_session(self):
         self.check("5", "new_session_on_crash", "kills")
 
+    def test_row_5_a_screen_process_that_crashes_by_itself(self):
+        self.assertEqual(self.run_rows("5", faults="display_dies"), 1)
+        self.assertEqual(self.status("5"), "FAIL")
+
     def test_row_5_does_not_pass_on_a_still_picture_or_the_wrong_path(self):
         self.assertEqual(self.run_rows("5", faults="still_picture"), 3)
         self.assertEqual(self.status("5", "hidden"), "BLOCKED")
         self.assertEqual(self.status("5", "gpu"), "BLOCKED")
         self.assertEqual(self.status("5", "kills"), "PASS")
+
+
+class Radio(RowFixture):
+    """The Wi-Fi rows with a helper, a hotspot, an uplink and a person who does what is asked."""
+
+    def setUp(self):
+        super().setUp()
+        self.policy = self.dir / "etc/ap.conf"
+        self.policy.write_text("v1 wlan0 US jurisdiction-confirmed 5277 44\n")
+        self.policy.chmod(0)  # only root may read it
+        (self.dir / "uplink").touch()
+        self.approved.write_text(json.dumps({"schema_version": 2, "next_phone_id": 9, "phones": [
+            {"phone_id": 7, "identity": {"kind": "wired"}},
+            {"phone_id": 8, "identity": {"kind": "wireless", "bond_address": "AA:BB:CC:DD:EE:01",
+                                         "adapter": "AA:BB:CC:DD:EE:FF"}}]}))
+        self.asked = []
+        self.patch(bench.Bench, person=self.person)
+        self.patch(rows, ATTEMPT=4.0, PLUG=0.6)
+
+    def person(self, text, answer=False):
+        self.asked.append(text)
+        if "Bluetooth off" in text:
+            (self.dir / "bluetooth-off").touch()
+        if "Bluetooth back on" in text:
+            (self.dir / "bluetooth-off").unlink()
+            self.phone.unlink(missing_ok=True)
+
+    def run_radio(self, names, *arguments, **options):
+        return self.run_rows(names, "--transport", "radio", "--phone-name", "Test's phone", "--attended", *arguments,
+                             **options)
+
+    def assert_clean(self, out="out"):
+        super().assert_clean(out)
+        self.assertEqual([name for name in ("hotspot", "helper-run", "hands-free", "bluetooth-off")
+                          if (self.dir / name).exists()], [])
+        self.assertTrue((self.dir / "uplink").exists())
+
+    def test_a_receiver_that_follows_the_rules(self):
+        code = self.run_radio("4,7,5,496", "--video-path", "gpu_zero_copy")
+        self.assertEqual([one["check"] for row in self.result["rows"] for one in row["checks"]
+                          if one["status"] != "PASS"], ["input"], json.dumps(self.result["rows"], indent=1))
+        self.assertEqual(code, 3)
+        self.assertNotIn("AA:BB", json.dumps(self.result))
+        self.assert_clean()
+
+    def test_sleep_and_revoke(self):
+        self.patch(bench.Bench, hotspot=lambda one: (self.dir / "hotspot").exists())
+        self.patch(rows, MINUTE=1.0)
+        self.run_radio("9,6", "--revoke-minutes", "1")
+        self.assertEqual([one["check"] for row in self.result["rows"] for one in row["checks"]
+                          if one["status"] != "PASS"], ["suspend"], json.dumps(self.result["rows"], indent=1))
+        self.assert_clean()
+
+    def test_row_4_a_wait_the_cable_ended(self):
+        self.run_radio("4", faults="plug_ends_wait")
+        self.assertNotEqual(self.status("4", "wait_kept"), "PASS")
+        self.assertIn("Bluetooth back on", self.asked[-1])  # also when the row stops midway
+        self.assert_clean()
+
+    def test_row_6_a_proof_after_the_deadline(self):
+        self.patch(rows, MINUTE=0.2, RELEASE_MS=500)
+        self.assertEqual(self.run_radio("6", "--revoke-minutes", "1", faults="late_proof"), 1)
+        self.assertEqual(self.status("6", "proof_1"), "FAIL")
+        self.assert_clean()
+
+    def test_row_7_a_revoke_that_drops_hands_free(self):
+        self.check("7", "drops_hands_free", "hands_free", "--transport", "radio", "--phone-name", "Test's phone")
+
+    def test_a_policy_it_cannot_read_stops_the_run(self):
+        (self.dir / "no-sudo").touch()
+        self.assertEqual(self.run_radio("5"), 3)
+        self.assertIn("ap.conf", self.result["refused"][0])
+        self.assertTrue((self.dir / "uplink").exists())
+
+    def test_it_refuses_from_an_ssh_session_over_that_wifi(self):
+        os.environ["SSH_CONNECTION"] = "192.0.2.9 50000 192.0.2.5 22"
+        self.addCleanup(os.environ.pop, "SSH_CONNECTION")
+        self.assertEqual(self.run_radio("5"), 3)
+        self.assertIn("connect over the cable", self.result["refused"][0])
+
+    def test_restore_after_a_kill_takes_the_hotspot_down(self):
+        self.kill_runner("--transport", "radio", "--phone-name", "Test's phone")
+        self.assertTrue((self.dir / "hotspot").exists())
+        self.restore()
+        self.assertEqual([name for name in ("hotspot", "helper-run") if (self.dir / name).exists()], [])
+        self.assertTrue((self.dir / "uplink").exists())
 
 
 class Stops(Fixture):
@@ -337,25 +455,12 @@ class Stops(Fixture):
 
     def test_a_killed_runner_leaves_no_programs_and_a_journal(self):
         (self.dir / "helper").touch()
-        code = ("import sys, pathlib; sys.path.insert(0, sys.argv[1]); import bench, managed_qa;"
-                "root = pathlib.Path(sys.argv[2]); bench.INSTALLED = root / 'etc'; bench.USB = root / 'usb';"
-                "bench.RECEIVERS = bench.BUILDS = (); managed_qa.main(sys.argv[3:])")
-        runner = subprocess.Popen(
-            [sys.executable, "-c", code, ROOT / "tools/managed-qa", self.dir, "run", "--build", self.dir / "build",
-             "--out", self.dir / "out", "--rows", "5", "--store", self.dir / "state", "--credential",
-             self.dir / "key", "--usb-port", "1-1", "--busy-flag", self.dir / "busy"],
-            stdout=subprocess.DEVNULL)
-        try:
-            bench.wait_for(lambda: (self.dir / "out/raw/display.log").exists(), 20, "the screen process")
-        finally:
-            runner.kill()
-            runner.wait()
+        self.kill_runner()
         self.assertFalse((self.dir / "helper").exists())
         bench.wait_for(lambda: not [entry for entry in Path("/proc").glob("[0-9]*/environ")
                                     if entry.parent.name != str(os.getpid()) and self.owned(entry)], 10,
                        "the end of every program")
-        with contextlib.redirect_stdout(io.StringIO()):
-            self.assertEqual(managed_qa.main(["restore", "--out", str(self.dir / "out")]), 0)
+        self.restore()
         self.assertTrue((self.dir / "helper").exists())
         self.assertEqual(list((self.dir / "run").glob("aa-managed-qa.*")), [])
         self.assertIn("pactl unload-module 42", self.log.read_text())
@@ -400,6 +505,24 @@ class RealPrograms(Fixture):
         # The scripted phone has no sound, and this display decodes in software.
         self.assertEqual({name for name in status if status[name] != "PASS"}, {"sound", "gpu"},
                          json.dumps(self.result["rows"], indent=1))
+
+    def test_the_real_display_comes_back_after_the_receiver_closed_its_video(self):
+        # #496 relies on it: nobody tells the screen process to start again.
+        def body(row, one):
+            grantor = rows.begin(one)
+            rows.admit(one)
+            rows.start_session(one)
+            rows.show(one)
+            mark, shown = len(one.screen.lines), rows.frames(one)
+            grantor.must("start wired 0")
+            one.screen_closed(mark)
+            rows.confirm_retired(one)
+            rows.start_session(one)
+            rows.picture(one, since=shown)
+            row.passed("return")
+        self.patch(rows, row5=body)
+        self.run_rows("5", make_bench=ScriptedBench)
+        self.assertEqual(self.status("5", "return"), "PASS", json.dumps(self.result["rows"], indent=1))
 
     def test_row_4_with_the_real_receiver_and_no_phone(self):
         # A copy with only a stand-in worker beside it never opens this host's USB devices.

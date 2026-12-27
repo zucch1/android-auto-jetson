@@ -39,7 +39,7 @@ foreach(suite Admission Binaries ManagedRun)
     set_tests_properties(managed_qa_start_${suite} PROPERTIES TIMEOUT 90)
 endforeach()
 # The live-check runner (tools/managed-qa/managed_qa.py). RealPrograms also uses aa-scripted-phone.
-foreach(suite Judging Rows ScreenRow Stops RealPrograms)
+foreach(suite Judging Rows ScreenRow Radio Stops RealPrograms)
     add_test(NAME managed_qa_runner_${suite} COMMAND "${Python3_EXECUTABLE}" -B
         "${CMAKE_SOURCE_DIR}/tests/managed_qa/test_runner.py" "${CMAKE_BINARY_DIR}" ${suite})
     set_tests_properties(managed_qa_runner_${suite} PROPERTIES TIMEOUT 300)

@@ -84,6 +84,25 @@ def wait_for(probe, timeout, what, error=Blocked, step=0.05):
         time.sleep(step)
 
 
+def read_policy():
+    """The hotspot policy: (text, interface, channel or ""). Only root may read ap.conf."""
+    path = INSTALLED / "ap.conf"
+    shown = command("sudo", "-n", "cat", path)
+    if shown.returncode != 0:
+        raise Blocked(f"cannot read {path} (root only): it is missing, or sudo needs a password")
+    fields = shown.stdout.split()
+    if (len(fields) not in (5, 6) or fields[0] != "v1" or fields[3] != "jurisdiction-confirmed" or
+            not re.fullmatch(r"[A-Za-z0-9_-]{1,15}", fields[1])):
+        raise Blocked(f"{path} is not a confirmed hotspot policy")
+    return shown.stdout, fields[1], fields[5] if len(fields) == 6 else ""
+
+
+# TERM first: only then does the helper take its hotspot and firewall table down.
+END_HELPER = """sudo -n pkill -TERM -x aa-qa-helper
+for _ in $(seq 100); do pgrep -x aa-qa-helper >/dev/null || exit 0; sleep 0.2; done
+sudo -n pkill -KILL -x aa-qa-helper; echo "killed, the hotspot may still be up" >&2; exit 1"""
+
+
 class Undo:
     """What puts the machine back, last change first."""
 
@@ -277,6 +296,9 @@ class Bench:
         self.generation, self.lease, self.env, self.dir = 0, None, dict(os.environ), None
         self.tokens = ()
         self.secrets, self.phone, self.expected_exit = [], None, False
+        self.channel, self.notes = "", []
+        # Wi-Fi: the phone list after AdoptBondedPhone, and whether the helper has bonds of its own.
+        self.adopted, self.helper_clean = None, False
 
     # ---- preparation -------------------------------------------------------
     def prepare(self):
@@ -346,10 +368,7 @@ class Bench:
     def prepare_radio(self):
         if RUN.exists():
             raise Blocked(f"{RUN} is left over from another run; finish it with: managed_qa.py restore --out OUT")
-        policy = INSTALLED / "ap.conf"
-        if not policy.exists():
-            raise Blocked(f"{policy} is missing: the hotspot country is not confirmed on this machine")
-        self.interface = policy.read_text().split()[1]
+        policy, self.interface, self.channel = read_policy()
         self.find_phone()
         # Before the helper's own steps, so the uplink returns after the hotspot has gone.
         before = self.uplink()
@@ -364,12 +383,14 @@ class Bench:
             self.root("install", "-d", "-o", "root", "-g", "root", "-m", mode, path)
         digest = hashlib.sha256((self.build / "aa-qa-receiver").read_bytes()).hexdigest()
         for name, text in (("session.uid", str(os.getuid())), ("receiver.sha256", digest),
-                           ("ap.conf", policy.read_text().strip())):
+                           ("ap.conf", policy.strip())):
+            # The helper refuses a policy that others can read.
+            self.root("install", "-o", "root", "-g", "root", "-m", "600", "/dev/null", RUN / name)
             self.root("tee", RUN / name, input=text + "\n")
-            self.root("chmod", "644", RUN / name)
-        self.undo.add(("sudo", "-n", "pkill", "-KILL", "-x", "aa-qa-helper"), ok=(0, 1))
+        self.undo.add(("sh", "-c", END_HELPER))
         self.undo.add(self.stop_helper)
         self.start_helper()
+        self.helper_clean = True
 
     def root(self, *argv, **options):
         result = command("sudo", "-n", *argv, **options)
@@ -386,6 +407,26 @@ class Bench:
             raise Blocked("aa-qa-helper did not start: " + " | ".join(self.helper.lines[-2:]))
         wait_for(lambda: running(("aa-qa-helper",)), 10, "aa-qa-helper")
 
+    def forget_bonds(self):
+        """A helper that knows no phone, as AdoptBondedPhone wants it."""
+        self.adopted = None
+        if self.helper_clean:
+            return
+        self.stop_programs()
+        self.stop_helper()
+        self.root("rm", "-f", *(RUN / "state" / name for name in
+                                ("managed-bonds", "provisional-adoptions", "pending-removals", "revoked-bonds")))
+        self.start_helper()
+        self.helper_clean = True
+
+    def adopt(self):
+        """AdoptBondedPhone for the phone under test. Later rows start from this phone list."""
+        self.helper_clean = False
+        phone = self.grantor.must(f"adopt {self.device['address']} {self.adapter}")["phone_id"]
+        if self.approved:
+            self.adopted = (self.store / "approved-phones.json").read_text()
+        return phone
+
     def stop_helper(self):
         if self.helper is None:
             return
@@ -400,7 +441,14 @@ class Bench:
         return f"--test-managed-{'radio' if self.radio else 'usb'}={self.lease}"
 
     def new_store(self, approved=True):
-        """A private phone list: a copy of the installation's, or an empty one."""
+        """A private phone list: a copy of the installation's, or an empty one.
+
+        Over Wi-Fi the bench helper has its own list of bonds, so an approval copied from the
+        installation means nothing to it. The phone is adopted once instead.
+        """
+        self.approved = approved
+        if self.radio and not (approved and self.adopted):
+            self.forget_bonds()
         self.generation += 1
         store = self.dir / f"store{self.generation}"
         store.mkdir(mode=0o700)
@@ -408,8 +456,13 @@ class Bench:
             source = Path(self.options.store) / "approved-phones.json"
             if not source.exists():
                 raise Blocked(f"no approved phones at {source}")
-            shutil.copyfile(source, store / source.name)
-            (store / source.name).chmod(0o600)
+            text = self.adopted or source.read_text()
+            if self.radio and not self.adopted:
+                kept = json.loads(text)
+                kept["phones"] = [one for one in kept["phones"] if one["identity"].get("kind") != "wireless"]
+                text = json.dumps(kept)
+            (store / source.name).touch(mode=0o600)
+            (store / source.name).write_text(text)
         return store
 
     def start(self, store):
@@ -424,6 +477,9 @@ class Bench:
         self.expected_exit = False
         argv = [self.build / "aa-qa-receiver", self.argument(), "--store-dir", self.store, "--pairing-only",
                 "--video-socket", self.sockets[0], "--input-socket", self.sockets[1]]
+        if self.radio:
+            # An established wireless session is only visible in the diagnostics.
+            argv += ["--diagnostics", *(["--ap-channel", self.channel] if self.channel else [])]
         self.receiver = Child("aa-qa-receiver", argv, self.raw / "receiver.log", self.env, self.secrets,
                               pass_fds=(self.lease,))
         try:
@@ -490,7 +546,9 @@ class Bench:
         self.tokens = ()
 
     def health(self):
-        """Raises Failed when the receiver ended although nobody asked it to."""
+        """Raises Failed when the receiver or the screen process ended although nobody asked it to."""
+        if self.screen and not self.expected_exit and not self.screen.alive:
+            raise Failed(f"the screen process ended by itself with status {self.screen.process.returncode}")
         if self.receiver and not self.expected_exit and not self.receiver.alive:
             raise Failed(f"the receiver ended by itself with status {self.receiver.process.returncode}")
 
@@ -511,12 +569,13 @@ class Bench:
     def session(self):
         """What identifies the running phone session. It changes with every new one."""
         if self.radio:
-            return tuple(len(self.receiver.events(name)) for name in ("wireless_admission", "ready"))
+            return tuple(event.get("session") for event in self.receiver.events("diag")
+                         if event.get("kind") == "session_state_changed" and event.get("to_state") == "active")
         return tuple(self.workers())
 
     def sessions_begun(self):
         """How many phone sessions this receiver has brought up."""
-        return len(self.receiver.events("wireless_admission" if self.radio else "active"))
+        return len(self.session() if self.radio else self.receiver.events("active"))
 
     def forwarded(self):
         """Touches the receiver sent on to the phone. None: this transport does not report them."""
@@ -543,6 +602,23 @@ class Bench:
             raise Failed(str(why)) from None
 
     # ---- the phone and the radio -------------------------------------------
+    @staticmethod
+    def tell(text):
+        print(f"\n>>> {text}", flush=True)
+
+    def other_usb(self):
+        """USB devices besides the phone that the approval probe also tries: any with a serial, hubs aside."""
+        found = 0
+        for device in USB.iterdir():
+            if not re.fullmatch(r"[0-9]+-[0-9.]+", device.name) or device.name == self.options.usb_port:
+                continue
+            try:
+                found += (bool((device / "serial").read_text().strip()) and
+                          (device / "bDeviceClass").read_text().strip() != "09")
+            except OSError:
+                pass
+        return found
+
     def person(self, text, answer=False):
         """Asks the person at the Jetson. Without one, the step is not observed."""
         if not self.options.attended:
@@ -595,7 +671,9 @@ class Bench:
             device = {"path": path, "address": path.rsplit("/dev_", 1)[1].replace("_", ":")}
             for name in ("Alias", "Paired", "Bonded", "Connected"):
                 value = command("busctl", "get-property", "org.bluez", path, "org.bluez.Device1", name).stdout.strip()
-                device[name] = value == "b true" if value.startswith("b ") else value[3:-1]
+                # busctl escapes quotes: s "Somebody\'s phone"
+                device[name] = value == "b true" if value.startswith("b ") else re.sub(r"\\([\"'\\])", r"\1",
+                                                                                     value[3:-1])
             devices.append(device)
         return devices
 
@@ -616,11 +694,20 @@ class Bench:
 
     def hands_free(self):
         """Infotainment owns the hands-free link; for this run the operator tool stands in."""
-        if command(HFP_TOOL, "status", self.options.phone_name).returncode == 0:
+        if self.hands_free_state() == "up":
             return
-        self.undo.add((HFP_TOOL, "disconnect", self.options.phone_name))
-        if command(HFP_TOOL, "connect", self.options.phone_name, timeout=60).returncode != 0:
-            raise Blocked("the phone's hands-free link did not come up")
+        step = [str(HFP_TOOL), "disconnect", self.options.phone_name]
+        if all(one != step for one, _ in self.undo.steps):
+            self.undo.add(step)
+        done = command(HFP_TOOL, "connect", self.options.phone_name, timeout=60)
+        if done.returncode != 0:
+            why = redact((done.stderr.strip() or done.stdout.strip()).split("\n")[-1], self.secrets)
+            raise Blocked(f"the phone's hands-free link did not come up: {why[:200]}")
+
+    def hands_free_state(self):
+        """up, down or unknown. The tool answers in its text; its status is 0 for all three."""
+        found = re.match(r"HFP=(up|down) ", command(HFP_TOOL, "status", self.options.phone_name).stdout)
+        return found[1] if found else "unknown"
 
     def uplink(self):
         """The Wi-Fi client connection: association, address, route and DNS apart."""
@@ -670,13 +757,16 @@ def preflight(options):
         why.append("no screen: set DISPLAY and XAUTHORITY of the Jetson's desktop session")
     if bool(options.unplug) != bool(options.plug):
         why.append("--unplug and --plug go together")
-    if options.transport == "radio" and os.environ.get("SSH_CONNECTION"):
-        # The run takes the Wi-Fi interface down: not from under its own terminal.
+    if options.transport == "radio":
         try:
-            interface = (INSTALLED / "ap.conf").read_text().split()[1]
-        except (OSError, IndexError):
-            interface = ""
-        address = os.environ["SSH_CONNECTION"].split()[2]
-        if interface and address in command("ip", "-o", "addr", "show", "dev", interface).stdout:
+            _, interface, _ = read_policy()
+        except Blocked as unreadable:
+            return [*why, str(unreadable)]
+        # The run takes the Wi-Fi interface down: not from under its own terminal.
+        address = (os.environ.get("SSH_CONNECTION", "").split() or [""] * 4)[2]
+        shown = command("ip", "-o", "addr", "show", "dev", interface)
+        if address and shown.returncode != 0:
+            why.append(f"cannot tell whether this ssh session uses {interface}, which the run takes down")
+        elif address and f" {address}/" in shown.stdout:
             why.append("this ssh session uses the Wi-Fi the run takes down; connect over the cable")
     return why

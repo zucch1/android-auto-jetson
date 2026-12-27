@@ -217,6 +217,8 @@ def guarded(body):
         except Exception as error:
             raise Blocked(f"the runner failed: {type(error).__name__}: {error}") from error
         finally:
+            while bench.notes:
+                row.note(bench.notes.pop(0))
             try:
                 bench.stop_programs()
             except Exception as error:

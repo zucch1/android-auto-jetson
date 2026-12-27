@@ -4,6 +4,7 @@
 Acceptance comes from docs/resource-handoff.md §7. Each function drives the
 bench and hands every observation to its Row; it never decides a row is good.
 """
+import contextlib
 import time
 
 from bench import Blocked, Child, Failed, Screen, command, wait_for
@@ -13,6 +14,9 @@ SETTLE = 1.0      # frames and events already on their way when something is clo
 START = 60.0      # a phone session, or a new picture
 WAIT = 30.0       # something the bench needs before it can go on
 RELEASE_MS = 10000
+MINUTE = 60       # shortened by the host tests
+ATTEMPT = 25.0    # the receiver gives one wireless attempt 15 s, after the hotspot request
+PLUG = 8.0        # what a person gets to push the cable in during such an attempt
 PROFILES = ("1280x720@30:h264", "800x480@30:h264")
 FULL_HD = "1920x1080@60:h264"
 
@@ -48,7 +52,8 @@ def the_phone(bench):
     """The id of the phone under test, waiting for it to be seen."""
     if bench.radio:
         if bench.phone is None:
-            bench.phone = bench.grantor.must(f"adopt {bench.device['address']} {bench.adapter}")["phone_id"]
+            known = bench.grantor.must(f"lookup {bench.device['address']} {bench.adapter}")["phone_id"]
+            bench.phone = known if known != "0" else bench.adopt()
         return bench.phone
     phones = wait_for(lambda: bench.grantor.attached("wired"), WAIT, "an approved phone on USB")
     if len(phones) != 1:
@@ -60,15 +65,44 @@ def start_session(bench, error=Blocked):
     """StartSession for the phone, up to an established phone session."""
     phone = the_phone(bench)
     if bench.radio:
-        bench.hands_free()
+        return start_wireless(bench, phone, error)
     before = bench.sessions_begun()
     bench.grantor.signals()
-    bench.grantor.must(f"start {'wireless' if bench.radio else 'wired'} {phone}", error)
+    bench.grantor.must(f"start wired {phone}", error)
 
     def up():
         bench.health()
-        return bench.sessions_begun() > before and (bench.radio or bench.workers())
-    wait_for(up, 3 * START if bench.radio else START, "an established phone session", error)
+        return bench.sessions_begun() > before and bench.workers()
+    wait_for(up, START, "an established phone session", error)
+
+
+def expired(bench, mark):
+    """Why the wireless attempt after `mark` ran out of time, or None."""
+    events = bench.receiver.events("wireless_admission_expired", mark)
+    return events and f"{events[-1].get('reason')} in {events[-1].get('phase')}"
+
+
+def start_wireless(bench, phone, error):
+    """A managed StartSession is one 15 s attempt. Like infotainment, ask again when it runs out."""
+    for _ in range(3):
+        bench.hands_free()
+        before, mark = bench.sessions_begun(), len(bench.receiver.lines)
+        bench.grantor.signals()
+        bench.grantor.must(f"start wireless {phone}", error)
+
+        def ended():
+            bench.health()
+            return bench.sessions_begun() > before and "up" or expired(bench, mark)
+        why = wait_for(ended, START, "an established phone session", error)
+        if why == "up":
+            return
+        bench.notes.append(f"StartSession was repeated: the wireless attempt expired ({why})")
+        wifi_back(bench)
+    raise error(f"three wireless attempts expired, the last with {why}")
+
+
+def wifi_back(bench):
+    wait_for(lambda: bench.grantor.resources()["wifi.state"] == "granted", WAIT, "the ended session's Wi-Fi proof")
 
 
 def show(bench, error=Blocked):
@@ -138,7 +172,7 @@ def retire_screen(bench):
 
 
 def release_all(bench):
-    """ReleaseAll until everything is proven released. Returns (barrier, seconds)."""
+    """ReleaseAll, proven released before its deadline. Returns (barrier, seconds)."""
     began = time.monotonic()
     barrier = bench.grantor.must(f"release-all {RELEASE_MS} sleep", Failed)["barrier"]
     bench.kill_screen()
@@ -149,9 +183,17 @@ def release_all(bench):
         fields = bench.grantor.resources()
         if fields["barrier"] != barrier:
             raise Failed("the barrier changed while releasing")
-        return fields["barrier.outcome"] == "released"
+        return in_time(fields["barrier.outcome"], began, fields["barrier.unproven"])
     wait_for(released, RELEASE_MS / 1000 + 5, "proof that everything is released", Failed)
     return barrier, time.monotonic() - began
+
+
+def in_time(state, began, what=""):
+    """Whether the release is proven. A proof after the deadline is a failure, not a late success."""
+    took = time.monotonic() - began
+    if state == "unproven" or took > RELEASE_MS / 1000:
+        raise Failed(f"not proven released within {RELEASE_MS / 1000:g} s: {state} {what}".rstrip())
+    return state == "released"
 
 
 def quiet(bench, mark, names, seconds=None):
@@ -191,6 +233,8 @@ def row2(row, bench):
         return row.blocked("standalone", "needs --usb-port")
     # The shipped programs take the installation lock shared, so the bench gives it up.
     bench.stop_programs()
+    if not bench.plugged():
+        return row.blocked("standalone", f"no USB device on port {bench.options.usb_port}")
     store = bench.new_store()
     sockets = ("--video-socket", bench.dir / "sv", "--input-socket", bench.dir / "si")
     bench.drop_lease()
@@ -206,8 +250,11 @@ def row2(row, bench):
                         bench.raw / "standalone-display.log", bench.env)
         children.insert(0, screen)
         with row.judging("standalone"):
-            receiver.find(lambda line: '"event":"active"' in line, 0, START, "standalone phone session")
-            wait_for(lambda: screen.status()["frames_painted"] > 5, START, "a standalone picture", Failed, 0.2)
+            try:
+                receiver.find(lambda line: '"event":"active"' in line, 0, START, "standalone phone session")
+                wait_for(lambda: screen.status()["frames_painted"] > 5, START, "a standalone picture", Failed, 0.2)
+            except Blocked as why:  # the phone was there: a program that ends or never projects is wrong
+                raise Failed(str(why)) from None
         row.passed("standalone", "the shipped wired receiver and display project")
     finally:
         for child in children:
@@ -218,24 +265,16 @@ def row2(row, bench):
 # ---- row 4 --------------------------------------------------------------------
 def row4(row, bench):
     grantor = begin(bench)
+    admit(bench)
     if bench.radio:
-        # The phone must stay away so the wireless start keeps waiting.
-        admit(bench)
-        phone = the_phone(bench)
-        bench.unplug()
-        bench.person("Switch the phone's Bluetooth off")
-        mark = len(bench.receiver.lines)
-        grantor.must(f"start wireless {phone}")
-        bench.receiver.find(lambda line: '"state":"waiting_for_consumer"' in line, mark, 30, "wireless wait")
-        if bench.receiver.events("wireless_admission", mark):
-            raise Blocked("the phone connected over Wi-Fi, so nothing was waiting")
-    else:
-        admit(bench)
-        if bench.options.usb_port:
-            try:
-                bench.unplug()
-            except Blocked as why:
-                row.note(f"the cable stayed in: {why}")
+        with bluetooth_off(bench):
+            row4_radio(row, bench)
+        return
+    if bench.options.usb_port:
+        try:
+            bench.unplug()
+        except Blocked as why:
+            row.note(f"the cable stayed in: {why}")
     mark = len(bench.receiver.lines)
     if bench.options.usb_port and not bench.plugged():
         bench.plug()
@@ -244,18 +283,91 @@ def row4(row, bench):
     wired = wait_for(lambda: grantor.attached("wired"), WAIT, "the approved phone in ListAttachedPhones")
     with row.judging("no_start"):
         quiet(bench, mark, SESSION)
-        if grantor.attached("wired") != wired:
-            raise Blocked("the phone left USB during the watch")
+        still_there(bench, wired)
     row.passed("no_start", f"attached for {QUIET:g} s, no session")
-    if bench.radio:
-        row.expect("wait_kept", grantor.resources()["wifi.state"] in ("acquiring", "active"),
-                   "the wireless start still holds Wi-Fi")
-        bench.person("Switch the phone's Bluetooth back on")
-    grantor.must("start wired 0")
-    grantor.must(f"start wired {wired[0]}", Failed)
+    named_start(row, bench, wired)
+
+
+def still_there(bench, wired):
+    if bench.grantor.attached("wired") != wired:
+        raise Blocked("the phone left USB during the watch")
+
+
+def named_start(row, bench, wired):
+    mark = len(bench.receiver.lines)
+    bench.grantor.must(f"start wired {wired[0]}", Failed)
     with row.judging("named_start"):
         wait_for(lambda: bench.receiver.events("active", mark), START, "the session StartSession asked for", Failed)
     row.passed("named_start", "StartSession for the same phone projects")
+
+
+@contextlib.contextmanager
+def bluetooth_off(bench):
+    """The phone out of reach: no cable, no Bluetooth. Whatever happens, the person hears when to undo it."""
+    the_phone(bench)  # adopted while it is still in reach
+    if bench.plugged():
+        bench.unplug()
+    after = "Switch the phone's Bluetooth back on, and unplug its cable"
+    bench.person("Switch the phone's Bluetooth off")
+    try:
+        yield
+    except (Blocked, Failed):
+        with contextlib.suppress(Blocked):
+            bench.person(after)
+        raise
+    except BaseException:
+        bench.tell(after)  # stopping: do not wait for an answer
+        raise
+    bench.person(after)
+
+
+def row4_radio(row, bench):
+    """Plugs the phone in while a wireless attempt, which lasts 15 s, waits for it."""
+    grantor, phone = bench.grantor, the_phone(bench)
+    for _ in range(3):
+        if not bench.options.plug:
+            bench.person(f"Hold the cable at the phone. Press Enter, wait for NOW, then plug it in within {PLUG:g} s")
+        mark = len(bench.receiver.lines)
+        grantor.must(f"start wireless {phone}")
+        bench.receiver.find(lambda line: '"event":"wireless_admission"' in line, mark, WAIT, "wireless attempt")
+        plugged_at = len(bench.receiver.lines)
+        if bench.options.plug:
+            bench.plug()
+        else:
+            bench.tell("NOW: plug the cable in")
+        with contextlib.suppress(Blocked):
+            wait_for(bench.plugged, PLUG, "the phone on USB")
+        # In this order: still waiting after the phone was seen means it came during the wait.
+        if bench.plugged() and not expired(bench, mark) and waits(bench):
+            break
+        if bench.sessions_begun():
+            raise Blocked("the phone connected over Wi-Fi, so nothing was waiting; is its Bluetooth off?")
+        if bench.plugged():
+            bench.unplug()
+        wait_for(lambda: expired(bench, mark), ATTEMPT, "the end of the wireless attempt")
+        wifi_back(bench)
+    else:
+        raise Blocked("the cable never went in during a wireless attempt")
+    names = ("connecting", "active")
+    with row.judging("no_start"):
+        wired = wait_for(lambda: grantor.attached("wired"), WAIT, "the approved phone in ListAttachedPhones")
+        quiet(bench, plugged_at, names)
+    with row.judging("wait_kept"):
+        why = wait_for(lambda: expired(bench, mark) or not waits(bench) and "ended", ATTEMPT,
+                       "the end of the wireless attempt", Failed)
+        # The state may be read just before the event is.
+        why = why if why != "ended" else wait_for(lambda: expired(bench, mark), SETTLE,
+                                                  "the attempt's own time limit", Failed)
+    row.passed("wait_kept", f"the wireless attempt went on to its own time limit ({why})")
+    with row.judging("no_start"):
+        quiet(bench, plugged_at, names)
+        still_there(bench, wired)
+    row.passed("no_start", f"plugged in during a wireless attempt; no session, also {QUIET:g} s after it")
+    named_start(row, bench, wired)
+
+
+def waits(bench):
+    return bench.grantor.resources()["wifi.state"] in ("acquiring", "active")
 
 
 # ---- row 5 --------------------------------------------------------------------
@@ -343,6 +455,7 @@ def waiting(bench):
 
 def held_back(bench):
     """The new attachment is there and still gets nothing."""
+    wait_for(lambda: bench.screen.status()["state"] == "projecting", 15, "the new video connection", Failed)
     shown = frames(bench)
     end = time.monotonic() + SETTLE
     while time.monotonic() < end:
@@ -363,7 +476,7 @@ def row6(row, bench):
         show(bench)
         if not bench.hotspot():
             raise Blocked("iw shows no hotspot during the session, so its end could not be seen")
-        end = time.monotonic() + minutes * 60
+        end = time.monotonic() + minutes * MINUTE
         while time.monotonic() < end:
             bench.health()
             if grantor.resources()["wifi.state"] != "active":
@@ -373,7 +486,7 @@ def row6(row, bench):
         began = time.monotonic()
         grantor.must(f"revoke wifi {number} {RELEASE_MS} user", Failed)
         with row.judging(proof):
-            wait_for(lambda: grantor.must(f"get-grant wifi {number}")["state"] == "released", RELEASE_MS / 1000 + 5,
+            wait_for(lambda: in_time(grantor.must(f"get-grant wifi {number}")["state"], began), RELEASE_MS / 1000 + 5,
                      "proof that Wi-Fi is released", Failed)
             took = time.monotonic() - began
             if bench.hotspot():
@@ -407,7 +520,7 @@ def row6(row, bench):
         # The next round measures its own session from its start.
         grantor.must("start wireless 0")
         retire_screen(bench)
-        wait_for(lambda: grantor.resources()["wifi.state"] == "granted", WAIT, "the ended session's Wi-Fi proof")
+        wifi_back(bench)
 
 
 # ---- row 7 --------------------------------------------------------------------
@@ -425,18 +538,20 @@ def row7(row, bench):
         start_session(bench, Failed)
         show(bench, Failed)
     row.passed("adopted", "the phone infotainment paired was adopted and projects")
-    connected = bench.device_now()["Connected"]
+    before_revoke = bench.hands_free_state()
     number = grantor.resources()["bluetooth.grant"]
+    began = time.monotonic()
     grantor.must(f"revoke bluetooth {number} {RELEASE_MS} user", Failed)
     with row.judging("unregister"):
-        wait_for(lambda: grantor.must(f"get-grant bluetooth {number}")["state"] == "released", RELEASE_MS / 1000 + 5,
+        wait_for(lambda: in_time(grantor.must(f"get-grant bluetooth {number}")["state"], began), RELEASE_MS / 1000 + 5,
                  "proof that the Bluetooth profile is unregistered", Failed)
     row.passed("unregister", "released with proof during a session")
-    if not connected:
-        row.blocked("hands_free", "the phone's Bluetooth link was not up before the revoke")
+    time.sleep(SETTLE)
+    links = before_revoke, bench.hands_free_state()
+    if before_revoke != "up" or links[1] == "unknown":
+        row.blocked("hands_free", "hands-free was {} before the revoke and {} after".format(*links))
     else:
-        time.sleep(SETTLE)
-        row.expect("hands_free", bench.device_now()["Connected"], "the phone's own Bluetooth link stayed up")
+        row.expect("hands_free", links[1] == "up", f"hands-free was up before the revoke and {links[1]} after")
     after = {device["address"]: device for device in bench.bluez() if device["Bonded"]}
     if len(before) < 2:
         row.blocked("others", "only one bonded device; pair a second one first")
@@ -535,11 +650,14 @@ def row455(row, bench):
         raise Blocked(f"no USB device on port {bench.options.usb_port}")
     with row.judging("barrier"):
         quiet(bench, 0, ("enrol_probe", *SESSION))
+    others = bench.other_usb()
+    if others:
+        row.note(f"{others} other USB devices with a serial number were probed too")
+    if bench.options.attended:
+        bench.person("The phone is probed when you press Enter. Then watch its screen")
     grantor.must("resume")
     grantor.must("grant screen")
-    if bench.options.attended:
-        bench.person("Watch the phone's screen now, then press Enter")
-    request = prompt(bench, 0)
+    request = prompt(bench, 0, others)
     with row.judging("prompt"):
         if bench.workers() or any(bench.receiver.events(name) for name in SESSION):
             raise Failed("a session ran before the prompt")
@@ -594,20 +712,31 @@ def row455(row, bench):
     row.passed("yes", "the new id started a session with a picture")
 
 
-def prompt(bench, mark):
-    """The PairingRequest after a refused probe. The probe itself is the evidence that it ran."""
+def prompt(bench, mark, others=0):
+    """The PairingRequest after a refused probe. The probe itself is the evidence that it ran.
+
+    The receiver probes every USB device with a serial number, one after the other, and those that
+    are no phone answer "none". It returns once all of them had their turn.
+    """
     found = []
+
+    def results():
+        return [event.get("result") for event in bench.receiver.events("enrol_probe_result", mark)]
 
     def asked():
         bench.health()
         found.extend(one["request"] for one in bench.grantor.signals(200) if one.get("member") == "PairingRequest")
-        results = [event.get("result") for event in bench.receiver.events("enrol_probe_result", mark)]
-        if not found and "none" in results:
+        if not found and results().count("none") > others:
             raise Blocked("the probe could not switch the phone to accessory mode")
-        return found
-    wait_for(asked, 45, "a prompt for the unapproved phone", Failed)
-    if not bench.receiver.events("enrol_probe", mark):
-        raise Failed("a prompt came without a probe")
+        return found and len(results()) > others
+    try:
+        wait_for(asked, 45 + 20 * others, "a prompt for the unapproved phone", Failed)
+    except Failed:
+        if found or "refused" in results():
+            raise
+        raise Blocked("no USB device was recognised as an unapproved phone") from None
+    if len(found) > 1:
+        raise Blocked(f"{len(found)} prompts: leave only the test phone on USB")
     return found[0]
 
 
@@ -639,7 +768,7 @@ def row496(row, bench):
     grantor.must("video-support gpu_zero_copy -")
     wait_for(lambda: not bench.workers(), 15, "the end of the first session")
     if bench.radio:
-        wait_for(lambda: grantor.resources()["wifi.state"] == "granted", WAIT, "the ended session's Wi-Fi proof")
+        wifi_back(bench)
     start_session(bench)
     show(bench)
     chosen = grantor.must("video")["effective.profile"]
@@ -670,6 +799,8 @@ def settled(bench, old, *profiles):
 
     def replaced():
         bench.health()
+        if bench.radio and expired(bench, old["receiver"]):
+            raise Failed(f"the replacement's wireless attempt expired ({expired(bench, old['receiver'])})")
         confirm_retired(bench)
         fields = grantor.must("video")
         return (bench.session() not in (old["session"], ()) and fields["effective.profile"] in profiles and

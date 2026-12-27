@@ -30,8 +30,9 @@ The last four targets are only for row 2. Zero copy has its own requirements, se
    (`grep -l . /sys/bus/usb/devices/*/idVendor`, for example `1-2.3`). Leave no other approved phone on USB.
 3. Unlock the phone, start music, and show a moving picture such as map navigation. Without them row 5 is BLOCKED.
    The sound goes to a private null sink, so the Jetson stays silent.
-4. For Wi-Fi, the phone must already be paired and approved, and the installation must have its `ap.conf`. Connect to
-   the Jetson over the cable: the run takes Wi-Fi down, and refuses to start from an ssh session that uses it.
+4. For Wi-Fi, the phone must be paired with the Jetson, also be approved over USB (row 4 needs that), and the
+   installation must have its `ap.conf`. The runner reads that file with `sudo`, so `sudo` must not ask for a password.
+   Connect to the Jetson over the cable: the run takes Wi-Fi down, and refuses to start from an ssh session that uses it.
 5. Without `--attended`, start it in `tmux` or with `nohup`, so a lost connection does not end it. An ended terminal
    stops the run and restores the machine.
 
@@ -48,11 +49,15 @@ python3 -B tools/managed-qa/managed_qa.py run --build build/host-release --out ~
 
 # Wi-Fi: about an hour with the 1, 5 and 30 min rounds of row 6
 AA_QA_PHONE_NAME='<Bluetooth name>' python3 -B tools/managed-qa/managed_qa.py run --transport radio \
-  --build build/host-release --out ~/managed-radio-1 --attended --video-path gpu_zero_copy
+  --build build/host-release --out ~/managed-radio-1 --usb-port 1-2.3 --attended --video-path gpu_zero_copy
 ```
 
 If the phone's port can be switched off, `--unplug COMMAND --plug COMMAND` replaces the person at the cable. The
 runner checks in `/sys` that the phone really left for 4 s.
+
+Row 4 over Wi-Fi needs someone quick. One wireless attempt lasts 15 s, and the cable must go in during it. The runner
+says when: phone unplugged, Bluetooth off, press Enter, then plug the cable in at **NOW**. It tries three times, and at
+the end asks for Bluetooth back on and the cable out. Do that also when the row stops early: the later rows need it.
 
 `--suspend 60` puts the Jetson to sleep for a minute with `rtcwake`. Try `sudo rtcwake -m mem -s 60` once before the
 first run: if the Jetson does not wake up, someone must press its power button.
@@ -69,6 +74,10 @@ first run: if the Jetson does not wake up, someone must press its power button.
 | 496 managed restart | both | nobody |
 
 For #455 the runner starts with an empty private phone list. The phone's real approval is neither read nor removed.
+The receiver probes every USB device with a serial number, not only the phone, so unplug what you can.
+
+Over Wi-Fi the bench helper starts without any bonds of its own. The runner therefore adopts the paired phone, as
+infotainment will, into its private list and uses that in the later rows.
 
 ## Result
 
@@ -96,7 +105,8 @@ It happens at the end of every run, also after Ctrl-C or a failure. If the runne
 python3 -B tools/managed-qa/managed_qa.py restore --out ~/managed-radio-1
 ```
 
-It repeats the commands saved in `restore.json`: helper, hotspot, Wi-Fi connection, sound sink and private files. It
+It first lets the helper end by itself, which takes the hotspot and its firewall table down, and then repeats the
+commands saved in `restore.json`: installed helper, Wi-Fi connection, sound sink and private files. It
 prints any that still fails, for you to run by hand. After a reboot, only the Wi-Fi and helper steps still matter.
 
 ## Limits
@@ -104,6 +114,8 @@ prints any that still fails, for you to run by hand. After a reboot, only the Wi
 - Row 2's mode switch, power loss and rollback need the programs `retire-helper`, `retire-receiver` and
   `retire-infotainment`, which do not exist yet, plus a provisioned managed installation and a reboot.
 - In #496 the runner reports a decoder failure. It does not break a real decoder.
+- A managed wireless StartSession is one 15 s attempt. The runner repeats it up to three times, as infotainment would
+  have to, and notes each repeat in the result.
 - The receiver logs no forwarded touches over Wi-Fi, so row 5's input check is BLOCKED there.
 - The bench screen process cannot ask for a keyframe by itself (resource-handoff.md §7). A picture that breaks in the
   middle of a session stays broken until the next open.
