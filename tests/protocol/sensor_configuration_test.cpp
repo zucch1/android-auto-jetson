@@ -72,6 +72,21 @@ TEST(ControlMessages, LocationFollowsNightModeOnTheSameSensorService) {
     EXPECT_EQ(decoded.value(), offer);
 }
 
+TEST(ControlMessages, TestTouchscreenIsAdvertisedOnlyWhenAsked) {
+    const auto put = [](std::optional<std::pair<std::int32_t, std::int32_t>> touch) {
+        aap_protobuf::service::Service wire;
+        wire.set_id(104);
+        EXPECT_TRUE(adapter::put_configuration(wire, {proto::ServiceKey{104}, proto::ChannelRole::input,
+                                                      proto::ButtonConfiguration{{85}, touch}}));
+        return wire;
+    };
+    EXPECT_EQ(put(std::nullopt).input_source_service().touchscreen_size(), 0);
+    const auto wire = put(std::pair{1920, 1080});
+    ASSERT_EQ(wire.input_source_service().touchscreen_size(), 1);
+    EXPECT_EQ(wire.input_source_service().touchscreen(0).width(), 1920);
+    EXPECT_EQ(wire.input_source_service().touchscreen(0).height(), 1080);
+}
+
 TEST(ControlMessages, DrivingStatusSitsBetweenNightModeAndLocation) {
     using K = proto::SensorKind;
     const auto offer = [](std::vector<K> kinds) {

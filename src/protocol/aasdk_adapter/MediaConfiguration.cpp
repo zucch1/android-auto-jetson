@@ -263,6 +263,11 @@ core::Result<void> put_configuration(aap_protobuf::service::Service& entry,
         return {};
     }
     case ChannelRole::input:
+        if (const auto& touch = std::get<ButtonConfiguration>(descriptor.configuration).test_touchscreen) {
+            auto* wire = entry.mutable_input_source_service()->add_touchscreen();
+            wire->set_width(touch->first);
+            wire->set_height(touch->second);
+        }
         for (const auto keycode : std::get<ButtonConfiguration>(descriptor.configuration).keycodes) {
             entry.mutable_input_source_service()->add_keycodes_supported(keycode);
         }

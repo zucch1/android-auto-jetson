@@ -250,7 +250,8 @@ constexpr const char* kUsage =
                "                        [--decoder-backend software|nvidia|automatic (legacy flag)]\n"
                "                        [--video-profiles WxH@FPS:CODEC,...]\n"
                "                        [--test-only-fixed-location] (synthetic GNSS, bench only, never for normal use)\n"
-               "                        [--test-only-moving-location=still|speed|no-speed] (same, at 15 m/s)\n"
+               "                        [--test-only-moving-location=still|speed|no-speed|zero-speed|\n"
+               "                         still-speed|still-no-speed] (same, moving at 15 m/s or still)\n"
                "                        [--test-only-autostart] [--test-only-control-stdin]\n"
                "                        [--test-only-live-ui-config]\n"
                "\n"
@@ -1462,7 +1463,7 @@ int display_main(int argc, char** argv) {
             if (!accepting_work()) {
                 return std::string{"{\"event\":\"err\",\"reason\":\"restart_pending\"}"}; // input is never echoed
             }
-            // #431 bench: `location still|speed|no-speed` while projecting.
+            // #431 bench: `location MODE` (the same modes) while projecting.
             if (tok[0] == "location" && tok.size() == 2 && test_fixed_location) {
                 const auto mode = aa::display::testcontrol::TestLocation::parse(tok[1]);
                 if (!mode) return std::string{"{\"event\":\"err\",\"cmd\":\"location\"}"};

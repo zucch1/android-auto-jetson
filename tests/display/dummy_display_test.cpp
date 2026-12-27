@@ -3276,16 +3276,26 @@ TEST(DummyDisplayTestLocation, MovesOnlyInTheMovingModes) {
         {"longitude_e7", "-750000000"}, {"accuracy_mm", "5000"}, {"speed_mm_s", "0"}};
     EXPECT_EQ(fix, fixed);
     EXPECT_EQ(location.next(6000).at("latitude_e7"), "400000000");
-    location.set(TestLocation::Mode::speed);
+    location.set(*TestLocation::parse("speed"));
     fix = location.next(7000); // the still time does not count as movement
     EXPECT_EQ(fix.at("latitude_e7"), "400001347"); // 15 m north
     EXPECT_EQ(fix.at("speed_mm_s"), "15000");
     EXPECT_EQ(fix.at("bearing_e6"), "0");
-    location.set(TestLocation::Mode::no_speed);
+    location.set(*TestLocation::parse("no-speed"));
     fix = location.next(8000);
     EXPECT_EQ(fix.at("latitude_e7"), "400002694");
     EXPECT_FALSE(fix.contains("speed_mm_s"));
-    location.set(TestLocation::Mode::still);
+    location.set(*TestLocation::parse("zero-speed"));
+    fix = location.next(8000);
+    EXPECT_EQ(fix.at("speed_mm_s"), "0");
+    EXPECT_EQ(fix.at("bearing_e6"), "0");
+    location.set(*TestLocation::parse("still-speed"));
+    fix = location.next(8500);
+    EXPECT_EQ(fix.at("speed_mm_s"), "15000");
+    EXPECT_EQ(fix.at("latitude_e7"), "400002694");
+    location.set(*TestLocation::parse("still-no-speed"));
+    EXPECT_FALSE(location.next(8600).contains("speed_mm_s"));
+    location.set(*TestLocation::parse("still"));
     EXPECT_EQ(location.next(9000).at("latitude_e7"), "400002694"); // stops where it is
     EXPECT_FALSE(TestLocation::parse("fast"));
 }

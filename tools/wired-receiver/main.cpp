@@ -419,7 +419,7 @@ std::vector<aa::protocol::ServiceDescriptor>
 service_descriptors(const aa::input::CapabilityDescriptor &input,
                     const aa::config::Screen &screen = {},
                     const std::vector<aa::protocol::VideoProfile>& profiles = aa::config::default_video_profiles(),
-                    bool test_driving_status = false) {
+                    bool test_driving_status = false, bool test_touchscreen = false) {
     const aa::protocol::VideoConfiguration video{profiles,
                                                  screen};
     const aa::protocol::AudioConfiguration media_audio{{{48000, 16, 2}}};
@@ -434,14 +434,18 @@ service_descriptors(const aa::input::CapabilityDescriptor &input,
         sensors.kinds.push_back(static_cast<aa::protocol::SensorKind>(
             static_cast<std::int32_t>(kind) + 1));
     }
+    aa::protocol::ButtonConfiguration buttons{input.keycodes()};
+    if (test_touchscreen) {
+        buttons.test_touchscreen.emplace(static_cast<std::int32_t>(profiles.front().width),
+                                         static_cast<std::int32_t>(profiles.front().height));
+    }
     if (test_driving_status) sensors.kinds.push_back(aa::protocol::SensorKind::driving_status);
     return {
         {aa::protocol::ServiceKey{99}, aa::protocol::ChannelRole::video, video},
         {aa::protocol::ServiceKey{100}, aa::protocol::ChannelRole::media_audio, media_audio},
         {aa::protocol::ServiceKey{101}, aa::protocol::ChannelRole::guidance_audio, voice_audio},
         {aa::protocol::ServiceKey{102}, aa::protocol::ChannelRole::system_audio, voice_audio},
-        {aa::protocol::ServiceKey{104}, aa::protocol::ChannelRole::input,
-         aa::protocol::ButtonConfiguration{input.keycodes()}},
+        {aa::protocol::ServiceKey{104}, aa::protocol::ChannelRole::input, buttons},
         {aa::protocol::ServiceKey{105}, aa::protocol::ChannelRole::sensors, sensors},
         {aa::protocol::ServiceKey{106}, aa::protocol::ChannelRole::microphone,
          aa::protocol::MicrophoneConfiguration{{16000, 16, 1}}},
@@ -580,6 +584,7 @@ const char *const kUsage =
     "                         [--require-video-consumer] [--wired-enrolment]\n"
     "                         [--screen-<field> N]... [--screen-experimental-geometry]\n"
     "                         [--test-only-driving-status 0..31] [--test-only-sensor-log]\n"
+    "                         [--test-only-touchscreen]\n"
     "                         [--test-only-live-ui-config] [--night-mode day|night]\n"
     "                         [--audio-sink pulse|pipewire|automatic]\n"
     "                         [--audio-playout-ms N] [--video-delay-ms N|match]\n"
@@ -644,6 +649,7 @@ int receiver_session(int argc, char **argv, ResumableControl &resumable) {
     bool experimental_geometry = false;
     bool test_live_ui_config = false;
     bool test_sensor_log = false;
+    bool test_touchscreen = false;
     std::optional<std::int32_t> test_driving_status;
     std::optional<bool> night_mode_option;
     std::string port;
@@ -672,6 +678,8 @@ int receiver_session(int argc, char **argv, ResumableControl &resumable) {
             test_live_ui_config = true;
         } else if (std::strcmp(argv[index], "--test-only-sensor-log") == 0) {
             test_sensor_log = true;
+        } else if (std::strcmp(argv[index], "--test-only-touchscreen") == 0) {
+            test_touchscreen = true;
         } else if (std::strcmp(argv[index], "--test-only-driving-status") == 0 && index + 1 < argc) {
             std::uint64_t mask = 0;
             if (!aa::tools::parse_uint64_strict(argv[++index], mask) || mask > 31) {
@@ -1050,7 +1058,8 @@ int receiver_session(int argc, char **argv, ResumableControl &resumable) {
                  + " is advertised but the display does not crop to it and touch is not mapped through it; "
                    "expect a wrong touch mapping and a cropped or offset picture\"}");
     }
-    if (!session.configure(service_descriptors(input, screen, video_profiles, test_driving_status.has_value())).has_value()) {
+    if (!session.configure(service_descriptors(input, screen, video_profiles, test_driving_status.has_value(),
+                                               test_touchscreen)).has_value()) {
         log_line("{\"event\":\"err\",\"detail\":\"configure\"}");
         return 1;
     }

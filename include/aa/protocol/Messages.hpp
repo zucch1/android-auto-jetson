@@ -9,6 +9,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <optional>
+#include <utility>
 #include <span>
 #include <variant>
 #include <vector>
@@ -170,6 +171,8 @@ struct AudioConfiguration final {
 };
 struct ButtonConfiguration final {
     std::vector<std::int32_t> keycodes{}; // actual non-touch buttons, no defaults
+    // #431 bench only: advertise one touchscreen of this size.
+    std::optional<std::pair<std::int32_t, std::int32_t>> test_touchscreen{};
     [[nodiscard]] friend bool operator==(const ButtonConfiguration &,
                                          const ButtonConfiguration &) = default;
 };
