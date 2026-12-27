@@ -265,8 +265,8 @@ Every out-of-scope boundary from the original plan and
 
 ## Follow-ups
 
-The following items are tracked outside v1.0 compliance or remain unsettled
-owner scope decisions per
+The following items are outside v1.0, in v1.0 without a row in the tables
+above, or still waiting for an owner scope decision, per
 [#196](https://github.com/zucch1/android-auto-jetson/issues/196). None are
 claimed complete for v1.0:
 
@@ -275,11 +275,15 @@ claimed complete for v1.0:
     [docs/audio-quantum.md](audio-quantum.md))
   - Screen description follow-up ([#86](https://github.com/zucch1/android-auto-jetson/issues/86))
   - 1440p60 qualification ([#79](https://github.com/zucch1/android-auto-jetson/issues/79))
+  - Sync on the real speakers and screen ([#58](https://github.com/zucch1/android-auto-jetson/issues/58#issuecomment-8108017357); owner, 2026-12-26)
   - Open post-v1.0 follow-up ([#61](https://github.com/zucch1/android-auto-jetson/issues/61))
-- **Unsettled milestone items (owner decides before v1.0 freeze):**
-  - Physical A/V sync check ([#58](https://github.com/zucch1/android-auto-jetson/issues/58))
-  - Keeping in-flight wired audio through a stall ([#232](https://github.com/zucch1/android-auto-jetson/issues/232))
-  - Car sensors to Android Auto ([#431](https://github.com/zucch1/android-auto-jetson/issues/431))
+- **In v1.0 without a row above:** car sensors to Android Auto
+  ([#431](https://github.com/zucch1/android-auto-jetson/issues/431)). The owner
+  [put them in scope on 2026-12-14](https://github.com/zucch1/android-auto-jetson/issues/431#issuecomment-7695942243);
+  only research is done.
+- **Unsettled milestone item (owner decides before v1.0 freeze):** keeping
+  in-flight wired audio through a stall
+  ([#232](https://github.com/zucch1/android-auto-jetson/issues/232)).
 
 ## Final verification wave (F1-F4)
 
