@@ -114,12 +114,13 @@ recorded Jetson and phone evidence under `docs/qualification/` or
 
 | ID | Area | Status | Evidence |
 | --- | --- | --- | --- |
-| `installed-jetson-e2e` | Installed Jetson E2E & service supervision | `PENDING` | Installed `.deb` on target lags `main`; log-retention sudo setup and post-package soak equivalence remain open in [#191](https://github.com/zucch1/android-auto-jetson/issues/191) and [docs/deploy.md](deploy.md) |
-| `gpu-zero-copy` | GPU zero-copy decode comparison matrix | `PENDING` | Hardware decode and GPU zero-copy paths are built; synthetic and live comparison runs (PRs 9–10) remain open in [#85](https://github.com/zucch1/android-auto-jetson/issues/85) and [docs/gpu-video.md](gpu-video.md) |
+| `installed-jetson-e2e` | Installed Jetson E2E & service supervision | `PENDING` | Installed `.deb` on target lags `main`; log-retention sudo setup and post-package soak equivalence remain open in [#191](https://github.com/zucch1/android-auto-jetson/issues/191) and [docs/deploy.md](deploy.md). The documented package build leaves GPU video (`AA_ENABLE_GPU_V4L2`) off, so `automatic` would use software decoding at 720p30, not the qualified 1080p60 path; the owner decides ([#85](https://github.com/zucch1/android-auto-jetson/issues/85), [docs/debian-package.md](debian-package.md)) |
+| `gpu-zero-copy` | GPU zero-copy decode comparison matrix | `PENDING` | The [synthetic comparison](https://github.com/zucch1/android-auto-jetson/issues/85#issuecomment-8069093810) ran on 2026-12-25: every built path passed at 720p30 and 1080p30, and GPU zero-copy met its 1080p60 and 1440p60 targets except the 7.5 W power target at 1080p60, which needs an owner decision. `gpu_blit` isn't built, and the live phone comparison (PR 10) remains open in [#85](https://github.com/zucch1/android-auto-jetson/issues/85) and [docs/gpu-video.md](gpu-video.md) |
 | `video-profile-1080p60` | Shipped video profile (1080p60) | `OWNER-SIGNED-REDUCED-SCOPE` | 1080p60 passed 30-minute and 2-hour runs on the A26 over Wi-Fi ([docs/qualification/wireless.md](qualification/wireless.md)) and over USB ([docs/qualification/wired.md](qualification/wired.md)). Withdrawn claim: 1440p60 is not qualified for v1.0 ([owner sign-off, 2026-12-26](https://github.com/zucch1/android-auto-jetson/issues/79#issuecomment-8090235163)) |
 | `managed-mode` | Managed mode (infotainment lends hardware) | `PENDING` | Rows 2–7 and 9 merged with host tests only; live phone checks (including [#455](https://github.com/zucch1/android-auto-jetson/issues/455)), row 8 (audio), and row 10 (production enablement) remain open in [#269](https://github.com/zucch1/android-auto-jetson/issues/269) and [docs/resource-handoff.md](resource-handoff.md) |
 | `audio-handoff` | Audio handoff to infotainment | `PENDING` | Test-only prototypes merged; production audio wiring and bench capture remain open in [#235](https://github.com/zucch1/android-auto-jetson/issues/235) and [docs/installation-modes.md](installation-modes.md) |
 | `navigation-focus` | Navigation focus dual-route guidance | `PENDING` | D-Bus and protocol landed; dual-route guidance muting depends on `#235` in [#430](https://github.com/zucch1/android-auto-jetson/issues/430) |
+| `car-sensors` | Car sensors to Android Auto | `PENDING` | In v1.0 ([owner, 2026-12-14](https://github.com/zucch1/android-auto-jetson/issues/431#issuecomment-7695942243)); typing must stay unlocked by default. Only research is done, tracked in [#431](https://github.com/zucch1/android-auto-jetson/issues/431) |
 
 ## Security review
 
@@ -184,14 +185,14 @@ under `docs/qualification/` or `docs/evidence/`).
 
 | Todo | Scope summary | Withdrawn claims | Owner sign-off | Evidence |
 | --- | --- | --- | --- | --- |
-| `30` | Wired end-to-end projection | Standalone Task 30 live-projection receipt on current `main` (superseded by `#188` / `#191` qualification) | `PENDING` | [docs/qualification/wired-live-qa.md](qualification/wired-live-qa.md), [#188](https://github.com/zucch1/android-auto-jetson/issues/188) |
-| `31` | Wired reconnect and recovery matrix | Full Phase-B live recovery matrix including second-device unknown-phone and ADB phone-side stimulation receipts | `PENDING` | [docs/qualification/wired-recovery-qa.md](qualification/wired-recovery-qa.md), [#188](https://github.com/zucch1/android-auto-jetson/issues/188) |
-| `32` | Wired performance and 2-hour soak | Standalone 2-hour wired soak pass prior to Jetson NVMe and sound-server stall fixes (`#90`, `#154`) | `PENDING` | [docs/qualification/wired-perf-runbook.md](qualification/wired-perf-runbook.md), [#188](https://github.com/zucch1/android-auto-jetson/issues/188) |
+| `30` | Wired end-to-end projection | That the installed package behaves like the tested build `9d3b552f` (`#191`). Live projection passed on that build | `PENDING` | [docs/qualification/wired.md](qualification/wired.md), [#188](https://github.com/zucch1/android-auto-jetson/issues/188) |
+| `31` | Wired reconnect and recovery matrix | Pulling the cable by hand, unlocking the phone's secure lock screen, rejecting a real second phone, and the plan's 5 s limit for the three restarts (10 s by [owner decision](https://github.com/zucch1/android-auto-jetson/issues/188)). All six cases passed live | `PENDING` | [docs/qualification/wired.md](qualification/wired.md), [docs/qualification/wired-recovery-qa.md](qualification/wired-recovery-qa.md), [#188](https://github.com/zucch1/android-auto-jetson/issues/188) |
+| `32` | Wired performance and 2-hour soak | That projection keeps running through a Jetson NVMe or sound-server stall (`#90`, `#154`). The 30-minute and 2-hour runs passed with logs in RAM | `PENDING` | [docs/qualification/wired.md](qualification/wired.md), [#188](https://github.com/zucch1/android-auto-jetson/issues/188) |
 | `34` | Reference privileged system helper | Installed-Jetson `/proc/<pid>/exe` digest binding and live receiver-loss AP cleanup timing receipt (host private-bus tests only) | `PENDING` | [docs/system-helper.md](system-helper.md), [#191](https://github.com/zucch1/android-auto-jetson/issues/191) |
-| `35` | Dedicated NetworkManager AP profile | Live `nmcli`/`iw` configured-channel AP startup, firewall isolation, and PSK-rotation revocation receipt on current `main` | `PENDING` | [docs/networkmanager-ap.md](networkmanager-ap.md), [#187](https://github.com/zucch1/android-auto-jetson/issues/187) |
-| `36` | BlueZ custom profile and pairing agent | Full live BlueZ pairing and unsolicited-request rejection receipt on current `main` (minimal HFP presence remains an operator/infotainment prerequisite) | `PENDING` | [docs/task36-bluez.md](task36-bluez.md), [#187](https://github.com/zucch1/android-auto-jetson/issues/187) |
-| `37` | Wireless Wi-Fi handoff and projection | Standalone Task 37 live wireless projection receipt without external HFP setup (consolidated into `#186` / `#187`) | `PENDING` | [docs/wireless-handoff.md](wireless-handoff.md), [#187](https://github.com/zucch1/android-auto-jetson/issues/187) |
-| `38` | Wireless reconnect and recovery matrix | Full real-phone Task 38 recovery matrix including blocked scenarios B01–B03 (host recovery matrix only) | `PENDING` | [docs/qualification/wireless-recovery-qa.md](qualification/wireless-recovery-qa.md), [#187](https://github.com/zucch1/android-auto-jetson/issues/187) |
+| `35` | Dedicated NetworkManager AP profile | Live firewall isolation, live PSK rotation with eviction of a revoked phone, and a startup limit that includes the preparation before NetworkManager starts. AP startup and association on channel 36 passed live | `PENDING` | [docs/qualification/wireless.md](qualification/wireless.md), [docs/networkmanager-ap.md](networkmanager-ap.md), [#187](https://github.com/zucch1/android-auto-jetson/issues/187) |
+| `36` | BlueZ custom profile and pairing agent | Until `#187` records a fresh pairing: number comparison on both screens and the saved approval that follows. Also live rejection of unsolicited pairing and service requests. Reuse of a saved bond passed live | `PENDING` | [docs/task36-bluez.md](task36-bluez.md), [docs/qualification/wireless.md](qualification/wireless.md), [#187](https://github.com/zucch1/android-auto-jetson/issues/187) |
+| `37` | Wireless Wi-Fi handoff and projection | Handoff without an external HFP link, and that the phone received every touch sent (the receiver doesn't count them). Live wireless projection passed | `PENDING` | [docs/wireless-handoff.md](wireless-handoff.md), [docs/qualification/wireless.md](qualification/wireless.md), [#187](https://github.com/zucch1/android-auto-jetson/issues/187) |
+| `38` | Wireless reconnect and recovery matrix | The full on-device matrix: phone lock and unlock, Android Auto restart, Bluetooth loss, helper restart, AP cleanup measured independently, and rejection of a real second phone. A receiver restart and five of five Wi-Fi drops recovered live | `PENDING` | [docs/qualification/wireless.md](qualification/wireless.md), [docs/qualification/wireless-recovery-qa.md](qualification/wireless-recovery-qa.md), [#187](https://github.com/zucch1/android-auto-jetson/issues/187) |
 | `49` | Private deployment observer guard and bounded install | Historical private-guard bounded install transaction (blocked before target staging; superseded by Debian package and SSH deploy in `#189` / `#190`) | `SIGNED (owner, 2026-12-23)` | [owner sign-off](https://github.com/zucch1/android-auto-jetson/issues/195#issuecomment-7984924769), [docs/deploy.md](deploy.md), [#190](https://github.com/zucch1/android-auto-jetson/issues/190) |
 
 ## Out-of-scope items (not claimed)
@@ -215,6 +216,8 @@ Every out-of-scope boundary from the original plan and
 - **No fabricated vehicle sensor values, production display ownership,
   vehicle/power/telemetry/map authority, Binder dependency, or high-rate
   audio/video over D-Bus.**
+  The packaged test display has one bench-only exception: `--test-only-fixed-location`,
+  off by default, sends a synthetic position.
 - **No BSP, kernel, or device-tree update inside the Debian application
   package.** The RTL8822CE Wi-Fi driver rebuild stays an explicit operator step
   ([docs/jetson-wifi-driver.md](jetson-wifi-driver.md)).
@@ -239,6 +242,11 @@ Every out-of-scope boundary from the original plan and
   decode measured p95 36.09 ms against the original 33 ms probe target, and
   software fallback (`openh264dec`) was not qualified
   ([docs/capability-gate.md](capability-gate.md)).
+- **Early capability receipts are gone:** the receipts cited by the Task 13
+  snapshot were kept outside Git and can't be found any more. Their names and
+  digests remain in [docs/capability-gate.json](capability-gate.json), but
+  nobody can check them again. The final release relies on the later wired,
+  wireless and installed-system evidence instead.
 - **Operator Wi-Fi driver rebuild for channel 36:** Stock Jetson RTL8822CE
   drivers relocate channel 36 to 44; fixed channel 36 requires the documented
   operator driver rebuild ([docs/jetson-wifi-driver.md](jetson-wifi-driver.md)).
@@ -265,8 +273,8 @@ Every out-of-scope boundary from the original plan and
 
 ## Follow-ups
 
-The following items are outside v1.0, in v1.0 without a row in the tables
-above, or still waiting for an owner scope decision, per
+The following items are outside v1.0 or still waiting for an owner scope
+decision, per
 [#196](https://github.com/zucch1/android-auto-jetson/issues/196). None are
 claimed complete for v1.0:
 
@@ -277,10 +285,6 @@ claimed complete for v1.0:
   - 1440p60 qualification ([#79](https://github.com/zucch1/android-auto-jetson/issues/79))
   - Sync on the real speakers and screen ([#58](https://github.com/zucch1/android-auto-jetson/issues/58#issuecomment-8108017357); owner, 2026-12-26)
   - Open post-v1.0 follow-up ([#61](https://github.com/zucch1/android-auto-jetson/issues/61))
-- **In v1.0 without a row above:** car sensors to Android Auto
-  ([#431](https://github.com/zucch1/android-auto-jetson/issues/431)). The owner
-  [put them in scope on 2026-12-14](https://github.com/zucch1/android-auto-jetson/issues/431#issuecomment-7695942243);
-  only research is done.
 - **Unsettled milestone item (owner decides before v1.0 freeze):** keeping
   in-flight wired audio through a stall
   ([#232](https://github.com/zucch1/android-auto-jetson/issues/232)).
