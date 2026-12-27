@@ -9,6 +9,7 @@ import contextlib
 import fcntl
 import os
 from pathlib import Path
+import shutil
 import signal
 import socket
 import subprocess
@@ -231,7 +232,12 @@ class ManagedRun(unittest.TestCase):
         (self.dir / "hu.pem").write_text(cert.read_text() + key.read_text())
         (self.dir / "hu.pem").chmod(0o600)
         (self.dir / "store").mkdir(mode=0o700)
-        child = Child(self, [BIN / "aa-qa-receiver", "--test-managed-usb=0", "--store-dir",
+        # Without a worker beside it the receiver never opens a USB device. With
+        # one, the approval probe (#455) could switch a phone plugged into this
+        # host to accessory mode.
+        alone = self.dir / "aa-qa-receiver"
+        shutil.copy(BIN / "aa-qa-receiver", alone)
+        child = Child(self, [alone, "--test-managed-usb=0", "--store-dir",
                              self.dir / "store", "--pairing-only", "--video-socket", self.video,
                              "--input-socket", self.input, "--duration-ms", "30000"], self.env)
         child.wait('"event":"ready"')
