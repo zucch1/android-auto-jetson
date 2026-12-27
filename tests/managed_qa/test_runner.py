@@ -32,7 +32,7 @@ import rows  # noqa: E402
 
 EMPTY = '{"schema_version":2,"next_phone_id":1,"phones":[]}\n'
 PROGRAMS = ("aa-qa-receiver", "aa-qa-worker", "aa-qa-helper", "aa-qa-display", "aa-test-grantor")
-TOOLS = ("pactl", "systemctl", "sudo", "busctl", "nmcli", "iw", "ip", "resolvectl", "pgrep", "aa-hfp-link")
+TOOLS = ("pw-cli", "pw-dump", "systemctl", "sudo", "busctl", "nmcli", "iw", "ip", "resolvectl", "pgrep", "aa-hfp-link")
 
 
 class Judging(unittest.TestCase):
@@ -137,8 +137,10 @@ class Fixture(unittest.TestCase):
         self.assertFalse((self.dir / out / "restore.json").exists())
         self.assertEqual(list((self.dir / "run").glob("aa-managed-qa.*")), [])
         calls = self.log.read_text().splitlines()
-        self.assertEqual(calls.count("pactl unload-module 42"),
-                         sum(call.startswith("pactl load-module") for call in calls))
+        self.assertEqual(calls.count("pw-cli destroy 42"),
+                         sum(call.startswith("pw-cli create-node") for call in calls))
+        self.assertEqual(sum(call.endswith("Trusted b false") for call in calls),
+                         sum(call.endswith("Trusted b true") for call in calls))
         ours = [entry for entry in Path("/proc").glob("[0-9]*/environ") if entry.parent.name != str(os.getpid()) and
                 self.owned(entry)]
         self.assertEqual(ours, [])
@@ -375,6 +377,17 @@ class Radio(RowFixture):
     def test_row_7_a_revoke_that_drops_hands_free(self):
         self.check("7", "drops_hands_free", "hands_free", "--transport", "radio", "--phone-name", "Test's phone")
 
+    def test_row_535_bluetooth_taken_back_again_and_again(self):
+        self.patch(rows, TAKES=3, RETRY=0.1)
+        self.assertEqual(self.run_radio("535"), 0, json.dumps(self.result["rows"], indent=1))
+        self.assert_clean()
+
+    def test_row_535_a_bluetooth_service_that_hangs(self):
+        self.patch(rows, TAKES=3, RETRY=0.1)
+        self.assertEqual(self.run_radio("535", faults="bluez_hangs"), 1)
+        self.assertEqual(self.status("535", "alive"), "FAIL")
+        self.assertIn("release 1", json.dumps(self.result))
+
     def test_a_policy_it_cannot_read_stops_the_run(self):
         (self.dir / "no-sudo").touch()
         self.assertEqual(self.run_radio("5"), 3)
@@ -493,7 +506,7 @@ class Stops(Fixture):
         self.restore()
         self.assertTrue((self.dir / "helper").exists())
         self.assertEqual(list((self.dir / "run").glob("aa-managed-qa.*")), [])
-        self.assertIn("pactl unload-module 42", self.log.read_text())
+        self.assertIn("pw-cli destroy 42", self.log.read_text())
 
 
 class ScriptedBench(bench.Bench):

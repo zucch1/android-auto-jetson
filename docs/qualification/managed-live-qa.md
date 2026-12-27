@@ -29,7 +29,7 @@ The last four targets are only for row 2. Zero copy has its own requirements, se
 2. Set `DISPLAY` and `XAUTHORITY` to the Jetson's desktop session, and find the phone's port
    (`grep -l . /sys/bus/usb/devices/*/idVendor`, for example `1-2.3`). Leave no other approved phone on USB.
 3. Unlock the phone, start music, and show a moving picture such as map navigation. Without them row 5 is BLOCKED.
-   The sound goes to a private null sink, so the Jetson stays silent.
+   The sound goes to a private null sink, made with PipeWire's `pw-cli`, so the Jetson stays silent.
 4. For Wi-Fi, the phone must be paired with the Jetson, also be approved over USB (row 4 needs that), and the
    installation must have its `ap.conf`. The runner reads that file with `sudo`, so `sudo` must not ask for a password.
    Connect to the Jetson over the cable: the run takes Wi-Fi down, and refuses to start from an ssh session that uses it.
@@ -69,12 +69,21 @@ first run: if the Jetson does not wake up, someone must press its power button.
 | 5 hide, show, 10 crashes | both | nobody once music and a moving picture are on |
 | 6 Wi-Fi revoked | Wi-Fi | nobody |
 | 7 Bluetooth | Wi-Fi | nobody; a second device must be bonded with the Jetson |
+| 535 Bluetooth taken back while the phone connects | Wi-Fi | nobody |
 | 9 sleep | both | nobody, with `--suspend` |
 | 455 first approval | USB | someone at the cable and looking at the phone |
 | 496 managed restart | both | nobody |
 
 For #455 the runner starts with an empty private phone list. The phone's real approval is neither read nor removed.
 The receiver probes every USB device with a serial number, not only the phone, so unplug what you can.
+
+Over Wi-Fi BlueZ asks an agent before it lets the phone open the Android Auto service. Infotainment's agent answers
+that (resource-handoff.md §4.2); the runner instead marks the phone as trusted for the run. Without either, every attempt
+expires in `phone_handoff`, and bluetoothd logs `Authentication attempt without agent`.
+
+If `bluetoothctl` or `busctl` stops answering after a run, look at `sudo cat /proc/$(pidof bluetoothd)/stack`. On L4T
+39.2 the kernel can deadlock when the Android Auto service goes away while the phone is connecting to it. Only a reboot
+clears that.
 
 Over Wi-Fi the bench helper starts without any bonds of its own. The runner therefore adopts the paired phone, as
 infotainment will, into its private list and uses that in the later rows.

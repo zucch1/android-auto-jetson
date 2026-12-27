@@ -477,6 +477,15 @@ unchanged.
   crashing, or bus-error exit of `aa-system-helper`, stopping or restarting
   `bluetoothd`, and removal of the Bluetooth adapter all still close the
   listening socket.
+- **Letting the phone in:** BlueZ asks infotainment's default agent before it
+  accepts the phone's connection to the AA service. That agent must answer
+  `AuthorizeService` for UUID `4de17a00-52cb-11e6-bdf4-0800200c9a66` on an
+  adopted phone, or infotainment sets `Device1.Trusted` on it. Without either,
+  BlueZ rejects every connection and each wireless attempt expires in
+  `phone_handoff`.
+- **After a failed wireless attempt:** The `wifi` grant ends with it
+  (`revoking`, reason `hardware_lost`, then `idle`). Grant `wifi` again before
+  the next `StartSession`.
 - **Adoption and lookup:** After infotainment's own user prompt, the active
   consumer calls `AdoptBondedPhone(address, adapter)` (exact uppercase MACs,
   live `bluetooth` grant required). The 4-step transaction (`prepared`,

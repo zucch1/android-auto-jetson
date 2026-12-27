@@ -187,7 +187,8 @@ def wireless(s):
             s["slow"] -= 1
             s["attempt"], s["selected"] = 0, 0
             say({"event": "wireless_admission_expired", "reason": "attempt_deadline", "phase": phase})
-            if "wifi_stuck" not in FAULTS:
+            if "wifi_stuck" not in FAULTS:  # a failed attempt ends the grant too
+                s["wifi_grant"] = 0
                 radio_free(s)
         return
     if lasted > 0.3 and HANDS_FREE.exists() and not BLUETOOTH_OFF.exists() and bonded("AA:BB:CC:DD:EE:01"):
@@ -198,6 +199,7 @@ def wireless(s):
     elif lasted > ATTEMPT:
         s["attempt"], s["selected"] = 0, 0
         say({"event": "wireless_admission_expired", "reason": "no_bluetooth_link", "phase": "bluetooth_link"})
+        s["wifi_grant"] = 0
         radio_free(s)
 
 
@@ -258,6 +260,8 @@ def answer(s, incarnation, words):
             detach(s)
         if words[1] == "bluetooth" and "drops_hands_free" in FAULTS:
             HANDS_FREE.unlink()
+        if words[1] == "bluetooth" and "bluez_hangs" in FAULTS:
+            (HOME / "bluez-hung").touch()
         s[words[1]], s[f"{words[1]}_grant"] = "idle", 0
         radio_free(s)
         return "ok revoke state=revoking"
@@ -399,7 +403,7 @@ def helpers():
 
 
 def tool(words):
-    """pactl, systemctl, sudo, busctl, nmcli, iw, ip, resolvectl and the hands-free tool. Returns the exit status."""
+    """The system tools and the hands-free tool. Returns the exit status."""
     line = " ".join([NAME, *words])
     with open(os.environ["SHIM_LOG"], "a") as log:
         log.write(line + "\n")
@@ -410,18 +414,26 @@ def tool(words):
         return root(words[1:])
     if NAME == "pgrep":
         return int(not helpers())
-    if line.startswith("pactl load-module"):
-        print(42)
+    if line.startswith("pw-cli create-node"):
+        (HOME / "sink").write_text(line.split("node.name=")[1].split()[0])
+    elif line == "pw-cli destroy 42":
+        (HOME / "sink").unlink(missing_ok=True)
+    elif NAME == "pw-dump":
+        sink = {"id": 42, "type": "PipeWire:Interface:Node",
+                "info": {"props": {"node.name": (HOME / "sink").read_text()}}} if (HOME / "sink").exists() else None
+        print(json.dumps([{"id": 0, "type": "PipeWire:Interface:Core"}, *([sink] if sink else [])]))
     elif line.startswith("systemctl --user is-active"):
         return is_there("installed-receiver")
     elif line.startswith("systemctl is-active"):
         return is_there("helper")
     elif line == "busctl --list tree org.bluez":
         print("/org/bluez/hci0\n/org/bluez/hci0/dev_AA_BB_CC_DD_EE_01\n/org/bluez/hci0/dev_AA_BB_CC_DD_EE_02")
+    elif NAME == "busctl" and "Adapter1" in line and (HOME / "bluez-hung").exists():
+        return 1
     elif NAME == "busctl":
         phone = words[2].endswith("_01")
         print({"Address": 's "AA:BB:CC:DD:EE:FF"', "Alias": "s \"Test\\'s phone\"" if phone else 's "Other"',
-               "Connected": f"b {str(phone and not BLUETOOTH_OFF.exists()).lower()}"}.get(words[4], "b true"))
+               "Trusted": "b false", "Connected": f"b {str(phone and not BLUETOOTH_OFF.exists()).lower()}"}.get(words[4], "b true"))
     elif line.startswith("nmcli -t"):
         up = is_there("uplink") == 0
         print("GENERAL.STATE:100 (connected)\nGENERAL.CON-UUID:u-1\nIP4.ADDRESS[1]:192.0.2.5/24\n"
@@ -440,7 +452,7 @@ def tool(words):
             HANDS_FREE.unlink(missing_ok=True)
         up = HANDS_FREE.exists() and not BLUETOOTH_OFF.exists()
         print(f"HFP={'up' if up else 'down'} Connected=b true (source=journal pw=absent)")
-    elif NAME not in ("resolvectl",) and line != "pactl unload-module 42":
+    elif NAME != "resolvectl":
         return 1
     return 0
 
