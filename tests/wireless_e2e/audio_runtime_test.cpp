@@ -1076,13 +1076,20 @@ TEST(WirelessAudioRuntime, ManagedAttemptThatExpiresKeepsItsWifiGrant) {
     while (f.runtime_exit.load() < 0 && Clock::now() < until) std::this_thread::sleep_for(20ms);
     ASSERT_EQ(f.runtime_exit.load(), 0);
     EXPECT_EQ(f.backend->reconnect_calls(), 1U);
-    // The runtime has ended, so its thread no longer uses the grants.
-    const auto* grants = f.bus->service().resource_grants();
+    ASSERT_EQ(f.join_runtime(), 0);
+    auto* grants = f.bus->service().resource_grants();
     ASSERT_TRUE(grants);
     EXPECT_FALSE(grants->barrier_raised());
-    const auto state = grants->state_of(ipc::ResourceKind::wifi);
-    EXPECT_TRUE(state == ipc::ResourceState::granted || state == ipc::ResourceState::active)
-        << static_cast<int>(state);
+    // As the supervisor does between runs: once the hotspot is proven gone, the same grant is good again.
+    const auto owner = f.bus->service().registered_consumer();
+    const auto settled = Clock::now() + 5s;
+    while (!grants->permits_session(ipc::ResourceKind::wifi, owner) && Clock::now() < settled) {
+        f.managed_wifi->poll(*grants);
+        std::this_thread::sleep_for(5ms);
+    }
+    EXPECT_TRUE(grants->permits_session(ipc::ResourceKind::wifi, owner));
+    EXPECT_EQ(static_cast<int>(grants->state_of(ipc::ResourceKind::wifi)),
+              static_cast<int>(ipc::ResourceState::granted));
 }
 
 // #186, #483: over Wi-Fi the phone is offered 1080p60 first when the display
