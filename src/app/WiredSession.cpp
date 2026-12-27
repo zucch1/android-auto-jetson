@@ -192,6 +192,8 @@ void WiredSession::reset_link() noexcept {
     cipher_.reset();
     sequence_ = 0;
     channel_opens_ = 0;
+    sent_touch_ = false;
+    sent_keys_.clear();
     reset_navigation_link();
     unhandled_controls_ = 0;
     channel_closes_ = 0;
@@ -1049,13 +1051,31 @@ core::Result<void> WiredSession::submit_input(const ipc::InputEvent &event) {
         case ipc::TestVideoUiCommand::night: return Error{ErrorCode::channel_unsupported_capability};
         }
     }
-    if (video != av_sinks_.end() && !video->second->input_focus_allowed()) {
+    const auto *touch = std::get_if<ipc::TouchEvent>(&event);
+    const auto *key = std::get_if<ipc::KeyEvent>(&event);
+    const auto sent_key = key != nullptr
+        ? std::find(sent_keys_.begin(), sent_keys_.end(), key->keycode) : sent_keys_.end();
+    // A release may follow a press this phone already got, whatever the focus.
+    const bool ends_sent_press =
+        (touch != nullptr && touch->action == ipc::TouchAction::up && sent_touch_) ||
+        (key != nullptr && !key->pressed && sent_key != sent_keys_.end());
+    if (video != av_sinks_.end() && !video->second->input_focus_allowed() && !ends_sent_press) {
         return Error{ErrorCode::channel_unsupported_capability};
     }
     if (!input_service_.has_value()) {
         return Error{ErrorCode::channel_unsupported_capability};
     }
-    return input_service_->submit(event);
+    auto outcome = input_service_->submit(event);
+    if (outcome) {
+        if (touch != nullptr && touch->action != ipc::TouchAction::move) {
+            sent_touch_ = touch->action == ipc::TouchAction::down;
+        } else if (key != nullptr && key->pressed && sent_key == sent_keys_.end()) {
+            sent_keys_.push_back(key->keycode);
+        } else if (key != nullptr && !key->pressed && sent_key != sent_keys_.end()) {
+            sent_keys_.erase(sent_key);
+        }
+    }
+    return outcome;
 }
 
 std::optional<std::uint8_t> WiredSession::input_channel() const noexcept {

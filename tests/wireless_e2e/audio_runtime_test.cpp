@@ -21,6 +21,7 @@
 #include <aa/ipc/DayNightSettings.hpp>
 #include <aa/ipc/InputSocket.hpp>
 #include <aa/ipc/VideoSocket.hpp>
+#include <aa/protocol/InputReport.hpp>
 #include <aa/protocol/Messages.hpp>
 #include <aa/protocol/Sensors.hpp>
 #include <aa/protocol/WifiProjection.hpp>
@@ -1202,15 +1203,27 @@ TEST(WirelessAudioRuntime, ManagedMidCheckpointVideoEofRetiresInputAndKeepsSessi
     // Wake Runtime::run()'s poll loop so any leaked queued_input would be sent on channel 104
     // before the PingResponse(99) returns.
     ASSERT_TRUE(phone.value()->send_msg(0, proto::encode(proto::PingRequest{99, false, {}}).value()));
-    // Gate must close in the same turn (native focus sent), with ZERO input forwarded on channel 104!
+    // Gate must close in the same turn (native focus sent). The phone got UI 1's key 66 press, so
+    // its release, and nothing else, goes out on channel 104 before native focus (#521).
     bool saw_native = false;
     bool saw_ping99 = false;
-    bool saw_stray_input = false;
+    unsigned input_messages = 0;
+    bool input_after_native = false;
     const auto drain_until = Clock::now() + 3s;
     while ((!saw_native || !saw_ping99) && Clock::now() < drain_until) {
         auto msg = phone.value()->recv_msg(3s);
         ASSERT_TRUE(msg);
-        if (msg.value().channel == 104) saw_stray_input = true;
+        if (msg.value().channel == 104) {
+            ++input_messages;
+            input_after_native = input_after_native || saw_native;
+            // Everything after the message id and timestamp is the key itself.
+            const auto up = proto::encode_input_report(aa::input::NormalizedKey{66, false}, 0);
+            ASSERT_TRUE(up);
+            const auto key = std::span{up.value()}.subspan(4);
+            const auto got = std::span{msg.value().payload};
+            ASSERT_GT(got.size(), key.size());
+            EXPECT_TRUE(std::ranges::equal(got.last(key.size()), key));
+        }
         if (msg.value().channel == 0 &&
             msg.value().payload == proto::encode(proto::PingResponse{99, {}}).value()) {
             saw_ping99 = true;
@@ -1222,7 +1235,8 @@ TEST(WirelessAudioRuntime, ManagedMidCheckpointVideoEofRetiresInputAndKeepsSessi
     }
     EXPECT_TRUE(saw_native);
     EXPECT_TRUE(saw_ping99);
-    EXPECT_FALSE(saw_stray_input);
+    EXPECT_EQ(input_messages, 1u);
+    EXPECT_FALSE(input_after_native);
 
     // Same AAP session and audio continue uninterrupted.
     ASSERT_TRUE(phone.value()->send_msg(100, av_data_msg(2'000'000'000ULL, pcm_50ms())));

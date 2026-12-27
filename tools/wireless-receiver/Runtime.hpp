@@ -117,8 +117,12 @@ struct Runtime final {
             if (visible && on_before_screen_gate_open_for_test) {
                 on_before_screen_gate_open_for_test();
             }
-            const auto input_dropped =
-                queued_input.set_gate(visible, bus.service().screen_open_token());
+            std::vector<ipc::InputEvent> releases;
+            const auto input_dropped = queued_input.set_gate(
+                visible, bus.service().screen_open_token(), !visible ? &releases : nullptr);
+            if (!visible && !releases.empty()) {
+                screen.defer_releases(std::move(releases));
+            }
             log_line_nonblocking(std::string{"{\"event\":\"screen_gate\",\"input_dropped\":"} +
                                  std::to_string(input_dropped) + "}");
         };
@@ -344,7 +348,12 @@ struct Runtime final {
             service_managed_screen_gate(recovery_session);
         } else if (recovery_session) {
             const auto set_input = [&](bool visible) {
-                const auto input_dropped = queued_input.set_visible(visible);
+                std::vector<ipc::InputEvent> releases;
+                const auto input_dropped =
+                    queued_input.set_visible(visible, !visible ? &releases : nullptr);
+                if (!visible && !releases.empty()) {
+                    screen.defer_releases(std::move(releases));
+                }
                 log_line_nonblocking(std::string{"{\"event\":\"screen_gate\",\"input_dropped\":"} +
                                      std::to_string(input_dropped) + "}");
             };
@@ -513,7 +522,14 @@ struct Runtime final {
             for (unsigned i = 0; input && (!managed_input || input_admitted) && i < 8; ++i) {
                 auto event = input->receive(core::Milliseconds{0});
                 if (!event) {
-                    if (event.error().code() != ErrorCode::timeout) close_input_endpoint();
+                    if (event.error().code() != ErrorCode::timeout) {
+                        if (managed_input) {
+                            queued_input.release_held_for_epoch(input_epoch);
+                        } else {
+                            queued_input.release_held();
+                        }
+                        close_input_endpoint();
+                    }
                     break;
                 }
                 if (receiver.active() &&
@@ -523,6 +539,8 @@ struct Runtime final {
                     } else {
                         queued_input.push(event.value());
                     }
+                } else {
+                    queued_input.count_drop();
                 }
             }
         } else {
@@ -539,6 +557,7 @@ struct Runtime final {
         baseline_pending_until_.reset();
         const bool managed = bus.service().resource_grants() != nullptr;
         queued_input.set_visible(!managed);
+        screen.clear_pending_releases();
         if (managed) {
             if (managed_video) managed_video->retire_active();
             close_input_endpoint();
@@ -755,7 +774,13 @@ struct Runtime final {
                 if (receiver.active() && live.consumer == owner &&
                     live.projection == ipc::ProjectionState::projecting) {
                     const auto sent = receiver.session()->submit_input(*event);
-                    if (!sent) { report("input forwarding", sent.error().code()); break; }
+                    if (!sent) {
+                        queued_input.count_drop();
+                        report("input forwarding", sent.error().code());
+                        break;
+                    }
+                } else {
+                    queued_input.count_drop();
                 }
             }
             // TcpTransport::poll_receive() is intentionally unsupported, so
@@ -801,7 +826,8 @@ struct Runtime final {
             }
             failed = true;
         }
-        log_line("{\"event\":\"stopping\"}");
+        log_line("{\"event\":\"stopping\",\"input_dropped\":" +
+                 std::to_string(queued_input.dropped()) + "}");
         if (const auto* writer = diagnostics::active_stdout_log.load();
             writer && writer->latched_error()) {
             failed = true;

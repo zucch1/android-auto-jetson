@@ -1361,6 +1361,13 @@ void expect_fresh_wired_bind_forwards(aa::ipc::InputServer& server,
     ASSERT_TRUE(event.has_value());
     ASSERT_TRUE(std::holds_alternative<KeyEvent>(*event));
     EXPECT_EQ(std::get<KeyEvent>(*event).keycode, keycode);
+    EXPECT_TRUE(std::get<KeyEvent>(*event).pressed);
+    // Closing the sender mid-press synthesizes a matching release.
+    const auto release = queue.pop();
+    ASSERT_TRUE(release.has_value());
+    ASSERT_TRUE(std::holds_alternative<KeyEvent>(*release));
+    EXPECT_EQ(std::get<KeyEvent>(*release).keycode, keycode);
+    EXPECT_FALSE(std::get<KeyEvent>(*release).pressed);
     EXPECT_FALSE(queue.pop().has_value());
 }
 
@@ -1469,5 +1476,636 @@ TEST(ScreenGateWired, MalformedFirstRecordClosesWithoutForwarding) {
     EXPECT_FALSE(queue.pop().has_value());
     ASSERT_NO_FATAL_FAILURE(
         expect_fresh_wired_bind_forwards(server.value(), queue, isock, kToken, 67));
+}
+
+TEST(ScreenGate, InputQueueKeepsFingerUpAfterMoveFloodAndCountsDrops) {
+    using aa::ipc::InputEvent;
+    using aa::ipc::TouchAction;
+    using aa::ipc::TouchEvent;
+
+    aa::tools::ScreenInputQueue queue;
+    const InputEvent down{TouchEvent{10, 20, TouchAction::down}};
+    queue.push(down);
+    ASSERT_EQ(queue.pop(), std::optional<InputEvent>{down});
+
+    // Forwarding stalls while 100 moves flood the 64-slot queue, then finger-up arrives.
+    for (std::uint32_t i = 1; i <= 100; ++i) {
+        queue.push(InputEvent{TouchEvent{10 + i, 20 + i, TouchAction::move}});
+    }
+    const InputEvent up{TouchEvent{110, 120, TouchAction::up}};
+    queue.push(up);
+
+    std::vector<InputEvent> drained;
+    while (auto ev = queue.pop()) {
+        drained.push_back(*ev);
+    }
+    ASSERT_EQ(drained.size(), 64u);
+    EXPECT_EQ(drained.back(), up);
+
+    // Remaining moves stay in strictly increasing arrival order and keep the latest position.
+    std::uint32_t prev_x = 0;
+    for (std::size_t i = 0; i + 1 < drained.size(); ++i) {
+        const auto* touch = std::get_if<TouchEvent>(&drained[i]);
+        ASSERT_NE(touch, nullptr);
+        EXPECT_EQ(touch->action, TouchAction::move);
+        EXPECT_GT(touch->x, prev_x);
+        prev_x = touch->x;
+    }
+    EXPECT_EQ(prev_x, 110u);
+
+    // 100 moves + 1 up pushed after down was popped; 64 drained => 37 drops counted.
+    EXPECT_EQ(queue.set_gate(false, 0), 37u);
+}
+
+TEST(ScreenGate, InputQueueKeepsKeyUpAfterMoveFloodAndPressOverflow) {
+    using aa::ipc::InputEvent;
+    using aa::ipc::KeyEvent;
+    using aa::ipc::TouchAction;
+    using aa::ipc::TouchEvent;
+
+    // Part A: key-down followed by a move flood and key-up.
+    {
+        aa::tools::ScreenInputQueue queue;
+        const InputEvent key_down{KeyEvent{23, true}};
+        const InputEvent key_up{KeyEvent{23, false}};
+        queue.push(key_down);
+        for (std::uint32_t i = 1; i <= 80; ++i) {
+            queue.push(InputEvent{TouchEvent{i, i, TouchAction::move}});
+        }
+        queue.push(key_up);
+
+        std::vector<InputEvent> drained;
+        while (auto ev = queue.pop()) {
+            drained.push_back(*ev);
+        }
+        ASSERT_EQ(drained.size(), 64u);
+        EXPECT_EQ(drained.front(), key_down);
+        EXPECT_EQ(drained.back(), key_up);
+        EXPECT_EQ(queue.set_gate(false, 0), 18u);
+    }
+
+    // Part B: 16 simultaneous key presses (bounded held set) + move flood + all 16 releases.
+    // Every accepted press must have its matching release delivered in order.
+    {
+        aa::tools::ScreenInputQueue queue;
+        constexpr int kKeys = 16;
+        for (int k = 0; k < kKeys; ++k) {
+            queue.push(InputEvent{KeyEvent{100 + k, true}});
+        }
+        for (std::uint32_t i = 1; i <= 60; ++i) {
+            queue.push(InputEvent{TouchEvent{i, i, TouchAction::move}});
+        }
+        for (int k = 0; k < kKeys; ++k) {
+            queue.push(InputEvent{KeyEvent{100 + k, false}});
+        }
+
+        std::vector<InputEvent> drained;
+        while (auto ev = queue.pop()) {
+            drained.push_back(*ev);
+        }
+        EXPECT_LE(drained.size(), 64u);
+
+        std::vector<std::int32_t> pressed_order;
+        std::vector<std::int32_t> released_order;
+        for (const auto& ev : drained) {
+            if (const auto* key = std::get_if<KeyEvent>(&ev)) {
+                if (key->pressed) {
+                    pressed_order.push_back(key->keycode);
+                } else {
+                    released_order.push_back(key->keycode);
+                }
+            }
+        }
+        ASSERT_EQ(pressed_order.size(), static_cast<std::size_t>(kKeys));
+        EXPECT_EQ(pressed_order, released_order);
+        EXPECT_EQ(queue.set_gate(false, 0),
+                  static_cast<std::uint64_t>(2 * kKeys + 60 - drained.size()));
+    }
+}
+
+TEST(ScreenGate, InputQueueUnreleasedKeysNeverBlockTapsOrRepeats) {
+    using aa::ipc::InputEvent;
+    using aa::ipc::KeyEvent;
+    using aa::ipc::TouchAction;
+    using aa::ipc::TouchEvent;
+
+    // 63 distinct key presses without releases, then 1,000 taps: all delivered.
+    {
+        aa::tools::ScreenInputQueue queue;
+        for (int k = 0; k < 63; ++k) {
+            const InputEvent press{KeyEvent{200 + k, true}};
+            queue.push(press);
+            if (k >= 16) {
+                const InputEvent evicted{KeyEvent{200 + k - 16, false}};
+                ASSERT_EQ(queue.pop(), std::optional<InputEvent>{evicted});
+            }
+            ASSERT_EQ(queue.pop(), std::optional<InputEvent>{press});
+        }
+        for (std::uint32_t t = 0; t < 1000; ++t) {
+            const InputEvent down{TouchEvent{t, t, TouchAction::down}};
+            const InputEvent up{TouchEvent{t, t, TouchAction::up}};
+            queue.push(down);
+            queue.push(up);
+            ASSERT_EQ(queue.pop(), std::optional<InputEvent>{down});
+            ASSERT_EQ(queue.pop(), std::optional<InputEvent>{up});
+        }
+        EXPECT_EQ(queue.dropped(), 0u);
+    }
+
+    // 100 repeats of one key: all delivered without leaking reservation slots.
+    {
+        aa::tools::ScreenInputQueue queue;
+        const InputEvent repeat{KeyEvent{42, true}};
+        for (int i = 0; i < 100; ++i) {
+            queue.push(repeat);
+            ASSERT_EQ(queue.pop(), std::optional<InputEvent>{repeat});
+        }
+        const InputEvent up{KeyEvent{42, false}};
+        queue.push(up);
+        ASSERT_EQ(queue.pop(), std::optional<InputEvent>{up});
+        EXPECT_EQ(queue.dropped(), 0u);
+    }
+
+    // Keys flooding the queue cannot consume touch's reserved slots.
+    {
+        aa::tools::ScreenInputQueue queue;
+        for (int k = 0; k < 64; ++k) {
+            queue.push(InputEvent{KeyEvent{300 + k, true}});
+        }
+        const InputEvent down{TouchEvent{10, 20, TouchAction::down}};
+        const InputEvent up{TouchEvent{10, 20, TouchAction::up}};
+        queue.push(down);
+        queue.push(up);
+
+        std::vector<InputEvent> drained;
+        while (auto ev = queue.pop()) {
+            drained.push_back(*ev);
+        }
+        ASSERT_GE(drained.size(), 2u);
+        EXPECT_LE(drained.size(), 64u);
+        EXPECT_EQ(drained[drained.size() - 2], down);
+        EXPECT_EQ(drained[drained.size() - 1], up);
+    }
+}
+
+TEST(ScreenGate, InputQueueDisconnectReleasesHeldTouchAndKeys) {
+    using aa::ipc::InputEvent;
+    using aa::ipc::KeyEvent;
+    using aa::ipc::TouchAction;
+    using aa::ipc::TouchEvent;
+
+    ShortSocketDir dir;
+    const aa::ipc::InputSocketPath isock{(dir.dir / "i.sock").string()};
+    auto server = aa::ipc::InputServer::listen(isock, {aa::ipc::current_uid()});
+    ASSERT_TRUE(server.has_value());
+    constexpr std::uint64_t kToken = 0xCAFEBABE11223344ULL;
+    aa::tools::ScreenInputQueue queue;
+    (void)queue.set_gate(true, kToken);
+
+    auto client = RawInputClient::connect(isock);
+    ASSERT_GE(client.fd, 0);
+    ASSERT_TRUE(client.send_bind(kToken));
+    std::array<std::uint8_t, aa::ipc::kInputRecordBytes> rec{};
+    aa::ipc::encode_input_record(rec, InputEvent{TouchEvent{12, 34, TouchAction::down}});
+    ASSERT_TRUE(client.send_bytes(rec.data(), rec.size()));
+    aa::ipc::encode_input_record(rec, InputEvent{TouchEvent{56, 78, TouchAction::move}});
+    ASSERT_TRUE(client.send_bytes(rec.data(), rec.size()));
+    ASSERT_TRUE(client.send_key(66, true));
+    // Disconnect mid-press without sending touch-up or key-up.
+    ::close(client.fd);
+    client.fd = -1;
+
+    std::atomic<bool> running{true};
+    std::atomic<bool> endpoint_live{false};
+    std::atomic<std::uint64_t> retired_epoch{0};
+    aa::tools::run_managed_wired_input_iteration(
+        server.value(), queue, running, endpoint_live, retired_epoch);
+
+    std::vector<InputEvent> drained;
+    while (auto ev = queue.pop()) {
+        drained.push_back(*ev);
+    }
+    const std::vector<InputEvent> expected{
+        InputEvent{TouchEvent{12, 34, TouchAction::down}},
+        InputEvent{TouchEvent{56, 78, TouchAction::move}},
+        InputEvent{KeyEvent{66, true}},
+        InputEvent{TouchEvent{56, 78, TouchAction::up}},
+        InputEvent{KeyEvent{66, false}},
+    };
+    EXPECT_EQ(drained, expected);
+}
+
+TEST(ScreenGate, InputQueueHideReturnsDeliveredReleasesBeforeNativeFocus) {
+    using aa::ipc::InputEvent;
+    using aa::ipc::KeyEvent;
+    using aa::ipc::TouchAction;
+    using aa::ipc::TouchEvent;
+
+    aa::tools::ScreenInputQueue queue;
+    const InputEvent down{TouchEvent{10, 20, TouchAction::down}};
+    const InputEvent move{TouchEvent{30, 40, TouchAction::move}};
+    const InputEvent key_down{KeyEvent{23, true}};
+    queue.push(down);
+    queue.push(move);
+    queue.push(key_down);
+    // Simulate all three already delivered to the phone.
+    ASSERT_EQ(queue.pop(), std::optional<InputEvent>{down});
+    ASSERT_EQ(queue.pop(), std::optional<InputEvent>{move});
+    ASSERT_EQ(queue.pop(), std::optional<InputEvent>{key_down});
+
+    // Finger-up is still queued when the screen hides.
+    queue.push(InputEvent{TouchEvent{30, 40, TouchAction::up}});
+
+    std::vector<InputEvent> releases;
+    EXPECT_EQ(queue.set_gate(false, 0, &releases), 1u);
+    const std::vector<InputEvent> expected{
+        InputEvent{TouchEvent{30, 40, TouchAction::up}},
+        InputEvent{KeyEvent{23, false}},
+    };
+    EXPECT_EQ(releases, expected);
+
+    // If a touch was already released before hide, no duplicate release is synthesized.
+    (void)queue.set_gate(true, 0);
+    queue.push(down);
+    queue.push(InputEvent{TouchEvent{10, 20, TouchAction::up}});
+    ASSERT_TRUE(queue.pop().has_value());
+    ASSERT_TRUE(queue.pop().has_value());
+    releases.clear();
+    (void)queue.set_gate(false, 0, &releases);
+    EXPECT_TRUE(releases.empty());
+}
+
+TEST(ScreenGate, InputQueueRefusedTouchDownDropsSubsequentMovesUntilUp) {
+    using aa::ipc::InputEvent;
+    using aa::ipc::TouchAction;
+    using aa::ipc::TouchEvent;
+
+    aa::tools::ScreenInputQueue queue;
+    // Fill all 64 slots with 32 completed taps (non-moves).
+    for (std::uint32_t i = 0; i < 32; ++i) {
+        queue.push(InputEvent{TouchEvent{i, i, TouchAction::down}});
+        queue.push(InputEvent{TouchEvent{i, i, TouchAction::up}});
+    }
+    EXPECT_EQ(queue.dropped(), 0u);
+
+    // Next touch-down is refused because all 64 slots hold non-moves.
+    queue.push(InputEvent{TouchEvent{100, 100, TouchAction::down}});
+    EXPECT_EQ(queue.dropped(), 1u);
+
+    // Even after the consumer drains space, moves belonging to the refused touch
+    // are dropped and counted until its matching up arrives.
+    for (int i = 0; i < 4; ++i) {
+        ASSERT_TRUE(queue.pop().has_value());
+    }
+    for (std::uint32_t i = 1; i <= 5; ++i) {
+        queue.push(InputEvent{TouchEvent{100 + i, 100 + i, TouchAction::move}});
+    }
+    queue.push(InputEvent{TouchEvent{106, 106, TouchAction::up}});
+    EXPECT_EQ(queue.dropped(), 7u);
+
+    // Drain remaining 60 old tap events.
+    for (int i = 0; i < 60; ++i) {
+        ASSERT_TRUE(queue.pop().has_value());
+    }
+    EXPECT_FALSE(queue.pop().has_value());
+
+    // A fresh touch sequence is accepted normally.
+    const InputEvent fresh_down{TouchEvent{1, 2, TouchAction::down}};
+    const InputEvent fresh_move{TouchEvent{3, 4, TouchAction::move}};
+    const InputEvent fresh_up{TouchEvent{5, 6, TouchAction::up}};
+    queue.push(fresh_down);
+    queue.push(fresh_move);
+    queue.push(fresh_up);
+    EXPECT_EQ(queue.pop(), std::optional<InputEvent>{fresh_down});
+    EXPECT_EQ(queue.pop(), std::optional<InputEvent>{fresh_move});
+    EXPECT_EQ(queue.pop(), std::optional<InputEvent>{fresh_up});
+    EXPECT_EQ(queue.dropped(), 7u);
+}
+
+TEST(ScreenGate, InputQueueSeventeenthHeldKeyEvictsOldestWithKeyUp) {
+    using aa::ipc::InputEvent;
+    using aa::ipc::KeyEvent;
+
+    aa::tools::ScreenInputQueue queue;
+    for (int k = 0; k < 16; ++k) {
+        const InputEvent press{KeyEvent{100 + k, true}};
+        queue.push(press);
+        ASSERT_EQ(queue.pop(), std::optional<InputEvent>{press});
+    }
+    const InputEvent seventeenth{KeyEvent{116, true}};
+    const InputEvent evicted_up{KeyEvent{100, false}};
+    queue.push(seventeenth);
+    EXPECT_EQ(queue.pop(), std::optional<InputEvent>{evicted_up});
+    EXPECT_EQ(queue.pop(), std::optional<InputEvent>{seventeenth});
+    EXPECT_FALSE(queue.pop().has_value());
+    EXPECT_EQ(queue.dropped(), 0u);
+}
+
+TEST(ScreenGate, InputQueueResetLinkAndCountDropPreserveGateAndCount) {
+    using aa::ipc::InputEvent;
+    using aa::ipc::KeyEvent;
+    using aa::ipc::TouchAction;
+    using aa::ipc::TouchEvent;
+
+    aa::tools::ScreenInputQueue queue;
+    constexpr std::uint64_t kToken = 0x123456789ABCDEF0ULL;
+    (void)queue.set_gate(true, kToken);
+    const auto before = queue.snapshot();
+
+    queue.push_for_epoch(InputEvent{TouchEvent{10, 20, TouchAction::down}}, before.epoch);
+    ASSERT_TRUE(queue.pop().has_value());
+    queue.push_for_epoch(InputEvent{TouchEvent{30, 40, TouchAction::move}}, before.epoch);
+    queue.push_for_epoch(InputEvent{KeyEvent{23, true}}, before.epoch);
+
+    queue.reset_link();
+    EXPECT_EQ(queue.snapshot(), before);
+    EXPECT_FALSE(queue.pop().has_value());
+    EXPECT_EQ(queue.dropped(), 2u);
+
+    std::vector<InputEvent> releases;
+    EXPECT_EQ(queue.set_gate(false, 0, &releases), 2u);
+    EXPECT_TRUE(releases.empty());
+
+    queue.count_drop();
+    queue.count_drop();
+    EXPECT_EQ(queue.dropped(), 4u);
+}
+
+TEST(ScreenGate, InputQueueResetLinkDropsTheRestOfAGestureTheNewLinkNeverSaw) {
+    using aa::ipc::InputEvent;
+    using aa::ipc::KeyEvent;
+    using aa::ipc::TouchAction;
+    using aa::ipc::TouchEvent;
+
+    aa::tools::ScreenInputQueue queue;
+    queue.push(TouchEvent{10, 20, TouchAction::down});
+    queue.push(KeyEvent{23, true});
+    ASSERT_TRUE(queue.pop().has_value());
+    ASSERT_TRUE(queue.pop().has_value());
+    queue.reset_link();
+
+    queue.push(TouchEvent{11, 21, TouchAction::move});
+    queue.push(TouchEvent{12, 22, TouchAction::up});
+    queue.push(KeyEvent{23, false});
+    EXPECT_FALSE(queue.pop().has_value());
+    EXPECT_EQ(queue.dropped(), 3u);
+
+    const InputEvent down{TouchEvent{1, 2, TouchAction::down}};
+    const InputEvent key{KeyEvent{23, true}};
+    queue.push(down);
+    queue.push(key);
+    EXPECT_EQ(queue.pop(), std::optional<InputEvent>{down});
+    EXPECT_EQ(queue.pop(), std::optional<InputEvent>{key});
+}
+
+TEST(ScreenGate, HideWithReentrantSendReleasesFingerAndKeyBeforeNativeFocus) {
+    using aa::ipc::InputEvent;
+    using aa::ipc::KeyEvent;
+    using aa::ipc::TouchAction;
+    using aa::ipc::TouchEvent;
+
+    aa::session::test::MapTrustStore trust;
+    const aa::trust::PhoneIdentity phone{"reentrant-hide-release"};
+    trust.set(phone, aa::trust::Decision::approved);
+    aa::session::test::ManualClock clock;
+    wiredtest::CaptureSink capture;
+    aa::diagnostics::Diagnostics diagnostics{capture};
+    wiredtest::ScriptedTransport transport;
+    VideoOutlet outlet{[](const std::string&) {}};
+    aa::app::WiredSessionConfig config;
+    config.lifecycle.link = aa::session::LinkKind::wireless;
+    config.input_enabled = true;
+    config.input = aa::input::CapabilityDescriptor::bench_defaults();
+    aa::app::WiredSession session{{trust, clock, diagnostics}, config};
+    ASSERT_TRUE(session.configure(wiredtest::golden_services()));
+    ASSERT_TRUE(session.register_av_sink(p::ChannelRole::video, outlet));
+    session.attach_transport(&transport);
+    auto owned = std::make_unique<wiredtest::FakeHandshakeCipher>();
+    auto* cipher = owned.get();
+    session.attach_cipher(std::move(owned));
+    ASSERT_TRUE(session.apply(aa::session::Event::start_discovery));
+    ASSERT_TRUE(session.phone_discovered(phone));
+    ASSERT_TRUE(session.apply(aa::session::Event::transport_ready));
+    wiredtest::walk_auth(session, transport);
+    ASSERT_TRUE(session.authenticated());
+    ASSERT_TRUE(session.announce_services());
+
+    const auto receive = [&](std::uint8_t channel, std::vector<std::byte> payload) {
+        auto frames = tr::encode_message({channel, tr::MessageKind::specific, std::move(payload)},
+                                         tr::Encryption::encrypted, cipher);
+        ASSERT_TRUE(frames);
+        for (auto& frame : frames.value()) transport.push_inbound(std::move(frame));
+        ASSERT_TRUE(session.poll_transport());
+    };
+
+    aa::tools::ScreenGate gate{true};
+    aa::tools::ScreenInputQueue queue;
+    const auto set_input = [&](bool visible) {
+        std::vector<InputEvent> releases;
+        (void)queue.set_visible(visible, !visible ? &releases : nullptr);
+        if (!visible && !releases.empty()) {
+            gate.defer_releases(std::move(releases));
+        }
+    };
+    ASSERT_TRUE(gate.service(1, session, outlet, set_input));
+    ASSERT_NO_FATAL_FAILURE(receive(99, p::encode(p::AvSinkSetup{p::AvSinkCodec::h264}).value()));
+    ASSERT_NO_FATAL_FAILURE(receive(99, p::encode(p::AvSinkStart{-7, 0}).value()));
+    ASSERT_TRUE(session.apply(aa::session::Event::negotiation_succeeded));
+    auto pair = videotest::make_pair({});
+    ASSERT_TRUE(pair.has_value());
+    outlet.install(std::move(pair.value().producer));
+    ASSERT_TRUE(gate.service(2, session, outlet, set_input));
+    ASSERT_TRUE(gate.visible());
+
+    // Deliver both a touch-down and a key-down to the phone.
+    const InputEvent down{TouchEvent{100, 120, TouchAction::down}};
+    const InputEvent key_down{KeyEvent{66, true}};
+    queue.push(down);
+    queue.push(key_down);
+    ASSERT_TRUE(session.submit_input(*queue.pop()));
+    ASSERT_TRUE(session.submit_input(*queue.pop()));
+    const auto sends_before = session.input_sends();
+    const auto frames_before = transport.sent_count();
+
+    // Simulate TcpIo::wait running ScreenGate::service inside every write.
+    unsigned reentries = 0;
+    transport.on_send = [&]() -> aa::core::Result<void> {
+        ++reentries;
+        return gate.service(3, session, outlet, set_input);
+    };
+    ASSERT_TRUE(gate.service(3, session, outlet, set_input));
+    transport.on_send = {};
+
+    EXPECT_GT(reentries, 0u);
+    EXPECT_TRUE(gate.closed_at(3));
+    EXPECT_EQ(session.input_sends(), sends_before + 2u);
+    EXPECT_EQ(transport.sent_count(), frames_before + 3u);
+    // Final frame on the wire must be video native focus (channel 99), after input (channel 104).
+    EXPECT_EQ(transport.last_sent()[0], static_cast<std::byte>(99));
+}
+
+TEST(ScreenGate, HideDuringFingerDownSendDeliversTouchUpBeforeNativeFocus) {
+    using aa::ipc::InputEvent;
+    using aa::ipc::TouchAction;
+    using aa::ipc::TouchEvent;
+
+    aa::session::test::MapTrustStore trust;
+    const aa::trust::PhoneIdentity phone{"hide-during-down-send"};
+    trust.set(phone, aa::trust::Decision::approved);
+    aa::session::test::ManualClock clock;
+    wiredtest::CaptureSink capture;
+    aa::diagnostics::Diagnostics diagnostics{capture};
+    wiredtest::ScriptedTransport transport;
+    VideoOutlet outlet{[](const std::string&) {}};
+    aa::app::WiredSessionConfig config;
+    config.lifecycle.link = aa::session::LinkKind::wireless;
+    config.input_enabled = true;
+    config.input = aa::input::CapabilityDescriptor::bench_defaults();
+    aa::app::WiredSession session{{trust, clock, diagnostics}, config};
+    ASSERT_TRUE(session.configure(wiredtest::golden_services()));
+    ASSERT_TRUE(session.register_av_sink(p::ChannelRole::video, outlet));
+    session.attach_transport(&transport);
+    auto owned = std::make_unique<wiredtest::FakeHandshakeCipher>();
+    auto* cipher = owned.get();
+    session.attach_cipher(std::move(owned));
+    ASSERT_TRUE(session.apply(aa::session::Event::start_discovery));
+    ASSERT_TRUE(session.phone_discovered(phone));
+    ASSERT_TRUE(session.apply(aa::session::Event::transport_ready));
+    wiredtest::walk_auth(session, transport);
+    ASSERT_TRUE(session.authenticated());
+    ASSERT_TRUE(session.announce_services());
+
+    const auto receive = [&](std::uint8_t channel, std::vector<std::byte> payload) {
+        auto frames = tr::encode_message({channel, tr::MessageKind::specific, std::move(payload)},
+                                         tr::Encryption::encrypted, cipher);
+        ASSERT_TRUE(frames);
+        for (auto& frame : frames.value()) transport.push_inbound(std::move(frame));
+        ASSERT_TRUE(session.poll_transport());
+    };
+
+    aa::tools::ScreenGate gate{true};
+    aa::tools::ScreenInputQueue queue;
+    const auto set_input = [&](bool visible) {
+        std::vector<InputEvent> releases;
+        (void)queue.set_visible(visible, !visible ? &releases : nullptr);
+        if (!visible && !releases.empty()) {
+            gate.defer_releases(std::move(releases));
+        }
+    };
+    ASSERT_TRUE(gate.service(1, session, outlet, set_input));
+    ASSERT_NO_FATAL_FAILURE(receive(99, p::encode(p::AvSinkSetup{p::AvSinkCodec::h264}).value()));
+    ASSERT_NO_FATAL_FAILURE(receive(99, p::encode(p::AvSinkStart{-7, 0}).value()));
+    ASSERT_TRUE(session.apply(aa::session::Event::negotiation_succeeded));
+    auto pair = videotest::make_pair({});
+    ASSERT_TRUE(pair.has_value());
+    outlet.install(std::move(pair.value().producer));
+    ASSERT_TRUE(gate.service(2, session, outlet, set_input));
+    ASSERT_TRUE(gate.visible());
+
+    const InputEvent down{TouchEvent{100, 120, TouchAction::down}};
+    queue.push(down);
+    const auto popped = queue.pop();
+    ASSERT_TRUE(popped.has_value());
+
+    // Hide arrives inside the finger-down write itself.
+    bool hid_during_send = false;
+    transport.on_send = [&]() -> aa::core::Result<void> {
+        if (!hid_during_send) {
+            hid_during_send = true;
+            return gate.service(3, session, outlet, set_input);
+        }
+        return {};
+    };
+    ASSERT_TRUE(session.submit_input(*popped));
+    transport.on_send = {};
+    ASSERT_TRUE(hid_during_send);
+    EXPECT_FALSE(gate.visible());
+    EXPECT_FALSE(gate.closed_at(3));
+
+    const auto sends_after_down = session.input_sends();
+    const auto frames_after_down = transport.sent_count();
+    ASSERT_TRUE(gate.service(3, session, outlet, set_input));
+    EXPECT_TRUE(gate.closed_at(3));
+    EXPECT_EQ(session.input_sends(), sends_after_down + 1u);
+    EXPECT_EQ(transport.sent_count(), frames_after_down + 2u);
+    EXPECT_EQ(transport.last_sent()[0], static_cast<std::byte>(99));
+}
+
+TEST(ScreenGate, InputQueueMultiTouchPreservesAllAcceptedReleasesInOrder) {
+    using aa::ipc::InputEvent;
+    using aa::ipc::KeyEvent;
+    using aa::ipc::TouchAction;
+    using aa::ipc::TouchEvent;
+
+    aa::tools::ScreenInputQueue queue;
+    const InputEvent down1{TouchEvent{10, 10, TouchAction::down}};
+    const InputEvent down2{TouchEvent{20, 20, TouchAction::down}};
+    const InputEvent key_down{KeyEvent{66, true}};
+    queue.push(down1);
+    // Simulate first touch-down already sent to phone before stall.
+    ASSERT_EQ(queue.pop(), std::optional<InputEvent>{down1});
+    queue.push(down2);
+    queue.push(key_down);
+
+    for (std::uint32_t i = 1; i <= 80; ++i) {
+        queue.push(InputEvent{TouchEvent{30 + i, 40 + i, TouchAction::move}});
+    }
+    const InputEvent key_up{KeyEvent{66, false}};
+    const InputEvent up1{TouchEvent{110, 120, TouchAction::up}};
+    const InputEvent up2{TouchEvent{210, 220, TouchAction::up}};
+    queue.push(key_up);
+    queue.push(up1);
+    queue.push(up2);
+
+    std::vector<InputEvent> drained;
+    while (auto ev = queue.pop()) {
+        drained.push_back(*ev);
+    }
+    ASSERT_EQ(drained.size(), 64u);
+    EXPECT_EQ(drained[0], down2);
+    EXPECT_EQ(drained[1], key_down);
+    EXPECT_EQ(drained[drained.size() - 3], key_up);
+    EXPECT_EQ(drained[drained.size() - 2], up1);
+    EXPECT_EQ(drained[drained.size() - 1], up2);
+
+    // 85 events pushed after down1 popped, 64 drained => 21 drops counted.
+    EXPECT_EQ(queue.set_gate(false, 0), 21u);
+}
+
+TEST(ScreenGate, InputQueueScreenSwitchAwayWhileFullCountsAllDropsAndResetsState) {
+    using aa::ipc::InputEvent;
+    using aa::ipc::TouchAction;
+    using aa::ipc::TouchEvent;
+
+    aa::tools::ScreenInputQueue queue;
+    constexpr std::uint64_t kToken1 = 0x1111222233334444ULL;
+    constexpr std::uint64_t kToken2 = 0x5555666677778888ULL;
+    ASSERT_EQ(queue.set_gate(true, kToken1), 0u);
+    const auto epoch1 = queue.snapshot().epoch;
+
+    queue.push_for_epoch(InputEvent{TouchEvent{5, 5, TouchAction::down}}, epoch1);
+    for (std::uint32_t i = 1; i <= 80; ++i) {
+        queue.push_for_epoch(InputEvent{TouchEvent{5 + i, 5 + i, TouchAction::move}}, epoch1);
+    }
+
+    // Screen switches away while queue holds 64 events and 17 moves already overflowed.
+    const auto dropped_on_hide = queue.set_gate(false, 0);
+    EXPECT_EQ(dropped_on_hide, 81u);
+    EXPECT_FALSE(queue.pop().has_value());
+
+    // Late release from the old epoch after switch-away is rejected and counted.
+    queue.push_for_epoch(InputEvent{TouchEvent{85, 85, TouchAction::up}}, epoch1);
+    const auto dropped_on_show = queue.set_gate(true, kToken2);
+    EXPECT_EQ(dropped_on_show, 82u);
+
+    // Fresh open period starts clean with full capacity and no stale press state.
+    const auto epoch2 = queue.snapshot().epoch;
+    const InputEvent fresh_down{TouchEvent{1, 2, TouchAction::down}};
+    const InputEvent fresh_up{TouchEvent{3, 4, TouchAction::up}};
+    queue.push_for_epoch(fresh_down, epoch2);
+    queue.push_for_epoch(fresh_up, epoch2);
+    EXPECT_EQ(queue.pop(), std::optional<InputEvent>{fresh_down});
+    EXPECT_EQ(queue.pop(), std::optional<InputEvent>{fresh_up});
+    EXPECT_FALSE(queue.pop().has_value());
 }
 } // namespace
