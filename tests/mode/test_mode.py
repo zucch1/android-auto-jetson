@@ -1,10 +1,15 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """A disposable installation, with no access to a service manager or phone."""
+import contextlib
 import ctypes
 import hashlib
+import io
+import json
 import os
 from pathlib import Path
+import re
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -13,12 +18,15 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from tools.mode import mode as m
+from tools.mode import retire
 
 PROBE = sys.argv.pop(1)
 NAME = "org.example.Infotainment"
 
 
-class Mode(unittest.TestCase):
+class Installation(unittest.TestCase):
+    """A provisioned installation after its reboot, with stand-ins for the three proofs."""
+
     def setUp(self):
         self.addCleanup(os.umask, os.umask(0o022))
         tmp = tempfile.TemporaryDirectory()
@@ -41,6 +49,9 @@ class Mode(unittest.TestCase):
         self.assertEqual(self.admit(), 0)
         m.provision(m.TEST)
         self.boot.write_text("b" * 36 + "\n")
+        self.stand_ins()
+
+    def stand_ins(self):
         for owner, fields in m.PROOFS.items():
             self.hook(owner, f'echo "$1 {owner} {fields}"')
 
@@ -55,6 +66,8 @@ class Mode(unittest.TestCase):
     def manage(self):
         m.switch(m.TEST, "managed", NAME)
 
+
+class Mode(Installation):
     def test_standalone_and_round_trip(self):
         self.assertEqual(self.admit(), 0)
         self.assertEqual(self.admit(True), 2)
@@ -172,6 +185,7 @@ class Mode(unittest.TestCase):
             for path, _ in m.overrides():
                 self.assertEqual(path.parent.stat().st_mode & 0o777, 0o755)
                 self.assertEqual(path.stat().st_mode & 0o777, 0o644)
+        self.stand_ins()
         self.boot.write_text("c" * 36 + "\n")
         self.manage()
 
@@ -257,6 +271,292 @@ class Mode(unittest.TestCase):
         self.assertEqual(self.admit(), 2)
         with self.assertRaises(ValueError):
             m.current()
+
+
+NONCE = "5" * 64
+UPLINK = "11111111-2222-3333-4444-555555555555\n"
+PHONE = "AA:BB:CC:DD:EE:01"
+NM_OWNER, BLUEZ_OWNER = (f"busctl.GetNameOwner.{name}" for name in (retire.NM, retire.BLUEZ))
+FAKE = """#!/bin/sh
+name=${0##*/}
+case $name in
+busctl) key=$name.$7${9:+.$9} ;;
+nmcli) key=$name$6 ;;
+setpriv) shift 3; exec "$@" ;;
+pw-dump) key=$name; [ "$XDG_RUNTIME_DIR" = "/run/user/%d" ] || exit 1 ;;
+*) key=$name ;;
+esac
+cat "%s/$key" || exit
+if [ -f "%s/then.$key" ]; then . "%s/then.$key"; fi
+"""
+
+
+def bus(kind, value):
+    return json.dumps({"type": kind, "data": [value]})
+
+
+def adapter(*uuids):
+    """BlueZ with one adapter and a phone, which always lists the Android Auto service itself."""
+    return bus("a{oa{sa{sv}}}", {
+        "/org/bluez": {"org.bluez.ProfileManager1": {}},
+        "/org/bluez/hci0": {"org.bluez.Adapter1": {"UUIDs": {"type": "as", "data": list(uuids)}}},
+        "/org/bluez/hci0/dev_X": {"org.bluez.Device1": {"Address": {"type": "s", "data": PHONE},
+                                                        "UUIDs": {"type": "as", "data": [retire.AA_PROFILE]}}}})
+
+
+def sound(*nodes):
+    return json.dumps([{"id": 0, "type": "PipeWire:Interface:Core", "info": {"props": {}}},
+                       {"id": 1, "type": "PipeWire:Interface:Module", "info": None},
+                       *({"id": 9, "type": "PipeWire:Interface:" + kind, "info": {"props": properties}}
+                         for kind, properties in nodes)])
+
+
+def tables(*names):
+    return json.dumps({"nftables": [{"metainfo": {"json_schema_version": 1}},
+                                    *({"table": {"family": "inet", "name": name}} for name in names)]})
+
+
+class Proofs(Installation):
+    """retire-helper and retire-receiver against a machine made of files and fake tools."""
+
+    def setUp(self):
+        super().setUp()
+        self.answers = m.ROOT / "answers"
+        tools = m.ROOT / "fake-bin"
+        for directory in (self.answers, tools):
+            directory.mkdir()
+        for name in ("busctl", "nmcli", "iw", "nft", "setpriv", "pw-dump"):
+            (tools / name).write_text(FAKE % (os.getuid(), self.answers, self.answers, self.answers))
+            (tools / name).chmod(0o755)
+        self.enterContext(patch.multiple(retire, ROOT=m.ROOT, PATH=f"{tools}:/usr/bin:/bin"))
+        self.quiet()
+
+    def put(self, path, value):
+        path = m.ROOT / path
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(value)
+
+    def quiet(self):
+        """Everything Android Auto held is gone. The Wi-Fi uplink, hands-free and other sound stay."""
+        for name in (retire.NM, retire.BLUEZ):
+            self.answer(f"busctl.NameHasOwner.{name}", bus("b", True))
+        self.answer(NM_OWNER, bus("s", ":1.5"))
+        self.answer(BLUEZ_OWNER, bus("s", ":1.6"))
+        self.answer(f"busctl.NameHasOwner.{retire.HELPER}", bus("b", False))
+        self.answer("busctl.GetManagedObjects", adapter("0000111e-0000-1000-8000-00805f9b34fb"))
+        self.answer("nmcli", UPLINK)
+        self.answer("nmcli--active", UPLINK)
+        self.answer("iw", "phy#0\n\tInterface wlan0\n\t\tifindex 3\n\t\ttype managed\n")
+        self.answer("nft", tables("filter"))
+        self.answer("pw-dump", sound(("Node", {"media.class": "Audio/Sink", "node.name": "speakers"}),
+                                     ("Client", {"application.process.binary": "pipewire-pulse"}),
+                                     ("Node", {"media.class": "Stream/Output/Audio", "application.name": "Music"})))
+        for then in self.answers.glob("then.*"):
+            then.unlink()
+        self.put("etc/android-auto-receiver/ap.conf", "v1 wlan0 US jurisdiction-confirmed 5277\n")
+        self.put("etc/android-auto-receiver/session.uid", f"{os.getuid()}\n")
+        self.put("proc/net/protocols", "protocol  size sockets\nRFCOMM     824      2\nTCP       2432      9\n")
+        self.put("sys/kernel/debug/bluetooth/rfcomm", f"AA:BB:CC:DD:EE:FF {PHONE} 1 7\n")
+        self.put("sys/bus/usb/devices/1-1/idVendor", "04e8\n")
+        self.put("sys/bus/usb/devices/1-1/idProduct", "6860\n")
+        (m.ROOT / "sys/bus/usb/devices/1-1:1.0").mkdir(exist_ok=True)
+        for name in ("tcp", "tcp6"):  # listening on 22, and a finished connection on 5277
+            self.put(f"proc/net/{name}", "  sl  local_address rem_address   st\n   0: 00000000:0016 00000000:0000 0A 0\n"
+                                         "   1: 0100007F:149D 0100007F:C001 06 0\n")
+        self.put("proc/net/unix", "Num       RefCount Protocol Flags    Type St Inode Path\n"
+                                  "0: 00000003 00000000 00000000 0001 03 46231\n"
+                                  "0: 00000002 00000000 00010000 0001 01 100 /run/user/1000/bus\n")
+        (m.ROOT / "var/lib/aa-system-helper").mkdir(parents=True, exist_ok=True)
+        (m.ROOT / "var/lib/aa-system-helper/ap.credentials.new").unlink(missing_ok=True)
+
+    def answer(self, key, value):
+        self.put(self.answers / key, value)
+
+    def silent(self, key):
+        (self.answers / key).unlink()
+
+    def run_program(self, name, *args):
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            status = retire.main(name, *args)
+        self.assertNotIn(PHONE, out.getvalue() + err.getvalue())
+        return status, out.getvalue(), err.getvalue()
+
+    @contextlib.contextmanager
+    def switching(self):
+        with m.lease(True):
+            m.publish(self.state, "switching\n")
+            yield
+
+    def faults(self):
+        """(program, claim, part of the reason, what is wrong with the machine)"""
+        ap, port = retire.AP_UUID + "\n", "0100007F:149D 0100007F:C001"
+        profile, rfcomm = retire.AA_PROFILE.upper(), "sys/kernel/debug/bluetooth/rfcomm"
+        unix = "Num RefCount Protocol Flags Type St Inode Path\n0: 2 0 10000 5 01 7 /run/user/1000/android-auto-receiver/"
+        restarted = "echo '{\"data\": [\":1.9\"]}' > \"%s\"\n"
+
+        def silent(key):
+            return lambda: self.silent(key)
+
+        def answer(key, value):
+            return lambda: self.answer(key, value)
+
+        def put(path, value):
+            return lambda: self.put(path, value)
+
+        def stream(kind, **properties):
+            return answer("pw-dump", sound((kind, {key.replace("_", "."): value for key, value in properties.items()})))
+        yield from (("helper", *fault) for fault in (
+            ("ap-inactive", "still up, starting or stopping", answer("nmcli--active", UPLINK + ap)),
+            ("ap-inactive", "still in hotspot mode", answer("iw", "\tInterface wlan0\n\t\ttype AP\n")),
+            ("ap-inactive", "interface is missing", answer("iw", "\tInterface wlan1\n\t\ttype managed\n")),
+            ("ap-inactive", "interface is missing", answer("iw", "\tInterface wlan0\n")),
+            ("ap-inactive", "iw failed", silent("iw")),
+            ("ap-inactive", "could not be read", answer("nmcli--active", "Error\n")),
+            ("ap-inactive", "is not running", answer(f"busctl.NameHasOwner.{retire.NM}", bus("b", False))),
+            ("ap-inactive", "restarted", answer("then.nmcli--active", restarted % (self.answers / NM_OWNER))),
+            ("ap-inactive", "not a confirmed", put("etc/android-auto-receiver/ap.conf", "v1 wlan0 US no 5277\n")),
+            ("credentials-closed", "helper is still running", answer(f"busctl.NameHasOwner.{retire.HELPER}", bus("b", True))),
+            ("credentials-closed", "unknown answer", answer(f"busctl.NameHasOwner.{retire.HELPER}", bus("s", "no"))),
+            ("credentials-closed", "keeps the hotspot connection", answer("nmcli", ap + UPLINK)),
+            ("credentials-closed", "interrupted", put("var/lib/aa-system-helper/ap.credentials.new", "")),
+            ("firewall-removed", "still there", answer("nft", tables("filter", retire.AP_TABLE))),
+            ("firewall-removed", "nft failed", silent("nft")),
+            ("firewall-removed", "could not be read", answer("nft", '{"nftables": []}')),
+            ("firewall-removed", "could not be read", answer("nft", "")),
+            ("bootstrap-closed", "still open", put(rfcomm, f"AA:BB:CC:DD:EE:FF {PHONE} 1 8\n")),
+            ("bootstrap-closed", "could not be read", put(rfcomm, "something else\n")),
+            ("bootstrap-closed", "could not be read", lambda: (m.ROOT / rfcomm).unlink()),
+            ("bootstrap-closed", "unknown layout", put("proc/net/protocols", "\n")),
+            ("profile-absent", "still offers", answer("busctl.GetManagedObjects", adapter(profile))),
+            ("profile-absent", "no Bluetooth adapter", answer("busctl.GetManagedObjects", bus("a", {}))),
+            ("profile-absent", "is not running", answer(f"busctl.NameHasOwner.{retire.BLUEZ}", bus("b", False))),
+            ("profile-absent", "restarted", answer("then.busctl.GetManagedObjects", restarted % (self.answers / BLUEZ_OWNER))),
+        ))
+        yield from (("receiver", *fault) for fault in (
+            ("streams-closed", "still connected", stream("Node", media_class="Stream/Output/Audio",
+                                                         application_process_binary="aa-wired-receiver")),
+            ("streams-closed", "still connected", stream("Client", application_name="aa-wireless-receiver")),
+            ("streams-closed", "does not say whose", stream("Node", media_class="Stream/Output/Audio")),
+            ("streams-closed", "PipeWire's state", answer("pw-dump", "[]")),
+            ("streams-closed", "pw-dump failed", silent("pw-dump")),
+            ("focus-retired", "unplug it", lambda: (self.put("sys/bus/usb/devices/1-1/idVendor", "18d1\n"),
+                                                    self.put("sys/bus/usb/devices/1-1/idProduct", "2d01\n"))),
+            ("focus-retired", "projection port", put("proc/net/tcp", f"  sl  local\n   0: {port} 01 0\n")),
+            ("focus-retired", "projection port", put("proc/net/tcp6", f"  sl  local\n   0: {'0' * 32}:149D {'0' * 32}:0000 0A 0\n")),
+            ("focus-retired", "projection port", put("proc/net/tcp", f"  sl  local\n   0: {port} 04 0\n")),
+            ("focus-retired", "unknown layout", put("proc/net/tcp", "other\n")),
+            ("video-input-retired", "still open", put("proc/net/unix", unix + "video.sock\n")),
+            ("video-input-retired", "still open", put("proc/net/unix", unix + "input.sock\n")),
+            ("video-input-retired", "unknown layout", put("proc/net/unix", "other\n")),
+        ))
+
+    def test_the_helper_line_is_the_one_a_switch_accepts(self):
+        for target in ("managed", "standalone"):
+            with self.switching():
+                self.assertEqual(self.run_program("retire-helper", NONCE, target),
+                                 (0, f"{NONCE} helper {m.PROOFS['helper']}\n", ""))
+        self.assertEqual(" ".join(retire.CLAIMS["receiver"]), m.PROOFS["receiver"])
+
+    def test_each_claim_fails_alone_and_recovers(self):
+        for role, claim, reason, spoil in self.faults():
+            with self.subTest(claim=claim, reason=reason), self.switching():
+                spoil()
+                for target in ("managed", "standalone"):
+                    if "restarted" in reason:
+                        self.answer(NM_OWNER, bus("s", ":1.5"))
+                        self.answer(BLUEZ_OWNER, bus("s", ":1.6"))
+                    status, out, err = self.run_program("retire-" + role, NONCE, target)
+                    self.assertEqual((status, out, err.count("\n")), (1, "", 1))
+                    self.assertTrue(err.startswith(f"retire-{role}: {claim}: "), err)
+                    self.assertIn(reason, err)
+                self.quiet()
+                self.assertEqual(self.run_program("retire-helper", NONCE, "managed")[0], 0)
+
+    def test_the_receiver_is_never_proven_without_its_record(self):
+        with self.switching():
+            status, out, err = self.run_program("retire-receiver", NONCE, "standalone")
+        self.assertEqual((status, out), (1, ""))
+        self.assertIn("audio-accounted: the receiver leaves no record", err)
+        status, out, _ = self.run_program("retire-receiver", "--check")
+        self.assertEqual(status, 1)
+        self.assertEqual([line.split(":")[1].strip() for line in out.splitlines()],
+                         ["clear", "not clear", "clear", "not clear"])
+
+    def test_a_kernel_without_rfcomm_has_no_bootstrap(self):
+        (m.ROOT / "sys/kernel/debug/bluetooth/rfcomm").unlink()
+        self.put("proc/net/protocols", "protocol  size sockets\nTCP       2432      9\n")
+        with self.switching():
+            self.assertEqual(self.run_program("retire-helper", NONCE, "managed")[0], 0)
+
+    def test_no_proof_outside_a_switch(self):
+        def refused(reason, *args):
+            status, out, err = self.run_program("retire-helper", *args)
+            self.assertEqual((status, out), (1, ""))
+            self.assertIn(reason, err)
+        refused("no mode switch", NONCE, "managed")
+        with m.lease(True):
+            refused("no mode switch", NONCE, "managed")
+            self.assertIn("no mode switch", self.run_program("retire.py", NONCE, "managed", "receiver")[2])
+        with self.switching():
+            for args in ((), (NONCE,), ("short", "managed"), (NONCE, "sideways"), (NONCE, "managed", "more")):
+                refused("wrong arguments", *args)
+        refused("nobody holds", NONCE, "managed")  # `switching`, but the switch has ended
+        with m.lease(False):  # what a running Android Auto program holds
+            refused("nobody holds", NONCE, "managed")
+
+    def test_check_reports_every_claim_and_is_never_a_proof(self):
+        for name, args in (("retire-helper", ("--check",)), ("retire.py", ("--check", "helper"))):
+            status, out, _ = self.run_program(name, *args)
+            self.assertEqual((status, out), (0, "".join(f"{claim}: clear\n" for claim in retire.CLAIMS["helper"])))
+        self.answer("nft", tables(retire.AP_TABLE))
+        status, out, _ = self.run_program("retire-helper", "--check")
+        self.assertEqual((status, out.count(": clear"), out.count(": not clear")), (1, 4, 1))
+
+    def test_a_silent_tool_ends_in_time(self):
+        (m.ROOT / "fake-bin/iw").write_text("#!/bin/sh\nexec sleep 20\n")
+        with patch.object(retire, "BUDGET", 1.0), self.switching():
+            status, out, err = self.run_program("retire-helper", NONCE, "managed")
+        self.assertEqual((status, out), (1, ""))
+        self.assertIn("failed or did not answer", err)
+
+    def test_a_switch_with_the_real_program_stops_and_can_be_rerun(self):
+        # The provisioned copy would read this host, so its source runs here against the fake machine.
+        root = Path(__file__).resolve().parents[2]
+        code = (f"import sys, pathlib; sys.path.insert(0, {str(root)!r}); from tools.mode import retire; "
+                f"retire.ROOT = pathlib.Path({str(m.ROOT)!r}); retire.PATH = {retire.PATH!r}; "
+                "sys.exit(retire.main('retire-helper', *sys.argv[1:]))")
+        self.hook("helper", f"exec '{sys.executable}' -B -c \"{code}\" \"$@\"")
+        back = (("managed", self.manage), ("standalone", lambda: m.switch(m.TEST, "standalone")))
+        for target, switch in back:
+            self.answer("nft", tables(retire.AP_TABLE))
+            with self.assertRaises(subprocess.CalledProcessError):
+                switch()
+            self.assertEqual(m.current(), "switching\n")
+            self.assertEqual(self.admit(), 2)
+            self.quiet()
+            switch()
+            self.assertTrue(m.current().startswith(target))
+
+    def test_provisioning_installs_both_programs(self):
+        source = Path(m.__file__).with_name("retire.py").read_text()
+        for owner in ("helper", "receiver"):
+            (self.config / ("retire-" + owner)).unlink()
+        m.provision(m.TEST)
+        for owner in ("helper", "receiver"):
+            installed = self.config / ("retire-" + owner)
+            self.assertEqual(stat.S_IMODE(installed.stat().st_mode), 0o755)
+            self.assertEqual(installed.read_text(), "#!/usr/bin/python3 -I\n" + source)
+
+    def test_the_helper_sources_still_use_these_names(self):
+        helper = Path(__file__).resolve().parents[2] / "src/helper"
+        for path, wanted in (("nm/Platform.hpp", f'kApUuid = "{retire.AP_UUID}"'),
+                             ("nm/Commands.cpp", f"create table inet {retire.AP_TABLE} "),
+                             ("nm/Files.cpp", '"ap.credentials.new"'),
+                             ("bluez_adapter/Platform.hpp", f'kAaUuid = "{retire.AA_PROFILE}"')):
+            self.assertIn(wanted, (helper / path).read_text())
+        self.assertRegex((helper / "bluez_adapter/Hfp.cpp").read_text(),
+                         re.escape('kAaUuid, "Android Auto", ' + retire.AA_CHANNEL + ","))
 
 
 if __name__ == "__main__":

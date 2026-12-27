@@ -59,7 +59,8 @@ lintian --fail-on error "$deb"   # optional
 ```
 
 The package contains the two receivers, wired enrolment CLI, privileged
-helper, installation-mode launcher (`/usr/lib/android-auto-receiver/mode.py`),
+helper, installation-mode launcher (`/usr/lib/android-auto-receiver/mode.py`)
+and its test-only proof programs (`retire.py`, beside it),
 consumer decode archive, dummy display, USB and decode probes,
 IPC benchmark, D-Bus policy and interface definitions, scoped udev policy,
 and operator docs. The bundled AASDK/Protobuf libraries use a private

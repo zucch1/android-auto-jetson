@@ -254,9 +254,37 @@ def row2(row, bench):
         wrong = [f"{path} {flag}" for path in programs for flag in flags
                  if command(path, flag, timeout=10).returncode != 2]
         row.expect("refuse", not wrong, "; ".join(wrong) or f"{len(programs)} programs, status 2 each time")
-    row.blocked("switch", "the repository has no retire-helper, retire-receiver or retire-infotainment program, "
-                          "which mode.py needs to prove a switch; it also needs a provisioned managed test "
-                          "installation and a reboot")
+    row.blocked("switch", "needs infotainment's retire-infotainment, a receiver that records its sound and dropped "
+                          "pictures (docs/installation-modes.md), a provisioned managed test installation and a reboot")
+    stopped = None
+    try:
+        standalone(row, bench)
+    except (Blocked, Failed) as why:
+        stopped = why
+    proofs(row, bench)  # most telling right after a real session
+    if stopped:
+        raise stopped
+
+
+def proofs(row, bench):
+    """What the two proof programs see with every Android Auto program stopped. No switch is running."""
+    bench.stop_programs()
+    early = [role for role in ("helper", "receiver")
+             if (done := bench.proof("0" * 64, "managed", role)).returncode != 1 or done.stdout or
+             "no mode switch is in progress" not in done.stderr]
+    row.expect("proof_refused", not early, "; ".join(early) or "both refuse, because no switch is in progress")
+    for role in ("helper", "receiver"):
+        done = bench.proof("--check", role, root=("sudo", "-n"))
+        found = done.stdout.splitlines()
+        if done.returncode == 0 and found:
+            row.passed("proof_" + role, f"{len(found)} claims clear")
+        else:
+            # What is left can also be somebody else's: nothing here says the product is wrong.
+            row.blocked("proof_" + role, "; ".join(line for line in found if ": not clear: " in line) or
+                        "retire.py gave no answer; does sudo need a password?")
+
+
+def standalone(row, bench):
     if bench.radio:
         return row.blocked("standalone", "run this row over USB")
     if not bench.options.usb_port:
@@ -266,7 +294,10 @@ def row2(row, bench):
     if not bench.plugged():
         return row.blocked("standalone", f"no USB device on port {bench.options.usb_port}")
     store = bench.new_store()
-    sockets = ("--video-socket", bench.dir / "sv", "--input-socket", bench.dir / "si")
+    # Named as in an installation, so that retire-receiver would see one that is left open.
+    home = bench.dir / "android-auto-receiver"
+    home.mkdir(mode=0o700, exist_ok=True)
+    sockets = ("--video-socket", home / "video.sock", "--input-socket", home / "input.sock")
     bench.drop_lease()
     children = []
     try:
@@ -901,6 +932,9 @@ def rows(options):
         "2": ("installation modes", 1, "", {
             "refuse": "the shipped programs refuse every managed start",
             "standalone": "the shipped receiver still projects in standalone",
+            "proof_refused": "the two proof programs prove nothing without a switch",
+            "proof_helper": "with everything stopped, all of retire-helper's claims are clear",
+            "proof_receiver": "with everything stopped, all of retire-receiver's claims are clear",
             "switch": "install, switch both ways, power loss, rollback"}, row2),
         "4": ("a known USB phone does not start by itself", 1,
               "a person: Bluetooth off and on, cable out and in" if radio else "", {

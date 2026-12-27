@@ -133,7 +133,10 @@ Standalone and managed test installations are separated at startup via
 `mode.conf`. The packaged `/usr/lib/android-auto-receiver/mode.py` is only the
 provisioning source. Provisioning a test installation copies it to
 `/etc/android-auto-receiver/mode.py`, and the persistent unit overrides launch
-through that copy. In standalone the launcher checks the mode and executes the
+through that copy. It also installs `retire-helper` and `retire-receiver` there,
+which `mode.py` runs as root during a switch. They only read the machine, and
+their messages never quote a tool's output, which could name a phone or a
+network. In standalone the launcher checks the mode and executes the
 installed binary without a hash check. Only a managed test launch checks the
 SHA-256 of all three pinned executables before exec and then verifies the
 running image. Both are separate from the helper's own receiver digest check

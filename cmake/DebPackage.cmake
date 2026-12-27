@@ -28,7 +28,7 @@ if(NOT CMAKE_CROSSCOMPILING)
     target_compile_features(aa_mode_admission PRIVATE cxx_std_20)
     add_test(NAME installation_mode COMMAND "${Python3_EXECUTABLE}" -B
         "${CMAKE_SOURCE_DIR}/tests/mode/test_mode.py" "$<TARGET_FILE:aa_mode_admission>")
-    set_tests_properties(installation_mode PROPERTIES TIMEOUT 30)
+    set_tests_properties(installation_mode PROPERTIES TIMEOUT 120)
     add_test(NAME deb_package_layout
         COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_SOURCE_DIR}/tests/packaging/test_deb.py"
                 "${CMAKE_C_COMPILER}" "${CMAKE_AR}")

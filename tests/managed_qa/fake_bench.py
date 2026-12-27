@@ -483,6 +483,8 @@ def root(words):
     elif words[0] == "pkill":
         for pid in helpers():
             os.kill(pid, getattr(signal, "SIG" + words[1][1:]))
+    elif words[0] == "/usr/bin/python3":  # a proof program of the installation mode
+        return subprocess.run(words).returncode
     elif words[0].endswith("aa-qa-helper"):
         os.execv(words[0], words)
     elif line.startswith("systemctl stop"):
