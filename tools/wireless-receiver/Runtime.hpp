@@ -71,6 +71,7 @@ struct Runtime final {
     const std::vector<protocol::VideoProfile>* offered_video_profiles{};
     std::optional<protocol::VideoProfile> logged_selection{};
     ipc::VideoSelectionWatchdog selection_watchdog{};
+    std::chrono::milliseconds attempt_limit{15'000};  // shortened by a test
     std::function<void(bool session_live)> on_turn_for_test{};
     std::function<void()> on_mid_checkpoint_for_test{};
     std::function<void(app::WiredSession&, bool in_poll)> on_before_audio_completions_for_test{};
@@ -686,7 +687,7 @@ struct Runtime final {
             retry = Clock::now();
         }
         attempting = true;
-        attempt_until = Clock::now() + std::chrono::seconds{15};
+        attempt_until = Clock::now() + attempt_limit;
         log_line("{\"event\":\"wireless_admission\"}");
         return {};
     }
@@ -721,6 +722,9 @@ struct Runtime final {
                     !acquisition && receiver.link_wait() == helper::BootstrapWait::no_bluetooth_link));
                 defer();
             }
+            // defer() ends a managed run. Admitting again on the way out would find the expired
+            // attempt's own AP still up and give the Wi-Fi grant away as lost hardware.
+            if ((wifi || bluetooth) && stopping) break;
             if (wants && !receiver.session() && !attempting && turn >= retry) {
                 if (auto admitted = admit(state); !admitted) {
                     report("approved wireless admission", admitted.error().code()); defer();

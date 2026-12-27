@@ -240,6 +240,10 @@ public:
         }
         return helper::ApBaseline::clean;
     }
+    void set_phone_absent(bool absent) {
+        std::lock_guard lock(mutex_);
+        phone_absent_ = absent;
+    }
     void set_pending_baselines(int count) {
         std::lock_guard lock(mutex_);
         pending_baselines_ = count;
@@ -252,7 +256,10 @@ public:
         std::lock_guard lock(mutex_);
         ap_active_ = false;
     }
-    aa::core::Result<helper::ObservedPeer> observe() override { return handoff(); }
+    aa::core::Result<helper::ObservedPeer> observe() override {
+        std::lock_guard lock(mutex_);
+        return peer();
+    }
     aa::core::Result<helper::State> reconnect_peer(std::uint64_t) override {
         std::lock_guard lock(mutex_);
         ++handle_;
@@ -262,8 +269,8 @@ public:
     }
     aa::core::Result<helper::ObservedPeer> handoff() override {
         std::lock_guard lock(mutex_);
-        return helper::ObservedPeer{
-            handle_, {"12:34:56:78:9A:BC", "12:34:56:78:9A:BD"}};
+        if (phone_absent_) return aa::Error{aa::ErrorCode::helper_rejected};
+        return peer();
     }
     aa::core::Result<void> authorize_handoff(std::uint64_t handle, bool allow, bool ready) override {
         std::lock_guard lock(mutex_);
@@ -301,6 +308,8 @@ public:
     }
 
 private:
+    helper::ObservedPeer peer() const { return {handle_, {"12:34:56:78:9A:BC", "12:34:56:78:9A:BD"}}; }
+
     std::uint16_t port_;
     mutable std::mutex mutex_;
     std::condition_variable cv_;
@@ -309,6 +318,7 @@ private:
     std::size_t reconnect_calls_{0};
     std::size_t baseline_calls_{0};
     int pending_baselines_{0};
+    bool phone_absent_{false};
     bool listening_ready_{false};
     bool ap_active_{false};
 };
@@ -553,7 +563,9 @@ struct RuntimeFixture final {
     bool use_managed_video{false};
     bool diagnostic_timing{false};
     int pending_baselines{0};
+    bool phone_absent{false};
     std::uint64_t initial_wifi_grant{0};
+    std::chrono::milliseconds attempt_limit{15s};
     wr::ManagedVideoBroker managed_video_broker{};
     std::function<void()> on_mid_checkpoint{};
     std::function<void()> on_before_screen_gate_open{};
@@ -589,6 +601,7 @@ struct RuntimeFixture final {
         const char* dbus_addr = std::getenv("DBUS_SESSION_BUS_ADDRESS");
         ASSERT_NE(dbus_addr, nullptr);
         backend = std::make_unique<FakeHelperBackend>(port);
+        backend->set_phone_absent(phone_absent);
         if (pending_baselines > 0) backend->set_pending_baselines(pending_baselines);
         auto helper_bus_res = helper::BusService::private_bus(
             dbus_addr, {::getuid(), digest.value()}, *backend);
@@ -705,6 +718,7 @@ struct RuntimeFixture final {
             *receiver, *helper_client, *bus, *video_server, *input_server,
             *media, admit_observed ? std::nullopt : std::optional{identity}, deadline);
         runtime->keep_running = keep_running;
+        runtime->attempt_limit = attempt_limit;
         if (managed_wifi) runtime->wifi = &*managed_wifi;
         if (use_managed_video) {
             managed_video_broker.set_serialized(managed_selection);
@@ -1046,6 +1060,36 @@ TEST(WirelessAudioRuntime, ManagedNamedStartRetriesPendingBaselineAndKeepsGrant)
     }
     EXPECT_EQ(f.backend->reconnect_calls(), 1U);
     ASSERT_EQ(f.runtime_exit.load(), 0);
+}
+
+// The phone never comes: the attempt ends at its limit, and the grant stays for the next StartSession.
+TEST(WirelessAudioRuntime, ManagedAttemptThatExpiresKeepsItsWifiGrant) {
+    RuntimeFixture f;
+    f.managed_selection = true;
+    f.attempt_limit = 1s;
+    f.phone_absent = true;
+    f.keep_running = [](auto, const auto&) { return true; };
+    ASSERT_NO_FATAL_FAILURE(f.start());
+    ASSERT_GT(f.initial_wifi_grant, 0U);
+
+    const auto until = Clock::now() + 5s;
+    while (f.runtime_exit.load() < 0 && Clock::now() < until) std::this_thread::sleep_for(20ms);
+    ASSERT_EQ(f.runtime_exit.load(), 0);
+    EXPECT_EQ(f.backend->reconnect_calls(), 1U);
+    ASSERT_EQ(f.join_runtime(), 0);
+    auto* grants = f.bus->service().resource_grants();
+    ASSERT_TRUE(grants);
+    EXPECT_FALSE(grants->barrier_raised());
+    // As the supervisor does between runs: once the hotspot is proven gone, the same grant is good again.
+    const auto owner = f.bus->service().registered_consumer();
+    const auto settled = Clock::now() + 5s;
+    while (!grants->permits_session(ipc::ResourceKind::wifi, owner) && Clock::now() < settled) {
+        f.managed_wifi->poll(*grants);
+        std::this_thread::sleep_for(5ms);
+    }
+    EXPECT_TRUE(grants->permits_session(ipc::ResourceKind::wifi, owner));
+    EXPECT_EQ(static_cast<int>(grants->state_of(ipc::ResourceKind::wifi)),
+              static_cast<int>(ipc::ResourceState::granted));
 }
 
 // #186, #483: over Wi-Fi the phone is offered 1080p60 first when the display
