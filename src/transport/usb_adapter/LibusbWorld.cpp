@@ -188,6 +188,9 @@ class Enumeration final {
         return error;
     }
     LibusbHandle handle(&api, raw);
+    if (recovery && recovery->may_reset && !recovery->may_reset()) {
+        return Error{ErrorCode::cancelled};
+    }
     report("issued");
     // libusb's kernel port reset is synchronous and cannot be cancelled.
     const int reset = api.reset_device(handle.get());
@@ -607,7 +610,7 @@ make_libusb_link_factory_with_clock(LibusbClock clock) {
 
 core::Result<void>
 leave_accessory_mode_with_clock(const UsbDeviceSelector &selector, const core::Deadline &deadline,
-                                const std::function<void(std::string_view)> &reset_status,
+                                const std::function<bool()> &may_reset,
                                 const LibusbClock &clock) {
     using Time = core::Deadline::Clock::time_point;
     if (auto validated = validate_selector(selector); !validated) {
@@ -619,7 +622,7 @@ leave_accessory_mode_with_clock(const UsbDeviceSelector &selector, const core::D
     }
     const auto now = [&] { return clock.now ? clock.now() : core::Deadline::Clock::now(); };
     AoaRecovery recovery;
-    recovery.reset_status = reset_status;
+    recovery.may_reset = may_reset;
     std::optional<Time> absent_since;
     for (;;) {
         if (auto checked = deadline.check(); !checked) {
@@ -764,8 +767,8 @@ core::Result<void> reset_port_device(const UsbDeviceSelector &selector) {
 
 core::Result<void> leave_accessory_mode(const UsbDeviceSelector &selector,
                                         const core::Deadline &deadline,
-                                        const std::function<void(std::string_view)> &reset_status) {
-    return usb_adapter::leave_accessory_mode_with_clock(selector, deadline, reset_status, {});
+                                        const std::function<bool()> &may_reset) {
+    return usb_adapter::leave_accessory_mode_with_clock(selector, deadline, may_reset, {});
 }
 
 } // namespace aa::transport

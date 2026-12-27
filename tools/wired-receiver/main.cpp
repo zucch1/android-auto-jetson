@@ -503,7 +503,8 @@ void release_phone(const aa::transport::UsbDeviceSelector &selector) {
     aa::core::CancellationSource stop;
     auto watch_shutdown = cancel_open_on_shutdown(stop);
     const auto left = aa::transport::leave_accessory_mode(
-        selector, {std::chrono::steady_clock::now() + std::chrono::seconds{20}, stop.get_token()});
+        selector, {std::chrono::steady_clock::now() + std::chrono::seconds{18}, stop.get_token()},
+        [] { return g_running.load(); });
     log_line("{\"event\":\"enrol_phone_released\",\"port\":\"" +
              aa::diagnostics::redact_identifier(selector.port_context) + "\",\"result\":\"" +
              std::string{left ? "ok" : aa::to_string(left.error().code())} + "\"}");
@@ -528,10 +529,11 @@ int run_enrol_probe(const std::string &port, const aa::trust::ApprovedPhoneStore
     aa::trust::WiredIdentity attempted{};
     aa::core::CancellationSource stop;
     auto watch_shutdown = cancel_open_on_shutdown(stop);
-    // Covers the repeated resets of a phone that just entered accessory mode
-    // (#505); the supervisor stops a probe after its probe_timeout.
-    aa::core::Deadline budget{std::chrono::steady_clock::now() + std::chrono::seconds{18}, stop.get_token()};
+    // The phone starts in phone mode: the supervisor returns one that is not
+    // first. With release_phone() this stays within the probe_timeout.
+    aa::core::Deadline budget{std::chrono::steady_clock::now() + std::chrono::seconds{10}, stop.get_token()};
     aa::transport::AoaRecovery recovery;
+    recovery.may_reset = [] { return g_running.load(); };
     // The link, if any, is closed here.
     const auto error = [&]() -> std::optional<aa::ErrorCode> {
         const auto link = aa::app::open_wired_link(selector, accessory, store, budget, &attempted, &recovery);
@@ -692,6 +694,7 @@ int receiver_session(int argc, char **argv, ResumableControl &resumable) {
     bool managed_screen_gate = false;
     bool wired_enrolment = false;
     bool enrol_probe = false;
+    bool return_only = false;
     std::string required_usb_serial;
     aa::audio::SinkBackend audio_backend = aa::audio::SinkBackend::pulse;
     aa::tools::PlayoutOptions playout{
@@ -776,6 +779,8 @@ int receiver_session(int argc, char **argv, ResumableControl &resumable) {
             wired_enrolment = true;
         } else if (std::strcmp(argv[index], "--managed-enrol-probe") == 0) {
             enrol_probe = true;
+        } else if (std::strcmp(argv[index], "--return-only") == 0) {
+            return_only = true;
         } else if (std::strcmp(argv[index], "--require-usb-serial") == 0 && index + 1 < argc) {
             required_usb_serial = argv[++index];
             if (required_usb_serial.empty()) {
@@ -825,7 +830,7 @@ int receiver_session(int argc, char **argv, ResumableControl &resumable) {
     // Only as the bench supervisor's worker.
     if (!supervisor_pid || (!enrol_probe && !managed_screen_gate)) return 2;
 #endif
-    if (port.empty() || duration_ms < 0 || (wired_enrolment && no_bus) ||
+    if (port.empty() || duration_ms < 0 || (return_only && !enrol_probe) || (wired_enrolment && no_bus) ||
         (supervisor_pid ? (!no_bus || (enrol_probe ? managed_phone.value != 0 : !managed_phone.value) ||
                            !required_usb_serial.empty())
                         : (managed_phone.value != 0 || enrol_probe)) ||
@@ -929,6 +934,13 @@ int receiver_session(int argc, char **argv, ResumableControl &resumable) {
         return 3;
     }
 
+    if (return_only) {
+        // A phone an earlier probe left in accessory mode (#539). Asks nothing.
+        aa::transport::UsbDeviceSelector selector{};
+        selector.port_context = port;
+        release_phone(selector);
+        return 0;
+    }
     if (enrol_probe) return run_enrol_probe(port, store);
 
     if (supervisor_pid) {

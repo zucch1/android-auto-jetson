@@ -118,6 +118,9 @@ class UsbAoaEndpoint;
 struct AoaRecovery final {
     // Receives "issued" before each reset and its result code afterward.
     std::function<void(std::string_view)> reset_status{};
+    // Asked right before each reset, which cannot be interrupted once issued.
+    // False ends the attempt with `cancelled`. Empty: always.
+    std::function<bool()> may_reset{};
     unsigned resets{0};
     core::Deadline::Clock::time_point last_reset{};
 
@@ -191,9 +194,10 @@ create_usb_aoa_endpoint(const UsbDeviceSelector &selector, const AoaAccessoryInf
 // session, and drops the next Wi-Fi session together with it. Resets the
 // device like a reconnect does (#505), because Android ignores a reset for
 // about 10 s after the switch. Succeeds once the port shows phone mode or stays
-// empty, at once when nothing there is in accessory mode. Never switches.
+// empty, at once when nothing there is in accessory mode. Never switches. `may_reset`
+// is AoaRecovery::may_reset.
 [[nodiscard]] core::Result<void> leave_accessory_mode(
     const UsbDeviceSelector &selector, const core::Deadline &deadline = {},
-    const std::function<void(std::string_view)> &reset_status = {});
+    const std::function<bool()> &may_reset = {});
 
 } // namespace aa::transport

@@ -319,8 +319,9 @@ public:
     // the phone on `port` to accessory mode, lets the store decide, returns the
     // phone to phone mode (#539) and exits; it never starts a session, opens
     // audio or video, or uses the bus. A refused identity arrives on fd 3.
+    // `return_only`: only returns a phone already in accessory mode.
     [[nodiscard]] bool start_probe(const std::filesystem::path& executable, const std::string& port,
-                                   const std::filesystem::path& store) {
+                                   const std::filesystem::path& store, bool return_only = false) {
         if (alive()) return false;
         close_handoff();
         int handoff[2]{-1, -1};
@@ -328,6 +329,7 @@ public:
         std::vector<std::string> arguments{
             executable.string(), "--no-bus", "--managed-by", std::to_string(::getpid()),
             "--managed-enrol-probe", "--port", port, "--store", store.string()};
+        if (return_only) arguments.emplace_back("--return-only");
 #ifdef AA_MANAGED_QA
         arguments.insert(arguments.begin() + 1, qa::argument());
 #endif

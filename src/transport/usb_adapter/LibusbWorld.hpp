@@ -34,7 +34,7 @@ make_libusb_link_factory_with_clock(LibusbClock clock);
 // transport::leave_accessory_mode() on the given clock.
 [[nodiscard]] core::Result<void>
 leave_accessory_mode_with_clock(const UsbDeviceSelector &selector, const core::Deadline &deadline,
-                                const std::function<void(std::string_view)> &reset_status,
+                                const std::function<bool()> &may_reset,
                                 const LibusbClock &clock);
 
 } // namespace aa::transport::usb_adapter

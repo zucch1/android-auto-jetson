@@ -101,6 +101,9 @@ struct Fixture {
     std::vector<std::string> probes{};
     bool probe_running{};
     std::string probe_port{};
+    std::string worker_port{};
+    std::vector<std::string> returns{};  // return-only runs (#539)
+    bool stuck_in_accessory{};
     bool probe_finds_nothing{};
     bool probe_hangs{};
     bool probe_lingers{};  // a stopped probe is not reaped yet (#520)
@@ -153,10 +156,11 @@ struct Fixture {
                   write_sysfs();
                   return wr::find_unknown_wired(store.phones(), sysfs, held());
               },
-              [this](const std::string& port) {
-                  probes.push_back(port);
+              [this](const std::string& port, bool return_only) {
+                  (return_only ? returns : probes).push_back(port);
                   probe_running = true;
-                  probe_port = port;
+                  worker_port = port;
+                  if (!return_only) probe_port = port;
                   return true;
               },
               [this]() -> std::optional<std::optional<trust::WiredIdentity>> {
@@ -167,7 +171,10 @@ struct Fixture {
                       probe_running = false;
                       return std::nullopt;
                   }
-                  return finish_probe();
+                  const auto refused = finish_probe();
+                  if (!stuck_in_accessory) set_accessory(false, worker_port);
+                  worker_port.clear();
+                  return refused;
               },
               [this] {
                   // Killed and reaped: it reports nothing.
@@ -179,6 +186,7 @@ struct Fixture {
                   probe_returning = false;
                   probe_hangs = false;
                   probe_port.clear();
+                  worker_port.clear();  // the phone stays as it is
               },
               [this](const trust::WiredIdentity& identity) { return enrolment.note_refused(identity).has_value(); },
               [this] { return probe_exiting; },
@@ -198,7 +206,14 @@ struct Fixture {
     // As in the packaged supervisor: scans skip the port a worker holds.
     [[nodiscard]] std::vector<wr::WiredCandidate> held() const {
         if (!probe_running && !probe_returning) return {};
-        return {{{}, probes.back()}};
+        return {{{}, worker_port}};
+    }
+    // The mode of the phone the current or last worker had.
+    void set_accessory(bool on, const std::string& port = "1-2") {
+        const auto found = devices.find(port);
+        if (found == devices.end()) return;
+        found->second.vendor = on ? "18d1" : kPhone.usb_vendor_id;
+        found->second.product = on ? "2d01" : kPhone.usb_product_id;
     }
 
     std::optional<trust::WiredIdentity> finish_probe() {
@@ -207,8 +222,7 @@ struct Fixture {
         auto found = devices.find(port);
         if (found == devices.end() || probe_finds_nothing) return std::nullopt;
         // The AOA switch: the phone re-enumerates in accessory mode.
-        found->second.vendor = "18d1";
-        found->second.product = "2d01";
+        set_accessory(true, port);
         auto identity = kPhone;
         identity.port_context = port;
         if (aa::transport::admit_via(store)(identity)) return std::nullopt;
@@ -910,50 +924,94 @@ TEST(ManagedWiredApproval, AProbeThatNeverEndsHoldsWirelessOnlyUntilItsTimeout) 
     EXPECT_EQ(f.wireless_runs, 1U);
 }
 
-TEST(ManagedWiredApproval, AProbeCutShortByReleaseAllRunsAgainBeforeWireless) {
+// A probe that ReleaseAll stops after the switch, then a resume.
+void cut_probe_short(WirelessFixture& f, bool asked) {
+    f.approve_wireless();
+    f.prepare();
+    f.plug();
+    f.probe_hangs = true;
+    f.step();
+    ASSERT_EQ(f.probes.size(), 1U);
+    f.set_accessory(true);
+    f.probe_running = !asked;
+    f.probe_returning = asked;
+    f.step();
+    EXPECT_EQ(f.requests().size(), asked ? 1U : 0U);
+    const auto released = f.service.release_all(f.owner, 42, 5000, "sleep");
+    ASSERT_TRUE(released);
+    f.step();
+    EXPECT_EQ(f.service.get_resources(f.owner).value().at("barrier.outcome"), "released");
+    ASSERT_TRUE(f.service.resume_grants(f.owner, 42, std::stoull(released.value().at("barrier"))));
+}
+
+TEST(ManagedWiredApproval, APhoneAProbeCutShortLeftInAccessoryModeIsReturnedBeforeWireless) {
     for (const bool asked : {false, true}) {
         SCOPED_TRACE(asked);
+        WirelessFixture f{5s};
+        cut_probe_short(f, asked);
+        f.select_wireless();
+        f.step();
+        EXPECT_EQ(f.returns.size(), 1U);
+        EXPECT_EQ(f.wireless_runs, 0U);
+        f.step(3);
+        EXPECT_EQ(f.wireless_runs, 1U);
+        EXPECT_EQ(f.probes.size(), 1U);
+        f.advance(10s);
+        f.step(4);
+        f.advance(10s);
+        f.step(4);
+        // Asked once in either case; one return is enough.
+        EXPECT_EQ(f.probes.size(), asked ? 1U : 2U);
+        EXPECT_EQ(f.requests().size(), 1U);
+        EXPECT_EQ(f.returns.size(), 1U);
+    }
+}
+
+TEST(ManagedWiredApproval, NothingFollowsUpAProbeCutShortWhenItsPhoneIsNoLongerThere) {
+    const auto approved = trust::WiredIdentity{"04e8", "6860", "OTHERPHONE", "samsung", "SM-FIXTURE", "OTHERPHONE", "1-2"};
+    for (const std::string now : {"gone", "swapped for an approved phone", "in phone mode"}) {
+        SCOPED_TRACE(now);
+        WirelessFixture f{5s};
+        cut_probe_short(f, false);
+        if (now == "gone") f.unplug();
+        if (now == "in phone mode") f.set_accessory(false);
+        if (now == "swapped for an approved phone") {
+            ASSERT_TRUE(f.store.approve(trust::TransportIdentity{approved}));
+            f.set_accessory(false);
+            f.devices["1-2"].serial = approved.usb_serial;
+        }
+        f.select_wireless();
+        f.step();
+        EXPECT_EQ(f.probes.size(), 1U);
+        EXPECT_TRUE(f.returns.empty());
+        EXPECT_EQ(f.wireless_runs, 1U);
+    }
+}
+
+TEST(ManagedWiredApproval, APhoneAnEarlierRunLeftInAccessoryModeIsReturnedOnceThenProbed) {
+    for (const bool stuck : {false, true}) {
+        SCOPED_TRACE(stuck);
         WirelessFixture f{5s};
         f.approve_wireless();
         f.prepare();
         f.plug();
-        f.probe_hangs = true;
-        f.step();
-        ASSERT_EQ(f.probes.size(), 1U);
-        f.probe_running = !asked;
-        f.probe_returning = asked;
-        f.step();
-        EXPECT_EQ(f.requests().size(), asked ? 1U : 0U);
-        const auto released = f.service.release_all(f.owner, 42, 5000, "sleep");
-        ASSERT_TRUE(released);
-        f.step();
-        EXPECT_EQ(f.service.get_resources(f.owner).value().at("barrier.outcome"), "released");
-        ASSERT_TRUE(f.service.resume_grants(f.owner, 42, std::stoull(released.value().at("barrier"))));
+        f.set_accessory(true);
+        f.stuck_in_accessory = stuck;
         f.select_wireless();
         f.step();
-        EXPECT_EQ(f.probes.size(), 2U);
+        EXPECT_EQ(f.returns.size(), 1U);
         EXPECT_EQ(f.wireless_runs, 0U);
         f.step(3);
         EXPECT_EQ(f.wireless_runs, 1U);
-        EXPECT_EQ(f.probes.size(), 2U);
-        EXPECT_EQ(f.requests().size(), 1U);  // asked once in either case
+        EXPECT_TRUE(f.probes.empty());
+        for (int i = 0; i < 3; ++i) {
+            f.advance(5s);
+            f.step(4);
+        }
+        EXPECT_EQ(f.returns.size(), 1U);
+        EXPECT_EQ(f.requests().size(), stuck ? 0U : 1U);
+        EXPECT_EQ(f.probes.size(), stuck ? 0U : 1U);
     }
-}
-
-TEST(ManagedWiredApproval, APhoneAnEarlierRunLeftInAccessoryModeIsReturnedBeforeWireless) {
-    WirelessFixture f{5s};
-    f.approve_wireless();
-    f.prepare();
-    f.plug();
-    f.devices["1-2"].vendor = "18d1";
-    f.devices["1-2"].product = "2d00";
-    f.select_wireless();
-    f.step();
-    EXPECT_EQ(f.probes.size(), 1U);
-    EXPECT_EQ(f.wireless_runs, 0U);
-    f.step(3);
-    EXPECT_EQ(f.wireless_runs, 1U);
-    EXPECT_EQ(f.probes.size(), 1U);
 }
 
 TEST(ManagedWiredApproval, ProbesLeaveAConsumerTimeToStartWirelessButIdleGrantsDoNotStopThem) {

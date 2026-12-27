@@ -2785,35 +2785,43 @@ TEST(WiredReceiver, ShutdownInterruptsStartupOpen) {
     check_signal_interrupts_link_open(1);
 }
 
-// #539: the probe reports the refused phone first, then takes it out of
-// accessory mode, so its car session is over when the probe has ended.
-TEST(WiredReceiverUsbRecovery, EnrolProbeReturnsTheRefusedPhoneToPhoneMode) {
+struct ProbeRun final {
+    int code{-1};
+    std::optional<aa::trust::WiredIdentity> candidate{};
+    std::string calls{};
+};
+
+TEST(WiredReceiverUsbRecovery, EnrolProbeChild) {
     if (const char* child_root = std::getenv("AA_TEST_PROBE_ROOT")) {
         const std::filesystem::path root{child_root};
         runtime_fake_usb_from_attempt = 1;
         std::vector<std::string> args{"receiver", "--no-bus", "--managed-by", std::to_string(::getppid()),
             "--managed-enrol-probe", "--port", "1-2.1", "--store", (root / "approved.json").string()};
+        if (std::getenv("AA_TEST_PROBE_RETURN_ONLY")) args.emplace_back("--return-only");
         std::vector<char*> argv;
         for (auto& arg : args) argv.push_back(arg.data());
         const int code = wired_receiver_main(static_cast<int>(argv.size()), argv.data());
         std::fflush(stdout);
         ::_exit(code);
     }
+}
+
+// Runs the probe worker in its own process on the fake USB phone, which is in
+// accessory mode whenever libusb is opened, until it is reset.
+void run_probe(ProbeRun& run, std::vector<std::string> variables = {}) {
     char directory[] = "/tmp/wired-probe-XXXXXX";
     const std::filesystem::path root{::mkdtemp(directory)};
     const auto log_path = root / "usb.calls";
     int channel[2]{-1, -1};
     ASSERT_EQ(::socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, channel), 0);
-    std::vector<std::string> variables{
-        "AA_TEST_PROBE_ROOT=" + root.string(), "AA_FAKE_LIBUSB_LOG=" + log_path.string(),
-        // In accessory mode whenever libusb is opened, until it is reset.
-        "AA_FAKE_LIBUSB_SCENARIO=unknown-accessory"};
+    variables.insert(variables.end(), {"AA_TEST_PROBE_ROOT=" + root.string(),
+        "AA_FAKE_LIBUSB_LOG=" + log_path.string(), "AA_FAKE_LIBUSB_SCENARIO=unknown-accessory"});
     std::vector<char*> environment;
     for (char** entry = ::environ; *entry != nullptr; ++entry) environment.push_back(*entry);
     for (auto& variable : variables) environment.push_back(variable.data());
     environment.push_back(nullptr);
     std::string executable = "/proc/self/exe";
-    std::string filter = "--gtest_filter=WiredReceiverUsbRecovery.EnrolProbeReturnsTheRefusedPhoneToPhoneMode";
+    std::string filter = "--gtest_filter=WiredReceiverUsbRecovery.EnrolProbeChild";
     char* child_argv[]{executable.data(), filter.data(), nullptr};
     std::fflush(nullptr);
     const pid_t child = ::fork();
@@ -2827,18 +2835,48 @@ TEST(WiredReceiverUsbRecovery, EnrolProbeReturnsTheRefusedPhoneToPhoneMode) {
     ::close(channel[1]);
     int status = 0;
     ASSERT_EQ(::waitpid(child, &status, 0), child);
-    const auto candidate = aa::tools::receive_enrol_candidate(channel[0]);
+    run.candidate = aa::tools::receive_enrol_candidate(channel[0]);
     ::close(channel[0]);
     std::ifstream log{log_path};
-    const std::string calls{std::istreambuf_iterator<char>{log}, {}};
+    run.calls = std::string{std::istreambuf_iterator<char>{log}, {}};
     std::filesystem::remove_all(root);
     ASSERT_TRUE(WIFEXITED(status)) << status;
-    EXPECT_EQ(WEXITSTATUS(status), 3);
-    ASSERT_TRUE(candidate);
-    EXPECT_EQ(candidate->usb_serial, "TEST-SERIAL-OTHER");
+    run.code = WEXITSTATUS(status);
+}
+
+// #539: the probe reports the refused phone first, then takes it out of
+// accessory mode, so its car session is over when the probe has ended.
+TEST(WiredReceiverUsbRecovery, EnrolProbeReturnsTheRefusedPhoneToPhoneMode) {
+    ProbeRun run;
+    run_probe(run);
+    EXPECT_EQ(run.code, 3);
+    ASSERT_TRUE(run.candidate);
+    EXPECT_EQ(run.candidate->usb_serial, "TEST-SERIAL-OTHER");
     // One reset before the switch, one after the refusal.
-    EXPECT_EQ(count_substr(calls, "libusb_reset_device"), 2U) << calls;
-    EXPECT_LT(calls.find("libusb_control_transfer:53:0"), calls.rfind("libusb_reset_device")) << calls;
+    EXPECT_EQ(count_substr(run.calls, "libusb_reset_device"), 2U) << run.calls;
+    EXPECT_LT(run.calls.find("libusb_control_transfer:53:0"), run.calls.rfind("libusb_reset_device")) << run.calls;
+}
+
+TEST(WiredReceiverUsbRecovery, ReturnOnlyResetsOnceAndNeverSwitches) {
+    ProbeRun run;
+    run_probe(run, {"AA_TEST_PROBE_RETURN_ONLY=1"});
+    EXPECT_EQ(run.code, 0);
+    EXPECT_FALSE(run.candidate);
+    EXPECT_EQ(count_substr(run.calls, "libusb_reset_device"), 1U) << run.calls;
+    EXPECT_EQ(run.calls.find("libusb_control_transfer:53:0"), std::string::npos) << run.calls;
+}
+
+// Review of #543: a reset cannot be interrupted, so none may start once the
+// probe has been told to stop, even before the cancellation has spread.
+TEST(WiredReceiverUsbRecovery, NoResetStartsOnceTheEnrolProbeIsToldToStop) {
+    // Opens: before the first reset, to switch, to claim, before the return.
+    for (const unsigned open : {1U, 4U}) {
+        SCOPED_TRACE(open);
+        ProbeRun run;
+        run_probe(run, {"AA_FAKE_LIBUSB_SIGTERM_ON_OPEN=" + std::to_string(open)});
+        EXPECT_GE(count_substr(run.calls, "libusb_open"), open) << run.calls;
+        EXPECT_EQ(count_substr(run.calls, "libusb_reset_device"), open == 1 ? 0U : 1U) << run.calls;
+    }
 }
 
 TEST(WiredReceiverUsbRecovery, FailedResetIsIssuedOnlyOnceAcrossReconnectAttempts) {

@@ -17,7 +17,6 @@
 #include <functional>
 #include <map>
 #include <optional>
-#include <set>
 #include <string>
 #include <string_view>
 #include <variant>
@@ -51,9 +50,9 @@ struct ArbitrationPolicy final {
     std::chrono::milliseconds absent_reset{3'000};
     std::chrono::milliseconds scan_interval{250};
     // Managed wired approval (#455): an enrolment probe that has not ended by
-    // then is stopped. Covers its 18 s to identify the phone and 20 s to return
+    // then is stopped. Covers its 10 s to identify the phone and 18 s to return
     // it to phone mode (#539).
-    std::chrono::milliseconds probe_timeout{40'000};
+    std::chrono::milliseconds probe_timeout{30'000};
     // How long after ResumeGrants, or after a wireless selection ended, a probe
     // may start (#539). Lets a consumer that starts wireless right away do so
     // without the wait for a running probe.
@@ -217,8 +216,9 @@ struct SupervisorPorts final {
     // USB devices on numeric ports that match no approved phone.
     std::function<std::vector<UnknownWired>()> scan_unknown_wired{};
     // Spawns the enrolment probe for one port. False: not started. It ends
-    // once the phone is back in phone mode (#539).
-    std::function<bool(const std::string&)> start_probe{};
+    // once the phone is back in phone mode (#539). True: it only returns a phone
+    // that is already in accessory mode, and refuses nobody.
+    std::function<bool(const std::string&, bool)> start_probe{};
     // nullopt while the probe runs; then the identity it refused, if any.
     std::function<std::optional<std::optional<trust::WiredIdentity>>()> poll_probe{};
     std::function<void()> stop_probe{};
@@ -418,9 +418,9 @@ private:
     // #539: the phone keeps the car session a probe makes it open until it
     // leaves accessory mode, and then drops the next Wi-Fi session with it.
     // A probe ends only once the phone has left. So wireless waits for the
-    // probe that runs, and for one that was cut short to run again.
+    // probe that runs, and until a phone found in accessory mode is returned.
     [[nodiscard]] bool wireless_waits_for_probe() const {
-        return probing_ || (!usb_exiting_ && !unfinished_.empty());
+        return probing_ || (leftover_ && !usb_exiting_);
     }
 
     struct Watched final {
@@ -432,6 +432,8 @@ private:
         core::PairingRequestId request{};
         core::ConsumerId consumer{};
         std::optional<Clock::time_point> absent_since{};
+        // A probe or a return ran its course: the phone is not returned again.
+        bool returned{};
     };
 
     // Managed wired approval (#455). A never-approved USB phone reaches the
@@ -458,14 +460,16 @@ private:
     //      no device, and a yes only writes the approval, which StartSession
     //      cannot use before ResumeGrants. No new prompt opens meanwhile.
     //   6. No probe starts while a wireless session is selected or running, or
-    //      for `probe_settle` after that or after ResumeGrants (#539). Only a
-    //      phone that an earlier probe left in accessory mode is probed ahead
-    //      of a selected session that has not started: it would drop it.
+    //      for `probe_settle` after that or after ResumeGrants (#539).
+    //   7. An unknown phone found in accessory mode, left there by a probe that
+    //      was cut short or by an earlier run, is first returned to phone mode,
+    //      also ahead of a selected wireless session that has not started. Once
+    //      back it is a new device to 1 to 6, unless it was already asked about.
     void end_probe() {
         if (!probing_) return;
         if (ports_.stop_probe) ports_.stop_probe();
         if (ports_.poll_probe) (void)ports_.poll_probe();
-        unfinished_.insert(*probing_);
+        leftover_ = true;  // until a scan shows otherwise
         if (watched_[*probing_].phase == ApprovalPhase::probing) watched_.erase(*probing_);
         probing_.reset();
         refresh_usb_exiting();
@@ -510,6 +514,7 @@ private:
             if (polled) {
                 refused(*polled);
                 if (entry.phase == ApprovalPhase::probing) entry.phase = ApprovalPhase::no_candidate;
+                entry.returned = true;
                 entry.absent_since.reset();
                 probing_.reset();
                 refresh_usb_exiting();
@@ -555,24 +560,23 @@ private:
                 }
             }
         }
-        if (probing_ || ports_.policy.active_transport == ipc::ProjectionTransport::wireless) return;
-        // Left in accessory mode by a probe of an earlier receiver run.
-        for (const auto& device : unknown) {
-            if (!watched_.contains(device.port) && accessory_mode(device)) unfinished_.insert(device.port);
+        const auto leftover = std::find_if(unknown.begin(), unknown.end(), [&](const auto& device) {
+            const auto found = watched_.find(device.port);
+            return accessory_mode(device) && (found == watched_.end() || !found->second.returned);
+        });
+        leftover_ = leftover != unknown.end();
+        if (probing_ || usb_exiting_ || fenced ||
+            ports_.policy.active_transport == ipc::ProjectionTransport::wireless) {
+            return;
         }
-        if (usb_exiting_ || fenced) return;
-        if (!unfinished_.empty()) {
-            const auto port = *unfinished_.begin();
-            unfinished_.erase(unfinished_.begin());
-            const auto device = std::find_if(unknown.begin(), unknown.end(),
-                                             [&](const auto& row) { return row.port == port; });
-            start_probe(port, device == unknown.end() ? std::string{} : device->fingerprint, time);
+        if (leftover_) {
+            start_probe(*leftover, true, time);
             return;
         }
         if (wireless || (ports_.policy.wireless && time < probe_after_)) return;
         for (const auto& device : unknown) {
             if (watched_.contains(device.port)) continue;
-            start_probe(device.port, device.fingerprint, time);
+            start_probe(device, false, time);
             break;
         }
     }
@@ -581,20 +585,24 @@ private:
         return device.fingerprint.starts_with("18d1:2d00:") || device.fingerprint.starts_with("18d1:2d01:");
     }
 
-    // Keeps what is known about the attachment, if anything: then the probe
-    // only returns the phone to phone mode.
-    void start_probe(const std::string& port, const std::string& fingerprint, Clock::time_point time) {
+    // Keeps what is known about the attachment, if anything.
+    void start_probe(const UnknownWired& device, bool return_only, Clock::time_point time) {
         auto& service = ports_.service();
-        const auto [entry, added] = watched_.try_emplace(port);
-        if (added) entry->second.fingerprints.push_back(fingerprint);
+        const auto [found, added] = watched_.try_emplace(device.port);
+        auto& entry = found->second;
+        if (added) {
+            entry.fingerprints.push_back(device.fingerprint);
+            if (return_only) entry.phase = ApprovalPhase::no_candidate;
+        }
         // Counted before the spawn, so no release in between misses it.
         service.set_usb_worker_active(true);
-        if (ports_.start_probe(port)) {
-            probing_ = port;
+        if (ports_.start_probe(device.port, return_only)) {
+            probing_ = device.port;
             probe_started_ = time;
             return;
         }
-        if (added) entry->second.phase = ApprovalPhase::no_candidate;
+        if (added) entry.phase = ApprovalPhase::no_candidate;
+        entry.returned = true;
         service.set_usb_worker_active(false);
         ports_.report("wired enrolment probe", ErrorCode::transport_unavailable);
     }
@@ -663,13 +671,12 @@ private:
             const auto candidate = std::find_if(attached_.begin(), attached_.end(), [&](const auto& row) {
                 return row.phone == selected->phone;
             });
-            if (candidate == attached_.end() || probing_ == candidate->port) return std::nullopt;
+            if (candidate == attached_.end()) return std::nullopt;
             if (!ports_.start_wired(*candidate)) {
                 service.end_session(*selected);
                 ports_.report("wired projection worker", ErrorCode::transport_unavailable);
                 return std::nullopt;
             }
-            unfinished_.erase(candidate->port);  // the worker switches the phone afresh
             restart_requested_ = false;
             wired_ = *candidate;
             worker_selection_ = selected;
@@ -812,8 +819,9 @@ private:
     std::optional<std::string> probing_{};
     Clock::time_point probe_started_{};
     Clock::time_point probe_after_{};
-    // Ports whose probe was stopped before it returned the phone (#539).
-    std::set<std::string> unfinished_{};
+    // As of the last scan: an unknown phone is in accessory mode and nothing
+    // has tried to return it yet (#539).
+    bool leftover_{};
     // As of the last refresh_usb_exiting().
     bool usb_exiting_{};
     // Managed: the worker that had the picture is the one still exiting.

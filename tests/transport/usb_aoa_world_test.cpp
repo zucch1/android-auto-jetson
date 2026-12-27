@@ -386,8 +386,9 @@ struct LeaveRun final {
         aa::core::CancellationSource stop;
         return ua::leave_accessory_mode_with_clock(
             tr::UsbDeviceSelector{"1-2.1"}, {TimePoint::max(), stop.get_token()},
-            [this](std::string_view status) {
-                if (status == "issued") resets.push_back(elapsed());
+            [this] {
+                if (elapsed() < told_to_stop) resets.push_back(elapsed());
+                return elapsed() < told_to_stop;
             },
             {[this] { return now; },
              [&](TimePoint until, const aa::core::CancellationToken &) {
@@ -401,6 +402,7 @@ struct LeaveRun final {
 
     const TimePoint start{std::chrono::seconds{100}};
     TimePoint now{start};
+    std::chrono::milliseconds told_to_stop{std::chrono::hours{1}};
     Times resets;
 };
 
@@ -444,6 +446,16 @@ TEST(UsbAoaWorld, LeavingAccessoryModeLeavesOtherDevicesAloneAndIsBounded) {
     ASSERT_FALSE(stopped);
     EXPECT_EQ(stopped.error().code(), ErrorCode::cancelled);
     EXPECT_EQ(cancelled.elapsed(), 4s);
+
+    // Told to stop with the token not fired yet: no further reset.
+    set_scenario("persistent-accessory");
+    LeaveRun told;
+    told.told_to_stop = 4s;
+    const auto refused = told.leave();
+    ASSERT_FALSE(refused);
+    EXPECT_EQ(refused.error().code(), ErrorCode::cancelled);
+    EXPECT_EQ(told.resets, (Times{0ms, 3s}));
+    EXPECT_EQ(count_of(read_log(), "libusb_reset_device"), 2);
 }
 
 TEST(UsbAoaWorld, FailedStartupResetReturnsTypedError) {

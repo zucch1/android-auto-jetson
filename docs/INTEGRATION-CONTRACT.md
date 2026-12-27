@@ -606,8 +606,8 @@ Feature-detect with `ContractSemVer >= 1.23.0` and `resources.mode=managed`.
 6. **Barrier.** Nothing is probed between `ReleaseAll` (or registration loss)
    and `ResumeGrants`. A probe already running is stopped and reaped, and until
    then `ReleaseAll` and `GetResources` list `transport` as still revoking, so
-   the release is not reported complete while it holds the USB device. Its
-   attachment is probed again after `ResumeGrants`. A prompt already open stays
+   the release is not reported complete while it holds the USB device. Unless
+   its prompt is already open, its attachment is probed again after `ResumeGrants`. A prompt already open stays
    open, because it holds no device: a yes writes the approval, which
    `StartSession` cannot use before `ResumeGrants`. No new prompt opens while the
    barrier is raised.
@@ -628,8 +628,11 @@ Feature-detect with `ContractSemVer >= 1.23.0` and `resources.mode=managed`.
    - A probe that is already running finishes first. `StartSession` still returns
      at once and the attempt starts when the phone is back in phone mode. Android
      can ignore the return for about 10 s after the switch, so this usually takes
-     up to 15 s and at most 40 s. A probe that `ReleaseAll` or an earlier receiver
-     run cut short is run again first, which can take as long.
+     up to 15 s and at most 30 s.
+   - An unknown phone found in accessory mode, where `ReleaseAll` or a receiver
+     restart cut a probe short, is first returned to phone mode, within 18 s. A
+     wireless attempt waits for that too. The phone is then probed as above,
+     unless it already was asked about.
    - The `PairingRequest` does not wait for the return. After a quick yes the
      phone appears in `ListAttachedPhones`, and a `wired` `StartSession` begins,
      once the probe has ended.
