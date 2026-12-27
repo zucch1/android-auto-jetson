@@ -2883,6 +2883,109 @@ TEST(ManagedSupervisor, StopAndRestartDuringBlockedWirelessAudioOpenDoesNotStall
     EXPECT_TRUE(h.broker.has_connection());
 }
 
+// #520: an open() that never returns, as with a hung sound server. The state
+// is shared with the worker's thread, which can outlive the test.
+struct HangingOpen final {
+    struct State {
+        std::mutex mutex;
+        std::condition_variable cv;
+        bool released{};
+        std::atomic<unsigned> opens{};
+    };
+    std::shared_ptr<State> state{std::make_shared<State>()};
+    ~HangingOpen() { release(); }
+    void release() {
+        std::lock_guard lock(state->mutex);
+        state->released = true;
+        state->cv.notify_all();
+    }
+    [[nodiscard]] std::unique_ptr<aa::audio::AudioRenderWorker> worker() const {
+        return std::make_unique<aa::audio::AudioRenderWorker>(
+            aa::audio::pcm_router_config(), aa::audio::AudioTelemetryCallbacks{},
+            [state = state](const aa::audio::RouterConfig& config) -> aa::core::Result<aa::audio::AudioRouter> {
+                ++state->opens;
+                std::unique_lock lock(state->mutex);
+                state->cv.wait(lock, [&] { return state->released; });
+                return aa::audio::detail::open_router_with_sink_for_test(config, std::make_unique<NullAudioSink>());
+            });
+    }
+};
+
+TEST(ManagedSupervisor, HungAudioOpenFailsEachStartInBoundedTimeAndRecovers) {
+    RealVideoHarness h;
+    h.start();
+    HangingOpen hang;
+    std::atomic<bool> running_flag{true};
+    unsigned bus_cycles = 0;
+    const auto start = [&] {
+        return wr::start_wireless_audio_ready(
+            h.wireless_audio, [&] { return hang.worker(); },
+            [&](aa::core::Milliseconds) -> aa::core::Result<void> {
+                ++bus_cycles;
+                return {};
+            },
+            [&] { return h.service.state(); }, *h.server, &h.broker, {},
+            // Ends the wait where nothing else does (before the fix).
+            std::chrono::steady_clock::now() + 5s, running_flag, 200ms);
+    };
+    // The first start times out in open(), the second behind the parked worker.
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        SCOPED_TRACE(attempt);
+        bus_cycles = 0;
+        const auto began = std::chrono::steady_clock::now();
+        const auto startup = start();
+        EXPECT_LT(std::chrono::steady_clock::now() - began, 2s);
+        EXPECT_FALSE(startup.stopped);
+        ASSERT_TRUE(startup.opened);
+        ASSERT_FALSE(startup.opened->has_value());
+        EXPECT_EQ(startup.opened->error().code(), ErrorCode::timeout);
+        EXPECT_FALSE(startup.worker);
+        EXPECT_GT(bus_cycles, 5U);
+        EXPECT_EQ(h.wireless_audio.retiring_count(), 1U);
+        EXPECT_EQ(hang.state->opens.load(), 1U);  // never two opens at once
+    }
+    {
+        // The old open ends halfway and the new one hangs: one limit for both.
+        HangingOpen next;
+        std::jthread later{[&] { std::this_thread::sleep_for(600ms); hang.release(); }};
+        const auto began = std::chrono::steady_clock::now();
+        const auto startup = wr::start_wireless_audio_ready(
+            h.wireless_audio, [&] { return next.worker(); },
+            [](aa::core::Milliseconds) -> aa::core::Result<void> { return {}; },
+            [&] { return h.service.state(); }, *h.server, &h.broker, {},
+            std::chrono::steady_clock::now() + 5s, running_flag, 1000ms);
+        EXPECT_LT(std::chrono::steady_clock::now() - began, 1400ms);
+        ASSERT_TRUE(startup.opened);
+        EXPECT_FALSE(startup.opened->has_value());
+        EXPECT_EQ(next.state->opens.load(), 1U);
+    }
+    ASSERT_TRUE(h.wireless_audio.wait_one_for(3s));
+    const auto startup = start();
+    ASSERT_TRUE(startup.opened);
+    EXPECT_TRUE(startup.opened->has_value());
+    EXPECT_TRUE(startup.worker);
+}
+
+[[noreturn]] void shut_down_with_a_hung_open() {
+    ::alarm(10);  // before the fix this never returned
+    const HangingOpen hang;
+    {
+        wr::WirelessAudioLifecycle lifecycle;
+        auto worker = hang.worker();
+        const wr::RetireAudioAtEnd retire{lifecycle, worker};
+    }
+    std::exit(wr::finish_process(0) + 1);  // not reached
+}
+
+// The whole shutdown, in a process of its own: the parked worker never comes
+// back, and the process still ends with the status it was given.
+TEST(ManagedSupervisorDeathTest, HungAudioOpenDoesNotBlockProcessExit) {
+    GTEST_FLAG_SET(death_test_style, "threadsafe");
+    const auto began = std::chrono::steady_clock::now();
+    EXPECT_EXIT(shut_down_with_a_hung_open(), ::testing::ExitedWithCode(0), "never finished opening");
+    EXPECT_LT(std::chrono::steady_clock::now() - began, 8s);
+}
+
 TEST(ManagedSupervisor, StartProjectionFailsWhenListenerDrainCannotClearStaleBacklog) {
     RealVideoHarness h;
     h.approved.push_back({{7}, kWiredIdentity, aa::trust::IdentityStrength::serial_backed});

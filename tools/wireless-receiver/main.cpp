@@ -68,9 +68,15 @@ int run_wireless_projection(const Options& options, app::WirelessReceiver& recei
         running.store(false);
         return 1;
     }
-    if (startup.stopped || !startup.opened || !startup.worker) {
-        return 0;
+    if (startup.stopped || !startup.opened) return 0;
+    if (!startup.worker) {
+        // The sound output did not open within the limit. Fail this start; the
+        // next one waits, again with a limit, for the stuck open to return.
+        report("audio output open", startup.opened->error().code());
+        log_line(aa::audio::audio_failure_event_json("audio_open", startup.opened->error().code(), {}));
+        return 3;
     }
+    const RetireAudioAtEnd retire_audio{lifecycle, startup.worker};
     auto& audio_sink = *startup.worker;
     const auto& opened = *startup.opened;
     if (const auto report_sink = audio_sink.sink_report();
@@ -802,5 +808,5 @@ int main(int argc, char **argv) {
     aa::diagnostics::StdoutLogScope logging{aa::wireless_receiver::running};
     const int code = aa::wireless_receiver::receiver_main(argc, argv);
     const auto error = logging.log.finish();
-    return code != 0 ? code : (error ? 1 : 0);
+    return aa::wireless_receiver::finish_process(code != 0 ? code : (error ? 1 : 0));
 }

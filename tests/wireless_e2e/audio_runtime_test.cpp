@@ -536,6 +536,7 @@ struct RuntimeFixture final {
     // The phone's credit window (AudioCreditPolicy). 1 (stop-and-wait) unless a
     // test sets it; the wireless receiver's default is audio::kWirelessCreditWindow.
     std::uint32_t credit_window{1};
+    std::chrono::milliseconds open_limit{audio::AudioRenderWorker::kDefaultOpenLimit};
     // Admit whichever approved phone the helper observes (reconnect_observed) instead of
     // naming `identity`, as the supervisor's wireless run does.
     bool admit_observed{false};
@@ -605,7 +606,7 @@ struct RuntimeFixture final {
             custom_open ? custom_open : make_gated_router(gate),
             audio::AudioRenderWorker::monotonic_now,
             audio::AudioRenderWorker::kDefaultAckReleaseDrainTimeout,
-            audio::AudioCreditPolicy{credit_window});
+            audio::AudioCreditPolicy{credit_window}, open_limit);
         ASSERT_TRUE(audio_worker->ready());
         ASSERT_EQ(audio_worker->credit_window(), credit_window);
 
@@ -2067,6 +2068,113 @@ TEST(WirelessAudioRuntime, LosslessWindowFourWriteErrorBypassReopensAndResumes) 
     EXPECT_NE(output.find("\"event\":\"audio_stall_bypass\""), std::string::npos) << output;
     EXPECT_EQ(output.find("ipc_queue_full"), std::string::npos) << output;
     EXPECT_EQ(output.find("\"event\":\"err\""), std::string::npos) << output;
+}
+
+// Longest answer to GetState while the condition holds, or an hour if one failed.
+template <typename While>
+Clock::duration slowest_bus_answer(RuntimeFixture& f, While&& more) {
+    Clock::duration slowest{};
+    unsigned answers = 0;
+    while (more()) {
+        const auto asked = Clock::now();
+        if (!f.consumer_client->get_state()) return 1h;
+        slowest = std::max(slowest, Clock::now() - asked);
+        ++answers;
+        std::this_thread::sleep_for(10ms);
+    }
+    return answers > 5 ? slowest : 1h;
+}
+
+// #520: the replacement sink hangs while the phone keeps sending audio. D-Bus
+// still answers, and at the limit the run ends without waiting for the thread.
+TEST(WirelessAudioRuntime, HungSinkReopenKeepsAnsweringTheBus) {
+    StdoutCapture capture;
+    int exit_code = -1;
+    Clock::duration slowest{};
+    Clock::duration took{};
+    {
+        RuntimeFixture f;
+        f.credit_window = kLosslessWindow;
+        f.open_limit = 2s;
+        f.gate->fail_first_write = true;
+        f.keep_running = [](const auto&, const auto&) { return true; };
+        std::promise<void> release;
+        std::atomic<unsigned> opens{0};
+        f.custom_open = [&, released = release.get_future().share()](const audio::RouterConfig& config) {
+            // Bounded only so that a regression fails instead of hanging.
+            if (++opens > 1) { (void)released.wait_for(15s); }
+            return make_gated_router(f.gate)(config);
+        };
+        ASSERT_NO_FATAL_FAILURE(f.start(Clock::now() + 30s));
+        ASSERT_TRUE(f.backend->wait_authorized(1));
+        auto phone_res = PhonePeer::connect(f.port);
+        ASSERT_TRUE(phone_res);
+        auto phone = std::move(phone_res).value();
+        ASSERT_NO_FATAL_FAILURE(phone->handshake_and_open_av(-7));
+        ASSERT_TRUE(phone->send_msg(100, av_data_msg(1'000'000'000ULL, pcm_50ms())));
+        const auto until = Clock::now() + 5s;
+        while (opens.load() < 2 && Clock::now() < until) { std::this_thread::sleep_for(2ms); }
+        ASSERT_EQ(opens.load(), 2U);
+        const auto began = Clock::now();
+        ASSERT_TRUE(phone->send_msg(100, av_data_msg(1'050'000'000ULL, pcm_50ms())));
+        slowest = slowest_bus_answer(f, [&] { return Clock::now() < began + 1500ms; });
+        exit_code = f.join_runtime();
+        took = Clock::now() - began;
+        release.set_value();
+        phone->close();
+    }
+    const auto output = capture.stop();
+    EXPECT_LT(slowest, 700ms);
+    EXPECT_LT(took, 2s + wr::kAudioStopLimit - 1s);
+    EXPECT_EQ(exit_code, 1) << output;
+}
+
+// #520: the sink fails, and opening its replacement never returns. A stop still
+// ends the run, answering D-Bus meanwhile, reports the audio timeout, and leaves
+// the worker to its owner.
+TEST(WirelessAudioRuntime, HungSinkReopenDoesNotBlockTheEndOfTheRun) {
+    StdoutCapture capture;
+    std::string output;
+    int exit_code = -1;
+    Clock::duration took{};
+    Clock::duration slowest{};
+    bool worker_left = false;
+    {
+        RuntimeFixture f;
+        f.keep_running = [](const auto&, const auto&) { return true; };
+        f.gate->fail_first_write = true;
+        std::promise<void> release;
+        std::atomic<unsigned> opens{0};
+        f.custom_open = [&, released = release.get_future().share()](const audio::RouterConfig& config) {
+            // Bounded only so that a regression fails instead of hanging.
+            if (++opens > 1) { (void)released.wait_for(15s); }
+            return make_gated_router(f.gate)(config);
+        };
+        ASSERT_NO_FATAL_FAILURE(f.start(Clock::now() + 30s));
+        ASSERT_TRUE(f.backend->wait_authorized(1));
+        auto phone_res = PhonePeer::connect(f.port);
+        ASSERT_TRUE(phone_res);
+        auto phone = std::move(phone_res).value();
+        ASSERT_NO_FATAL_FAILURE(phone->handshake_and_open_av(-7));
+        ASSERT_TRUE(phone->send_msg(100, av_data_msg(1'000'000'000ULL, pcm_50ms())));
+        const auto until = Clock::now() + 5s;
+        while (opens.load() < 2 && Clock::now() < until) { std::this_thread::sleep_for(2ms); }
+        ASSERT_EQ(opens.load(), 2U);
+        const auto began = Clock::now();
+        wr::running.store(false);
+        slowest = slowest_bus_answer(f, [&] { return Clock::now() < began + wr::kAudioStopLimit - 1s; });
+        exit_code = f.join_runtime();
+        took = Clock::now() - began;
+        worker_left = !f.audio_worker->thread_exited();
+        release.set_value();
+        phone->close();
+    }
+    output = capture.stop();
+    EXPECT_LT(slowest, 700ms);
+    EXPECT_LT(took, wr::kAudioStopLimit + 3s);
+    EXPECT_TRUE(worker_left);
+    EXPECT_EQ(exit_code, 1) << output;
+    EXPECT_NE(output.find("audio_finish"), std::string::npos) << output;
 }
 
 // A reconnect while session 1's window is queued behind a blocked (then failing)

@@ -70,7 +70,10 @@ public:
         OpenRouter open = AudioRouter::open,
         IdleClock idle_clock = monotonic_now,
         std::chrono::milliseconds ack_release_timeout = kDefaultAckReleaseDrainTimeout,
-        AudioCreditPolicy credit = {});
+        AudioCreditPolicy credit = {},
+        std::chrono::milliseconds open_limit = kDefaultOpenLimit);
+    // Joins the thread. A caller that must not wait for one stuck in open()
+    // checks wait_exited_for() first and keeps the worker alive instead (#520).
     ~AudioRenderWorker();
     AudioRenderWorker(const AudioRenderWorker&) = delete;
     AudioRenderWorker& operator=(const AudioRenderWorker&) = delete;
@@ -80,6 +83,16 @@ public:
     // is still pending after `timeout`; otherwise returns the startup result.
     [[nodiscard]] std::optional<core::Result<void>>
     wait_ready_for(std::chrono::milliseconds timeout);
+    // The longest a sound output may take to open (#520). An open that works has
+    // two 2 s bounds of its own; one waiting on a hung sound server has none.
+    static constexpr std::chrono::milliseconds kDefaultOpenLimit{10'000};
+    // Fails the worker (timeout) when replacing a failed sink has taken longer
+    // than the limit. The thread itself stays in open() until that returns.
+    // submit() and take_completion() check it too; an owner without a session
+    // calls it itself.
+    void expire_reopen();
+    // A failed sink is being replaced, or stuck being replaced.
+    [[nodiscard]] bool reopening() const;
     // Non-blocking check and bounded wait for worker thread exit, used by the
     // supervisor to reap cancelled startup workers off the dispatch path.
     [[nodiscard]] bool thread_exited() const noexcept;
@@ -367,6 +380,7 @@ private:
                std::optional<AudioDispatchObservation> parent = {},
                std::optional<RenderFailureSnapshot> snapshot = {},
                std::optional<WorkerAdmission> admission = {});
+    void expire_reopen_locked();
     void maybe_bypass_locked(core::Nanoseconds now);
     void enter_bypass_locked(const char* trigger);
     void reconcile_bypass_locked(const RenderStep& step);
@@ -415,6 +429,7 @@ private:
     AudioRouter* router_{};
     bool in_flight_{};
     SinkState sink_state_{SinkState::ready};
+    Clock::time_point reopen_until_{}; // while reopening
     unsigned ack_sending_{0};
     std::optional<AudioRejectionSnapshot> frozen_rejection_;
     AvCreditLedger credit_ledger_;
@@ -425,6 +440,7 @@ private:
     bool stopped_{};
     const IdleClock idle_clock_;
     const std::chrono::milliseconds ack_release_timeout_;
+    const std::chrono::milliseconds open_limit_;
     bool output_established_{};
     std::optional<core::Nanoseconds> idle_since_;
     std::optional<std::uint64_t> idle_resume_id_;

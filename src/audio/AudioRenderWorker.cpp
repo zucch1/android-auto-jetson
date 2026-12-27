@@ -175,10 +175,12 @@ AudioRenderWorker::AudioRenderWorker(RouterConfig config,
                                      OpenRouter open,
                                      IdleClock idle_clock,
                                      std::chrono::milliseconds ack_release_timeout,
-                                     AudioCreditPolicy credit)
+                                     AudioCreditPolicy credit,
+                                     std::chrono::milliseconds open_limit)
     : telemetry_(std::move(telemetry)),
       idle_clock_(std::move(idle_clock)),
       ack_release_timeout_(std::max(std::chrono::milliseconds{1}, ack_release_timeout)),
+      open_limit_(std::max(std::chrono::milliseconds{1}, open_limit)),
       credit_window_(std::clamp<std::uint32_t>(credit.window, 1, AudioCreditPolicy::kMaxWindow)),
       lossless_(config.playout.enabled && config.playout.lossless),
       capacity_scale_(lossless_ ? lossless_scale(config) + (credit_window_ > 1 ? credit_window_ : 0)
@@ -460,9 +462,10 @@ AudioRenderWorker::submit(const protocol::MessageView& message, channels::AvDeli
     if (telemetry_.on_input) { telemetry_.on_input(message, receiver_input_at); }
     SettlementDiagnostics diagnostics{telemetry_};
     std::unique_lock lock(mutex_);
-    cv_.wait(lock, [&] {
-        return sink_state_ != SinkState::reopening || stopping_ || failure_;
-    });
+    // Never waits for a sink being replaced: the caller is the session thread,
+    // which also answers D-Bus (#520). The arrival is queued for the new sink and
+    // its ACK held until the reopen ends, so the phone's window bounds the queue.
+    expire_reopen_locked();
     if (failure_) {
         last_queue_rejection_ = failure_queue_rejection_;
         return *failure_;
@@ -513,7 +516,11 @@ AudioRenderWorker::submit(const protocol::MessageView& message, channels::AvDeli
         return Error{ErrorCode::protocol_payload_oversize};
     }
     maybe_bypass_locked(monotonic_now());
-    if (bypass_since_ && bypass_epoch_ == session_epoch_) {
+    const bool reopening = sink_state_ == SinkState::reopening;
+    if (reopening && credits_[*role].empty() && deferred_[*role].empty()) {
+        seed_credits_locked(*role); // as exit_bypass_locked() does for later arrivals
+    }
+    if (!reopening && bypass_since_ && bypass_epoch_ == session_epoch_) {
         ++bypass_dropped_;
         note_unacked_locked(*role);
         completed_.push_back(id);
@@ -735,6 +742,7 @@ std::optional<channels::AvDeliveryId>
 AudioRenderWorker::take_completion_with_epoch(std::uint64_t& session_epoch,
                                               Clock::time_point until) {
     std::unique_lock lock(mutex_);
+    expire_reopen_locked();
     maybe_bypass_locked(monotonic_now());
     cv_.wait_until(lock, until, [&] {
         return (sink_state_ != SinkState::reopening && !completed_.empty()) ||
@@ -1070,8 +1078,27 @@ void AudioRenderWorker::latch(Error error, AudioFailureOrigin origin,
     cv_.notify_all();
 }
 
+void AudioRenderWorker::expire_reopen_locked() {
+    if (sink_state_ == SinkState::reopening && !failure_ && !stopping_ && Clock::now() >= reopen_until_) {
+        latch(Error{ErrorCode::timeout}, AudioFailureOrigin::open);
+    }
+}
+
+void AudioRenderWorker::expire_reopen() {
+    std::lock_guard lock(mutex_);
+    expire_reopen_locked();
+}
+
+bool AudioRenderWorker::reopening() const {
+    std::lock_guard lock(mutex_);
+    return sink_state_ == SinkState::reopening;
+}
+
 void AudioRenderWorker::maybe_bypass_locked(core::Nanoseconds now) {
-    if (bypass_since_ || !in_flight_ || stopping_ || failure_) { return; }
+    // A sink being replaced has its own limit (expire_reopen_locked).
+    if (bypass_since_ || !in_flight_ || stopping_ || failure_ || sink_state_ == SinkState::reopening) {
+        return;
+    }
     // Lossless: the sink may still recover; until the bound that is latency.
     if (lossless_ && now.count - step_entered_.count < emergency_backlog_ns_) { return; }
     for (const auto& pending : deferred_) {
@@ -1157,9 +1184,10 @@ void AudioRenderWorker::exit_bypass_locked(const char* outcome) {
     }
     bypass_in_flight_.clear();
     // Every arrival during the bypass was released at once: the phone holds
-    // its whole window again.
+    // its whole window again. Only arrivals queued during a reopen can still
+    // wait for credit; their role was seeded then.
     for (std::size_t index = 0; index < credits_.size(); ++index) {
-        if (credits_[index].empty()) { seed_credits_locked(index); }
+        if (credits_[index].empty() && deferred_[index].empty()) { seed_credits_locked(index); }
     }
     dropped_total_ += bypass_dropped_;
     bypass_logs_.push_back(
@@ -1635,6 +1663,7 @@ void AudioRenderWorker::run(RouterConfig config, const OpenRouter& open) {
                          consecutive_reopens_ < kMaxConsecutiveReopens;
                 if (reopen) {
                     sink_state_ = SinkState::reopening;
+                    reopen_until_ = Clock::now() + open_limit_;
                     if (same_epoch && !bypass_since_) {
                         enter_bypass_locked("sink_write_error");
                     }
@@ -1710,8 +1739,8 @@ void AudioRenderWorker::run(RouterConfig config, const OpenRouter& open) {
             }
         }
         if (reopen) {
-            // Arrivals keep dropping and ACKing while the failed sink is
-            // replaced; the new route anchors on its first arrival.
+            // Arrivals queue while the failed sink is replaced; the new route
+            // anchors on the first of them.
             local_router.close();
             lifetime = accumulate_router_stats(lifetime, local_router.report().stats);
             ++sink_reopens;
@@ -1741,6 +1770,10 @@ void AudioRenderWorker::run(RouterConfig config, const OpenRouter& open) {
                 log_sink_selected(report_snapshot, "reopen", telemetry_);
                 lock.lock();
                 sink_state_ = SinkState::ready;
+                // Credit waits count from here: the new sink has not stalled.
+                for (auto& pending : deferred_) {
+                    for (auto& entry : pending) { entry.since = monotonic_now(); }
+                }
                 if (stopping_) {
                     router_ = nullptr;
                     if (bypass_since_) { exit_bypass_locked("stopped"); }

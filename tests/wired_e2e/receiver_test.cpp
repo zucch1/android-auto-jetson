@@ -4640,7 +4640,8 @@ TEST(WiredReceiver, StopDuringSinkReopenNeverRepublishesRouter) {
     EXPECT_EQ(gate->destroyed, 2U);
 }
 
-TEST(WiredReceiver, SinkRecoveryBlocksPcmAdmissionAndAckWhileSelectionLogBlocked) {
+// The caller is never held (#520); the ACK is, which stops the phone.
+TEST(WiredReceiver, SinkRecoveryQueuesPcmAndHoldsItsAckWhileSelectionLogBlocked) {
     ReceiverLogScope logging{g_running};
     auto gate = std::make_shared<RenderGate>();
     gate->first_write_delay = std::chrono::milliseconds{3000}; // released explicitly below
@@ -4712,10 +4713,9 @@ TEST(WiredReceiver, SinkRecoveryBlocksPcmAdmissionAndAckWhileSelectionLogBlocked
 
     {
         std::unique_lock lock(probe_mutex);
-        (void)probe_cv.wait_for(lock, std::chrono::milliseconds{60},
-                                [&] { return submit_returned || take_returned; });
-        EXPECT_FALSE(submit_returned)
-            << "PCM was admitted while wired sink-selection logging was blocked";
+        EXPECT_TRUE(probe_cv.wait_for(lock, std::chrono::seconds{1}, [&] { return submit_returned; }))
+            << "submit() waited while wired sink-selection logging was blocked";
+        (void)probe_cv.wait_for(lock, std::chrono::milliseconds{60}, [&] { return take_returned; });
         EXPECT_FALSE(take_returned)
             << "ACK/completion proceeded while wired sink-selection logging was blocked";
     }

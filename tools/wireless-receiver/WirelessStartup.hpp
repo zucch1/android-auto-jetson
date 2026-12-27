@@ -8,6 +8,12 @@
 // StopProjection, or bus/process exit), moves the still-opening worker out of
 // the dispatch path instead of joining its synchronous router open on the
 // supervisor thread.
+//
+// Nothing here waits without a limit for an open that never returns (#520): a
+// start fails with `timeout` after the open limit, and at shutdown a worker
+// still stuck is abandoned. Its thread uses the worker's memory and the
+// process's globals, so that memory is never freed and the process must end
+// through finish_process(), which skips destructors of statics.
 
 #include "ManagedVideo.hpp"
 
@@ -22,6 +28,8 @@
 #include <atomic>
 #include <chrono>
 #include <cstddef>
+#include <cstdio>
+#include <cstdlib>
 #include <functional>
 #include <memory>
 #include <optional>
@@ -34,6 +42,9 @@ class WirelessAudioLifecycle final {
 public:
     WirelessAudioLifecycle() = default;
     ~WirelessAudioLifecycle() { drain_all(); }
+
+    // How long shutdown waits for a stuck worker before abandoning it.
+    static constexpr std::chrono::milliseconds kDrainLimit{2'000};
     WirelessAudioLifecycle(const WirelessAudioLifecycle&) = delete;
     WirelessAudioLifecycle& operator=(const WirelessAudioLifecycle&) = delete;
 
@@ -71,17 +82,54 @@ public:
     [[nodiscard]] bool has_retiring() const noexcept { return !retiring_.empty(); }
     [[nodiscard]] std::size_t retiring_count() const noexcept { return retiring_.size(); }
 
-    void drain_all() {
+    void drain_all(std::chrono::milliseconds limit = kDrainLimit) {
+        const auto until = std::chrono::steady_clock::now() + limit;
+        for (auto& worker : retiring_) worker->stop();
         for (auto& worker : retiring_) {
-            if (worker) worker->stop();
+            const auto left = std::chrono::ceil<std::chrono::milliseconds>(
+                until - std::chrono::steady_clock::now());
+            if (!worker->wait_exited_for(left)) abandoned().push_back(std::move(worker));
         }
         retiring_.clear();
     }
 
+    // Threads this process can neither end nor join.
+    [[nodiscard]] static bool has_abandoned() { return !abandoned().empty(); }
+
 private:
+    // Leaked on purpose, so no destructor ever joins them.
+    static std::vector<std::unique_ptr<audio::AudioRenderWorker>>& abandoned() {
+        static auto* workers = new std::vector<std::unique_ptr<audio::AudioRenderWorker>>;
+        return *workers;
+    }
+
     std::vector<std::unique_ptr<audio::AudioRenderWorker>> retiring_{};
 };
 
+// Parks the projection's worker when the projection ends, however it ends.
+struct RetireAudioAtEnd final {
+    WirelessAudioLifecycle& lifecycle;
+    std::unique_ptr<audio::AudioRenderWorker>& worker;
+    RetireAudioAtEnd(WirelessAudioLifecycle& owner, std::unique_ptr<audio::AudioRenderWorker>& held)
+        : lifecycle(owner), worker(held) {}
+    RetireAudioAtEnd(const RetireAudioAtEnd&) = delete;
+    RetireAudioAtEnd& operator=(const RetireAudioAtEnd&) = delete;
+    ~RetireAudioAtEnd() { lifecycle.retire(std::move(worker)); }
+};
+
+// The last step of main(), once the log is finished. Returns the exit status,
+// or ends the process here when an abandoned audio thread is still running:
+// returning from main() would destroy the statics that thread uses.
+[[nodiscard]] inline int finish_process(int status) {
+    if (WirelessAudioLifecycle::has_abandoned()) {
+        std::fputs("aa-wireless-receiver: the sound output never finished opening; "
+                   "ending the process without it\n", stderr);
+        std::_Exit(status);
+    }
+    return status;
+}
+
+// `opened` without `worker`: the open did not finish within the limit.
 struct WirelessAudioStartupResult final {
     std::unique_ptr<audio::AudioRenderWorker> worker{};
     std::optional<core::Result<void>> opened{};
@@ -99,7 +147,8 @@ inline WirelessAudioStartupResult start_wireless_audio_ready(
     const std::function<bool(ipc::StateSnapshot, const std::optional<trust::TransportIdentity>&)>&
         keep_running,
     std::chrono::steady_clock::time_point deadline,
-    const std::atomic<bool>& running_flag) {
+    const std::atomic<bool>& running_flag,
+    std::chrono::milliseconds open_limit = audio::AudioRenderWorker::kDefaultOpenLimit) {
     const auto compute_slice = [&](std::chrono::steady_clock::time_point now) {
         const auto slice_cap =
             (managed_video != nullptr) ? std::chrono::milliseconds{5}
@@ -139,9 +188,15 @@ inline WirelessAudioStartupResult start_wireless_audio_ready(
     // Wait non-blockingly for any previously retired opening worker to exit
     // before opening another audio route so two opens never overlap on the
     // audio device, while keeping bus and video broker dispatch responsive.
+    const auto open_timeout = [] {
+        return WirelessAudioStartupResult{nullptr, Error{ErrorCode::timeout}, std::nullopt, false};
+    };
+    // One budget for the old worker and the new open together.
+    const auto open_until = std::chrono::steady_clock::now() + open_limit;
     while (lifecycle.has_retiring()) {
         lifecycle.reap();
         if (!lifecycle.has_retiring()) break;
+        if (std::chrono::steady_clock::now() >= open_until) return open_timeout();
         if (auto stop = pump_control_and_video()) {
             return std::move(*stop);
         }
@@ -160,6 +215,10 @@ inline WirelessAudioStartupResult start_wireless_audio_ready(
         if (auto stop = pump_control_and_video()) {
             lifecycle.retire(std::move(worker));
             return std::move(*stop);
+        }
+        if (std::chrono::steady_clock::now() >= open_until) {
+            lifecycle.retire(std::move(worker));
+            return open_timeout();
         }
         if (auto ready = worker->wait_ready_for(compute_slice(std::chrono::steady_clock::now()))) {
             return {std::move(worker), std::move(ready), std::nullopt, false};
