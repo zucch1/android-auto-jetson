@@ -222,8 +222,10 @@ def build(stage, output, architecture):
         files = sorted(path for path in (payload / "usr").rglob("*") if path.is_file())
         installed_size = sum((path.stat().st_size + 1023) // 1024 for path in files)
         template = regular_file(ROOT / "packaging/debian/control", ROOT).read_text()
-        write_metadata(control / "control",
-                       control_file(template, version, architecture, installed_size).encode())
+        fields = control_file(template, version, architecture, installed_size)
+        if not git("status", "--porcelain"):  # a changed checkout is no commit
+            fields += f"X-AA-Source-Commit: {git('rev-parse', 'HEAD')}\n"
+        write_metadata(control / "control", fields.encode())
         private_paths = (b"/home/", b"/root/", os.fsencode(ROOT), os.fsencode(stage))
         checksums = []
         for path in files:
