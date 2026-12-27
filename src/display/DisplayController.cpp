@@ -279,6 +279,7 @@ struct DisplayController::Impl final {
     // preserves the ORIGINAL startup error. A confirmed stop simply keeps the
     // pre-start idle state.
     void rollback_projection_start() noexcept {
+        if (config.screen_only) return;
         const auto stopped = control.stop_projection();
         if (!stopped.has_value()) {
             reconcile_failed_stop();
@@ -296,6 +297,17 @@ core::Result<DisplayController> DisplayController::attach(Deps deps, DisplayConf
         return owner.error();
     }
     if (!owner.value().has_value()) {
+        return DisplayController(std::move(impl));
+    }
+    if (impl->config.screen_only) {
+        const auto capabilities = impl->control.get_extended_capabilities();
+        if (!capabilities) return capabilities.error();
+        const auto mode = capabilities.value().find("resources.mode");
+        if (mode == capabilities.value().end() || mode->second != "managed") {
+            return Error{ErrorCode::session_illegal_transition};
+        }
+        impl->receiver = std::move(owner.value().value());
+        impl->state = DisplayState::idle;
         return DisplayController(std::move(impl));
     }
     const auto registered = impl->control.register_consumer(impl->config.consumer_name);
@@ -359,9 +371,11 @@ core::Result<void> DisplayController::start_projection(const ipc::VideoSocketPat
     if (impl_->state != DisplayState::idle) {
         return Error{ErrorCode::session_illegal_transition};
     }
-    const auto started = impl_->control.start_projection();
-    if (!started.has_value()) {
-        return started.error();
+    if (!impl_->config.screen_only) {
+        const auto started = impl_->control.start_projection();
+        if (!started.has_value()) {
+            return started.error();
+        }
     }
     impl_->active_caps = impl_->config.caps;
     std::unique_ptr<DecodeSession> session;
@@ -423,7 +437,7 @@ core::Result<void> DisplayController::stop_projection() {
     if (impl_->state != DisplayState::projecting && impl_->state != DisplayState::stop_failed) {
         return Error{ErrorCode::session_illegal_transition};
     }
-    const auto stopped = impl_->control.stop_projection();
+    const auto stopped = impl_->config.screen_only ? core::Result<void>{} : impl_->control.stop_projection();
     if (stopped.has_value()) {
         impl_->release_media();
         impl_->state = DisplayState::idle;
@@ -514,6 +528,12 @@ core::Result<std::size_t> DisplayController::pump(Milliseconds wait) {
                 break;
             }
             if (code == ErrorCode::transport_closed) {
+                if (impl_->config.screen_only) {
+                    // The session ended or restarts: release the decoder now,
+                    // so the consumer can confirm this attachment retired.
+                    impl_->clear_registration();
+                    return status.error();
+                }
                 if (!impl_->eof && impl_->session) {
                     impl_->eof = true;
                     const auto ended = impl_->session->end_of_stream();
@@ -620,7 +640,9 @@ void DisplayController::shutdown() noexcept {
     if (!impl_) {
         return;
     }
-    if (impl_->state == DisplayState::projecting || impl_->state == DisplayState::stop_failed) {
+    if (impl_->config.screen_only) {
+        // Nothing was registered or started.
+    } else if (impl_->state == DisplayState::projecting || impl_->state == DisplayState::stop_failed) {
         // Best-effort contract teardown (stop + unregister) then media
         // release and cleared state - stop_failed is handled DIRECTLY here,
         // never via a temporary idle, and teardown runs no reconciliation.

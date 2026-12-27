@@ -7,6 +7,7 @@
 #include <cerrno>
 #include <charconv>
 #include <csignal>
+#include <sys/socket.h>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -80,7 +81,7 @@ bool read_line_interruptible(int stdin_fd, int sig_read_fd, std::string& buffer,
 }
 
 constexpr const char* kUsage =
-    "usage: aa-test-grantor [--consumer-name NAME] [--stdin] [--help]\n"
+    "usage: aa-test-grantor [--consumer-name NAME] [--input-token-fd N] [--stdin] [--help]\n"
     "  Test-only resource grantor for org.custom.AndroidAutoReceiver1 (1.22.0, #269).\n"
     "  Reads commands from stdin (one per line) and writes ok/err lines to stdout:\n"
     "    caps\n"
@@ -97,6 +98,14 @@ constexpr const char* kUsage =
     "    wait-signal [timeout_ms=1000]\n"
     "    unregister\n"
     "    register\n"
+    "    candidate|yes|no|outcome <request>\n"
+    "    adopt|lookup <address> <adapter>\n"
+    "    visible yes|no\n"
+    "    video | video-path <path> | video-profile <profile>\n"
+    "    video-support <path> <cause|->\n"
+    "    report-path <projection> <path|-> <cause|->\n"
+    "    apply | apply-status\n"
+    "    send-input-token (to the screen process, needs --input-token-fd)\n"
     "    quit\n";
 
 bool parse_u64(std::string_view text, std::uint64_t& out) {
@@ -143,6 +152,8 @@ std::vector<std::string> split_tokens(const std::string& line) {
 
 int main(int argc, char** argv) {
     std::string consumer_name;
+    std::uint32_t input_token_fd_option = 0;
+    int input_token_fd = -1;
     for (int i = 1; i < argc; ++i) {
         const std::string_view arg{argv[i]};
         if (arg == "--help" || arg == "-h") {
@@ -158,6 +169,12 @@ int main(int argc, char** argv) {
                 return 2;
             }
             consumer_name = argv[++i];
+            continue;
+        }
+        if (arg == "--input-token-fd" && i + 1 < argc && parse_u32(argv[i + 1], input_token_fd_option) &&
+            input_token_fd_option <= 1023) {
+            input_token_fd = static_cast<int>(input_token_fd_option);
+            ++i;
             continue;
         }
         std::fprintf(stderr, "aa-test-grantor: unknown option: %s\n", argv[i]);
@@ -221,6 +238,89 @@ int main(int argc, char** argv) {
             continue;
         }
         const std::string_view cmd = tokens[0];
+        const auto answer = [&](const auto& result) {
+            if (!result) print_error(cmd, result.error());
+            else std::cout << "ok " << cmd << std::endl;
+        };
+        if (tokens.size() == 1 && (cmd == "video" || cmd == "apply-status")) {
+            const auto fields = cmd == "video" ? client.get_video_settings() : client.get_apply_status();
+            if (!fields) print_error(cmd, fields.error());
+            else print_map("ok " + tokens[0], fields.value());
+            continue;
+        }
+        if (tokens.size() == 1 && cmd == "apply") {
+            const auto outcome = client.apply_settings_now();
+            if (!outcome) print_error(cmd, outcome.error());
+            else std::cout << "ok apply outcome=" << outcome.value() << std::endl;
+            continue;
+        }
+        if (tokens.size() == 2 && cmd == "video-path") {
+            answer(client.set_video_path(tokens[1]));
+            continue;
+        }
+        if (tokens.size() == 2 && cmd == "video-profile") {
+            answer(client.set_video_profile(tokens[1]));
+            continue;
+        }
+        if (tokens.size() == 2 && cmd == "visible" && (tokens[1] == "yes" || tokens[1] == "no")) {
+            answer(client.set_screen_visible(tokens[1] == "yes"));
+            continue;
+        }
+        // "-" stands for an empty path or cause.
+        const auto word = [&](std::size_t index) {
+            return tokens[index] == "-" ? std::string{} : tokens[index];
+        };
+        if (tokens.size() == 3 && cmd == "video-support") {
+            answer(client.report_video_support(tokens[1], word(2)));
+            continue;
+        }
+        std::uint64_t number = 0;
+        if (tokens.size() == 4 && cmd == "report-path" && parse_u64(tokens[1], number)) {
+            answer(client.report_video_path(number, word(2), word(3), false));
+            continue;
+        }
+        if (tokens.size() == 3 && (cmd == "lookup" || cmd == "adopt")) {
+            // The address is an argument only: it is never printed.
+            const auto phone = cmd == "lookup" ? client.lookup_phone(tokens[1], tokens[2])
+                                               : client.adopt_bonded_phone(tokens[1], tokens[2]);
+            if (!phone) print_error(cmd, phone.error());
+            else std::cout << "ok " << cmd << " phone_id=" << phone.value().value << std::endl;
+            continue;
+        }
+        if (tokens.size() == 1 && cmd == "send-input-token") {
+            // The open token is a secret: it goes to the screen process over
+            // its private socket, never to stdout.
+            const auto fields = client.get_resources();
+            std::uint64_t token = 0;
+            const auto open = fields ? fields.value() : std::map<std::string, std::string>{};
+            const auto found = open.find("screen.open_token");
+            if (!fields) print_error(cmd, fields.error());
+            else if (found == open.end() || !parse_u64(found->second, token) || token == 0)
+                std::cout << "err send-input-token gate_closed" << std::endl;
+            else if (::send(input_token_fd, &token, sizeof(token), MSG_DONTWAIT | MSG_NOSIGNAL) != sizeof(token))
+                std::cout << "err send-input-token socket" << std::endl;
+            else std::cout << "ok send-input-token" << std::endl;
+            continue;
+        }
+        if (tokens.size() == 2 && parse_u64(tokens[1], number)) {
+            if (cmd == "candidate") {
+                const auto candidate = client.pairing_candidate({number});
+                if (!candidate) print_error(cmd, candidate.error());
+                else print_map("ok candidate", candidate.value());
+                continue;
+            }
+            if (cmd == "yes" || cmd == "no") {
+                answer(cmd == "yes" ? client.confirm_phone_pairing({number})
+                                    : client.cancel_phone_pairing({number}));
+                continue;
+            }
+            if (cmd == "outcome") {
+                const auto outcome = client.pairing_outcome({number});
+                if (!outcome) print_error(cmd, outcome.error());
+                else std::cout << "ok outcome value=" << outcome.value() << std::endl;
+                continue;
+            }
+        }
         if (cmd == "quit") {
             break;
         }
@@ -391,6 +491,14 @@ int main(int argc, char** argv) {
             auto sig = client.wait_signal(aa::core::Milliseconds{timeout_ms});
             if (!sig) {
                 print_error("wait-signal", sig.error());
+            } else if (sig.value().member == "PairingRequest" || sig.value().member == "PairingCompleted") {
+                std::cout << "ok signal member=" << sig.value().member << " request="
+                          << sig.value().request.value << " outcome="
+                          << (sig.value().outcome.empty() ? "none" : sig.value().outcome) << std::endl;
+            } else if (sig.value().member == "StateChanged") {
+                std::cout << "ok signal member=StateChanged projection="
+                          << (sig.value().projection == aa::ipc::ProjectionState::projecting ? "projecting" : "stopped")
+                          << std::endl;
             } else if (sig.value().member == "ResourceChanged") {
                 std::cout << "ok signal member=ResourceChanged incarnation=" << sig.value().incarnation
                           << " registration=" << sig.value().registration.value

@@ -135,6 +135,14 @@ struct DisplayConfig final {
     // receiver answers StartProjection before it listens, and the wired one
     // accepts only after it has opened the phone link (2 to 3 s on a restart).
     core::Milliseconds video_connect_budget{5000};
+    // Managed mode (docs/resource-handoff.md §3.2): attach only the screen
+    // beside the registered consumer. The controller then never registers and
+    // sends no StartProjection, StopProjection or viewport; attach() fails
+    // with session_illegal_transition unless the receiver is managed. When the
+    // receiver closes the video socket the media is released and the state is
+    // unavailable, so the owner attaches again. The shipped reference display
+    // never sets this.
+    bool screen_only{false};
 };
 
 // Dummy display consumer (task 24). Projection control ALWAYS travels the
