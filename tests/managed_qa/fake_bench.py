@@ -393,7 +393,7 @@ def helpers():
 
 
 def tool(words):
-    """pactl, systemctl, sudo, busctl, nmcli, iw, ip, resolvectl and the hands-free tool. Returns the exit status."""
+    """The system tools and the hands-free tool. Returns the exit status."""
     line = " ".join([NAME, *words])
     with open(os.environ["SHIM_LOG"], "a") as log:
         log.write(line + "\n")
@@ -404,8 +404,14 @@ def tool(words):
         return root(words[1:])
     if NAME == "pgrep":
         return int(not helpers())
-    if line.startswith("pactl load-module"):
-        print(42)
+    if line.startswith("pw-cli create-node"):
+        (HOME / "sink").write_text(line.split("node.name=")[1].split()[0])
+    elif line == "pw-cli destroy 42":
+        (HOME / "sink").unlink(missing_ok=True)
+    elif NAME == "pw-dump":
+        sink = {"id": 42, "type": "PipeWire:Interface:Node",
+                "info": {"props": {"node.name": (HOME / "sink").read_text()}}} if (HOME / "sink").exists() else None
+        print(json.dumps([{"id": 0, "type": "PipeWire:Interface:Core"}, *([sink] if sink else [])]))
     elif line.startswith("systemctl --user is-active"):
         return is_there("installed-receiver")
     elif line.startswith("systemctl is-active"):
@@ -434,7 +440,7 @@ def tool(words):
             HANDS_FREE.unlink(missing_ok=True)
         up = HANDS_FREE.exists() and not BLUETOOTH_OFF.exists()
         print(f"HFP={'up' if up else 'down'} Connected=b true (source=journal pw=absent)")
-    elif NAME not in ("resolvectl",) and line != "pactl unload-module 42":
+    elif NAME != "resolvectl":
         return 1
     return 0
 
