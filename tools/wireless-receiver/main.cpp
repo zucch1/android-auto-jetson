@@ -109,8 +109,7 @@ int run_wireless_projection(const Options& options, app::WirelessReceiver& recei
         }
     } end_runtime_session{runtime_settings};
     Media media{audio_sink, video_max_unacked, options.diagnostic_timing};
-    media.sensors.set_driving_limits(runtime_settings ? runtime_settings->driving_limits()
-                                                      : options.driving_limits);
+    media.sensors.set_driving_limits(options.driving_limits);  // Runtime::run() applies the saved choice
     const aa::tools::PlayoutOptions playout_options{
         options.audio_playout_ms, options.audio_catch_up_watermark_ms,
         runtime_settings ? runtime_settings->video_delay_ms(kWireless) : options.video_delay_ms,

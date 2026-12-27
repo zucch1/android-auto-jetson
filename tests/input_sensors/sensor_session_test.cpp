@@ -338,6 +338,24 @@ TEST(InputSensorsWireSession, DrivingStatusIsNeverListedWithoutATouchscreen) {
     }
 }
 
+TEST(InputSensorsWireSession, DrivingStatusTheCallerConfiguredIsListedOnce) {
+    auto services = service_descriptors(aa::input::CapabilityDescriptor::bench_defaults());
+    const auto part = [&services]<typename T>(std::type_identity<T>) -> T* {
+        for (auto& service : services) {
+            if (auto* found = std::get_if<T>(&service.configuration)) { return found; }
+        }
+        return nullptr;
+    };
+    const auto* video = part(std::type_identity<proto::VideoConfiguration>{});
+    auto* input = part(std::type_identity<proto::ButtonConfiguration>{});
+    auto* sensors = part(std::type_identity<proto::SensorConfiguration>{});
+    ASSERT_TRUE(video && input && sensors);
+    input->touchscreen = proto::TouchscreenSize{video->profiles.front().width, video->profiles.front().height};
+    sensors->kinds.push_back(proto::SensorKind::driving_status);
+    EXPECT_EQ(discover(services, false).sensors,
+              (std::vector<int>{sensor::SENSOR_NIGHT_MODE, sensor::SENSOR_DRIVING_STATUS_DATA}));
+}
+
 class InBandSession : public ::testing::Test {
 protected:
     aa::wired_receiver::StdoutLogScope logging{g_running};

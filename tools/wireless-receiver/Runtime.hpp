@@ -685,6 +685,10 @@ struct Runtime final {
         return {};
     }
     int run() {
+        // The saved driving_limits (#431) replaces the operator's flag, once per projection.
+        if (const auto* settings = bus.service().runtime_settings_policy()) {
+            media.sensors.set_driving_limits(settings->driving_limits());
+        }
         while (!stopping) {
             const auto turn = Clock::now();
             checkpoint();

@@ -510,6 +510,8 @@ struct RuntimeFixture final {
     ipc::ProjectionPolicy video_policy{.ready = true};
     // SetDayNight / GetDayNight (#221) when a test sets it before start().
     std::optional<ipc::DayNightSettings> day_night;
+    // The supervisor's runtime settings (#221) when a test sets them before start().
+    std::optional<ipc::RuntimeSettings> runtime_settings;
     std::unique_ptr<wr::Media> media;
     std::unique_ptr<app::WirelessReceiver> receiver;
     std::optional<wr::ManagedWifi> managed_wifi;
@@ -641,10 +643,11 @@ struct RuntimeFixture final {
             control.resource_incarnation = 42;
             managed_wifi.emplace(*helper_client);
         }
+        if (runtime_settings) video_policy.runtime = &*runtime_settings;
         auto bus_res = ipc::ControlBusService::start(
             control, {ids, *phones, &receiver->confirmation(),
                                    wr::projection_idr_gate(*receiver, wired),
-                                   (video_settings || managed_selection) ? &video_policy : nullptr,
+                                   (video_settings || managed_selection || runtime_settings) ? &video_policy : nullptr,
                                    {}, nullptr, false,
                                    day_night ? &*day_night : nullptr,
                                    managed_wifi ? &*managed_wifi : nullptr});
@@ -1851,6 +1854,50 @@ TEST(WirelessAudioRuntime, DeclaredProviderStartsSilentAndDeliversALateFixOverTl
     EXPECT_TRUE(f.consumer_client->stop_projection());
     phone.value()->close();
     EXPECT_EQ(f.stop_and_join(), 0);
+}
+
+// #431: the saved driving_limits reaches a wireless session. With it on, driving
+// status is not offered and the client's speed is sent; the touchscreen stays.
+TEST(WirelessAudioRuntime, SavedDrivingLimitsDecideTheStatusOfferAndTheSpeed) {
+    for (const bool limits : {true, false}) {
+        SCOPED_TRACE(limits ? "on" : "off");
+        RuntimeFixture f;
+        f.runtime_settings.emplace(ipc::RuntimeSettings::Defaults{});
+        ASSERT_TRUE(f.runtime_settings->set("driving_limits", limits ? "on" : "off"));
+        ASSERT_NO_FATAL_FAILURE(f.start());
+        ASSERT_TRUE(f.backend->wait_authorized(1));
+        ASSERT_TRUE(f.consumer_client->set_location_provider(true));
+        auto phone = PhonePeer::connect(f.port);
+        ASSERT_TRUE(phone);
+        ASSERT_NO_FATAL_FAILURE(phone.value()->handshake_and_open_av());
+        std::vector sensors{proto::SensorKind::night_mode, proto::SensorKind::location};
+        if (!limits) sensors.insert(sensors.begin() + 1, proto::SensorKind::driving_status);
+        EXPECT_EQ(phone.value()->advertised_sensors, sensors);
+        EXPECT_TRUE(phone.value()->touchscreen);
+
+        aa::core::Location fix{aa::core::Location::now_ms(), -123456789, 1234567890, 1234};
+        fix.speed_mm_s = 15000;
+        ASSERT_TRUE(f.consumer_client->push_location({{"latitude_e7", std::to_string(fix.latitude_e7)},
+            {"longitude_e7", std::to_string(fix.longitude_e7)}, {"accuracy_mm", "1234"},
+            {"speed_mm_s", "15000"}, {"monotonic_ms", std::to_string(fix.monotonic_ms)}}));
+        ASSERT_TRUE(phone.value()->send_msg(0,
+            proto::encode(proto::ChannelOpenRequest{0, proto::ServiceKey{105}}).value()));
+        ASSERT_TRUE(phone.value()->send_msg(105, {std::byte{0x80}, std::byte{1}, std::byte{8},
+            std::byte{1}, std::byte{16}, std::byte{0}}));
+        std::vector<std::vector<std::byte>> sent;
+        for (int i = 0; i < 64 && sent.size() < 2; ++i) {
+            auto message = phone.value()->recv_msg(3s);
+            ASSERT_TRUE(message);
+            if (message.value().channel == 105) sent.push_back(std::move(message.value().payload));
+        }
+        ASSERT_EQ(sent.size(), 2U);
+        EXPECT_EQ(sent[0], proto::encode_sensor_response(true).value());
+        if (!limits) fix.speed_mm_s.reset();
+        EXPECT_EQ(sent[1], proto::encode_location_batch(fix).value());
+        EXPECT_TRUE(f.consumer_client->stop_projection());
+        phone.value()->close();
+        EXPECT_EQ(f.stop_and_join(), 0);
+    }
 }
 
 // #221 review P2-1 / P2-3: the stored mode answers the phone's night-mode

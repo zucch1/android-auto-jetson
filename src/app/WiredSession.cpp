@@ -456,7 +456,10 @@ void list_touchscreen(protocol::ServiceDiscoveryResponse& discovery, const std::
     input->touchscreen = protocol::TouchscreenSize{video->profiles.front().width, video->profiles.front().height};
     auto* sensors = find(std::type_identity<protocol::SensorConfiguration>{});
     if (sensors == nullptr || sensors->kinds.empty() || !offer || !offer()) { return; }
-    sensors->kinds.insert(sensors->kinds.begin() + 1, protocol::SensorKind::driving_status);
+    auto& kinds = sensors->kinds;
+    constexpr auto status = protocol::SensorKind::driving_status;
+    // The caller's own list may already have it.
+    if (std::ranges::find(kinds, status) == kinds.end()) { kinds.insert(kinds.begin() + 1, status); }
 }
 
 } // namespace
