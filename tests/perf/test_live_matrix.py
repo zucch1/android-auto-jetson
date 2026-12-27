@@ -409,6 +409,244 @@ class LiveMatrix(unittest.TestCase):
         self.assertEqual(measure.call_count, 16)
         self.assertEqual(measure.call_args.args[1].name, "720p30-software-again")
 
+    def test_window_unique_ingress_drain_dual_endpoints_and_flags(self):
+        def log(name, records):
+            (self.out / name).write_text("".join(json.dumps(e) + "\n" for e in records))
+        log("receiver.log", [dict(event="video_ingress", frame=i, observed_ns=i) for i in range(5)])
+        paint = dict(event="video_presented", frame=1, scheduled_ns=1, drawn_ns=1000001,
+                     completed_ns=2000001, video_path=self.cell.path, cpu_copies=0,
+                     cpu_copied_bytes=0, gl_uploads=0)
+        fence = dict(event="video_fence_seen", frame=1, fence_seen_ns=3000001)
+        log("display.log", [dict(event="video_ipc_receive", frame=i) for i in (1, 2)] +
+            [dict(event="video_decode_completed", frame=1, submitted_ns=1, completed_ns=1001),
+             paint, paint, fence])
+        m = live.frames(self.out, self.cell, 1, 4)
+        self.assertEqual(m["frames"]["received"], 3)
+        self.assertEqual(m["frames"]["presented"], 1)
+        self.assertEqual(sum(m["frames"]["not_presented"].values()), 2)
+        self.assertEqual(m["schedule_to_present_ms"]["drawn"]["p99"], 1)
+        self.assertEqual(m["schedule_to_present_ms"]["frame_swapped"]["max"], 2)
+        self.assertEqual(m["schedule_to_present_ms"]["fence_seen"]["max"], 3)
+        self.assertEqual(m["per_frame"]["cpu_copies"]["max"], 0)
+        self.assertEqual(m["fence_unseen"], 0)
+        # 2 of 3 frames not presented -> flagged.
+        self.assertTrue(any("not_presented=" in f for f in m["flags"]), m["flags"])
+        # Non-zero copy and missing fence on zero-copy path -> flagged.
+        bad_paint = dict(paint, cpu_copies=1, cpu_copied_bytes=4096)
+        log("display.log", [dict(event="video_ipc_receive", frame=1),
+                            dict(event="video_decode_completed", frame=1, submitted_ns=1, completed_ns=1001),
+                            bad_paint])
+        bad = live.frames(self.out, self.cell, 1, 2)
+        self.assertTrue(any("zero_copy_violation" in f for f in bad["flags"]), bad["flags"])
+        self.assertTrue(any("fences_missing=1/1" in f for f in bad["flags"]), bad["flags"])
+        with self.assertRaises(ValueError):
+            live.frames(self.out, live.CELLS[0], 1, 4)
+
+    def test_host_skips_idle(self):
+        samples = [dict(monotonic_ns=i * live.NS, pid=1, ticks=i, threads={"1": ["GUI", i]},
+                        temps_c={"zone": i}, rss_mb=10) for i in range(16)]
+        m = live.host(samples, [(0, "VDD_IN 5000/"), (6 * live.NS, "VDD_IN 9200/ GR3D_FREQ 5%")],
+                      5 * live.NS, 15 * live.NS)
+        self.assertEqual(m["vdd_in_w"]["mean"], 9.2)
+        self.assertEqual(m["peak_temp_c"][0], 14)
+        self.assertEqual(m["display_rss_mb"]["growth_pct"], 0.0)
+        self.assertIn("GUI", m["display_cpu_pct_by_thread"])
+        with self.assertRaises(ValueError):
+            live.host(samples, [], 0, 1800 * live.NS)
+        changed_pid = list(samples)
+        changed_pid[10] = dict(changed_pid[10], pid=2)
+        with self.assertRaises(ValueError):
+            live.host(changed_pid, [], 5 * live.NS, 15 * live.NS)
+
+    @patch.object(live, "power", return_value=contextlib.nullcontext([]))
+    @patch.object(live, "launch")
+    def test_gates_and_disturbance(self, launch, _power):
+        smoke = self.out / "drive"
+        smoke.mkdir()
+        proven_setup = dict(name=self.cell.name, negotiated_profiles=[self.cell.profile],
+                            presented_paths=[self.cell.path])
+
+        def measure():
+            return live.measure(self.args, self.cell, self.out, self.stop, self.terms)
+
+        # Missing drive result.json -> disturbed.
+        launch.return_value = (3, False)
+        missing = measure()
+        self.assertFalse(missing["final"])
+        self.assertIn("disturbed", missing["reasons"][0])
+
+        # Drive FAIL with unproven setup -> BLOCKED (not final), rerunnable.
+        (smoke / "result.json").write_text('{"verdict":"FAIL","failure":"no_session"}')
+        launch.return_value = (1, False)
+        unproven_fail = measure()
+        self.assertEqual(unproven_fail["outcome"], "BLOCKED")
+        self.assertFalse(unproven_fail["final"])
+        self.assertIn("unproven setup", unproven_fail["reasons"][0])
+
+        # Drive FAIL with proven setup -> final FAIL, no 1800 s stage.
+        (smoke / "result.json").write_text(json.dumps(
+            dict(verdict="FAIL", failure="display_exit_1", video_setup=proven_setup)))
+        launch.return_value = (1, False)
+        drive_fail = measure()
+        self.assertEqual(drive_fail["outcome"], "FAIL")
+        self.assertTrue(drive_fail["final"])
+        self.assertIn("display_exit_1", drive_fail["reasons"][0])
+
+        # Drive BLOCKED (rc=3, e.g. phone rejected profile) -> BLOCKED (not final).
+        (smoke / "result.json").write_text('{"verdict":"BLOCKED","blocked_on":"video_setup_profile"}')
+        launch.return_value = (3, False)
+        drive_blocked = measure()
+        self.assertEqual(drive_blocked["outcome"], "BLOCKED")
+        self.assertFalse(drive_blocked["final"])
+
+        # Drive killed after cleanup timeout -> disturbed with "killed".
+        launch.return_value = (-9, True)
+        killed_drive = measure()
+        self.assertFalse(killed_drive["final"])
+        self.assertIn("killed", killed_drive["reasons"][0])
+
+        # Drive cleanup failure -> disturbed.
+        (smoke / "result.json").write_text('{"verdict":"PASS","cleanup_failures":["media_still_playing"]}')
+        launch.return_value = (0, False)
+        self.assertIn("cleanup", measure()["reasons"][0])
+
+        # Soak cases.
+        (smoke / "result.json").write_text('{"verdict":"PASS"}')
+        soak = self.out / "soak"
+        soak.mkdir()
+        not_run = soak / "stage-1800s-not-run.json"
+        not_run.write_text('{"reason":"host preflight apt timer"}')
+        launch.side_effect = [(0, False), (3, False)]
+        preflight_blocked = measure()
+        self.assertFalse(preflight_blocked["final"])
+        self.assertIn("apt timer", preflight_blocked["reasons"][0])
+        not_run.unlink()
+
+        marker = soak / "stage-1800s-interference.json"
+        marker.touch()
+        launch.side_effect = [(0, False), (3, False)]
+        self.assertIn("disturbed", measure()["reasons"][0])
+        marker.unlink()
+
+        launch.side_effect = [(0, False), (3, False)]
+        self.assertIn("without result.json", measure()["reasons"][0])
+
+        base_result = dict(verdict="FAIL", measurement_origin="live", duration_seconds=1800, crashes=0,
+                           violations=[dict(metric="audio_latency_ms", value=201)], metrics={},
+                           run_status=dict(startup_wait_seconds=1, display_survived=True, display_exit_code=0),
+                           video_setup=proven_setup)
+        (soak / "stage-1800s-capture.json").write_text('{"monotonic_origin_ns":1000}')
+        path = soak / "stage-1800s-result.json"
+
+        # Budget FAIL on full 1800 s run -> final FAIL.
+        path.write_text(json.dumps(base_result))
+        launch.side_effect = [(0, False), (1, False)]
+        with patch.object(live, "frames", return_value={"flags": []}), patch.object(live, "host", return_value={}):
+            failed = measure()
+        self.assertEqual(failed["outcome"], "FAIL")
+        self.assertIn("201", failed["reasons"][0])
+        self.assertTrue(failed["final"])
+
+        # Receiver crash mid-soak with proven setup -> final FAIL.
+        crashed_result = dict(base_result, duration_seconds=600, crashes=1,
+                              violations=[dict(metric="crashes", value=1)])
+        path.write_text(json.dumps(crashed_result))
+        launch.side_effect = [(0, False), (1, False)]
+        self.assertTrue(measure()["final"])
+
+        # Display dies mid-soak (crashes == 0, display_survived == False) with proven setup -> final FAIL.
+        display_dead = dict(base_result, duration_seconds=600, crashes=0,
+                            run_status=dict(startup_wait_seconds=1, display_survived=False, display_exit_code=1),
+                            violations=[dict(metric="display_survived", value=False)])
+        path.write_text(json.dumps(display_dead))
+        launch.side_effect = [(0, False), (1, False)]
+        dead_out = measure()
+        self.assertEqual(dead_out["outcome"], "FAIL")
+        self.assertTrue(dead_out["final"])
+
+        # Short PASS -> disturbed (not final).
+        short_pass = dict(base_result, verdict="PASS", duration_seconds=1799, violations=[])
+        path.write_text(json.dumps(short_pass))
+        launch.side_effect = [(0, False), (0, False)]
+        self.assertFalse(measure()["final"])
+
+        # Collector concurrent build or workload cleanup failure -> disturbed.
+        dirty = dict(base_result, verdict="PASS", violations=[],
+                     run_status=dict(startup_wait_seconds=1, concurrent_builds=["ninja"]))
+        path.write_text(json.dumps(dirty))
+        launch.side_effect = [(0, False), (0, False)]
+        self.assertIn("disturbed", measure()["reasons"][0])
+
+        dirty_cleanup = dict(base_result, verdict="PASS", violations=[],
+                             workload=dict(cleanup_failures=["usb_restore_failed"]))
+        path.write_text(json.dumps(dirty_cleanup))
+        launch.side_effect = [(0, False), (0, False)]
+        self.assertIn("cleanup", measure()["reasons"][0])
+
+        # PASS with missing comparison logs -> not final, disturbed.
+        clean_pass = dict(base_result, verdict="PASS", violations=[])
+        path.write_text(json.dumps(clean_pass))
+        launch.side_effect = [(0, False), (0, False)]
+        incomplete = measure()
+        self.assertFalse(incomplete["final"])
+        self.assertIn("incomplete comparison evidence", incomplete["reasons"][-1])
+
+    @patch.object(live, "check_usb_port")
+    @patch.object(live, "check_ssh")
+    @patch.object(live, "idle", return_value=dict(mean=4.2))
+    @patch.object(live, "measure")
+    def test_preflight_kill_cleanup_and_signal_stop(self, measure, _idle, check_ssh, _usb):
+        def run():
+            with patch.object(live, "conditions", return_value=self.terms):
+                return live.run(self.args, self.stop)
+
+        # Failed SSH check refuses before running any cell.
+        check_ssh.side_effect = ValueError("ssh to jetson.local failed")
+        with self.assertRaises(ValueError):
+            run()
+        self.assertEqual(measure.call_count, 0)
+        check_ssh.side_effect = None
+
+        # Apt timer / wait_ready refusal skips drive and marks cell disturbed.
+        with tempfile.TemporaryDirectory() as other:
+            self.args.out = Path(other)
+            self.args.row = "720p30"
+            with patch.object(live.matrix, "wait_ready", return_value=["apt_timer:due"]):
+                self.assertEqual(run(), 3)
+            self.assertEqual(measure.call_count, 0)
+            saved = json.loads((Path(other) / "cells/720p30-software.json").read_text())
+            self.assertIn("apt_timer:due", saved["reasons"][0])
+
+        # Forced kill or cleanup failure stops remaining cells immediately.
+        for reason in ("phone cleanup failed", "stage killed after cleanup timeout"):
+            with tempfile.TemporaryDirectory() as other:
+                self.args.out = Path(other)
+                self.args.row = None
+                measure.reset_mock()
+                measure.side_effect = lambda _, c, *rest, r=reason: live.disturbed(r)
+                with patch.object(live.matrix, "wait_ready", return_value=[]):
+                    self.assertEqual(run(), 3)
+                self.assertEqual(measure.call_count, 1)
+
+        # Cleanup timeout covers aa_soak_chain.STOP_GRACE_S (480 s).
+        self.assertGreaterEqual(live.CLEANUP_TIMEOUT_S, live.STOP_GRACE_S)
+
+        # Signal interruption returns 128 + signum and leaves cell disturbed.
+        with tempfile.TemporaryDirectory() as other:
+            self.args.out = Path(other)
+            measure.reset_mock()
+
+            def interrupt(*_rest):
+                self.stop(signal.SIGTERM, None)
+                return live.matrix.outcome("PASS", [])
+
+            measure.side_effect = interrupt
+            with patch.object(live.matrix, "wait_ready", return_value=[]):
+                self.assertEqual(run(), 128 + signal.SIGTERM)
+            saved = json.loads((Path(other) / "cells/720p30-software.json").read_text())
+            self.assertFalse(saved["final"])
+            self.assertIn("interrupted", saved["reasons"][0])
+
 
 if __name__ == "__main__":
     unittest.main()
