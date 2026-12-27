@@ -101,6 +101,9 @@ struct Fixture final {
     std::string probe_port{};
     bool probe_finds_nothing{};
     bool probe_hangs{};
+    bool probe_lingers{};  // a stopped probe is not reaped yet (#520)
+    bool probe_exiting{};
+    unsigned unknown_scans{};
     unsigned probe_stops{};
     unsigned worker_starts{};
     bool worker_running{};
@@ -141,6 +144,7 @@ struct Fixture final {
               [this] { return fake_now; },
               {}, {}, {}, {}, {}, {},
               [this] {
+                  ++unknown_scans;
                   write_sysfs();
                   return wr::find_unknown_wired(store.phones(), sysfs);
               },
@@ -151,7 +155,7 @@ struct Fixture final {
                   return true;
               },
               [this]() -> std::optional<std::optional<trust::WiredIdentity>> {
-                  if (probe_running && probe_hangs) return std::nullopt;
+                  if ((probe_running && probe_hangs) || probe_exiting) return std::nullopt;
                   if (probe_running) {
                       // One turn later the scripted worker has switched the
                       // phone and admission has refused it.
@@ -162,12 +166,16 @@ struct Fixture final {
               },
               [this] {
                   // Killed and reaped: it reports nothing.
-                  if (probe_running) ++probe_stops;
+                  if (probe_running) {
+                      ++probe_stops;
+                      probe_exiting = probe_lingers;
+                  }
                   probe_running = false;
                   probe_hangs = false;
                   probe_port.clear();
               },
               [this](const trust::WiredIdentity& identity) { return enrolment.note_refused(identity).has_value(); },
+              [this] { return probe_exiting; },
           }, fast_policy()) {
         EXPECT_TRUE(store.load().has_value());
         static unsigned counter = 0;
@@ -603,6 +611,48 @@ TEST(ManagedWiredApproval, ReleaseAllStopsAndFencesProbesUntilResumeGrants) {
     EXPECT_EQ(f.probes.size(), 2U);
     EXPECT_EQ(f.requests().size(), 1U);
     f.expect_nothing_started();
+}
+
+// #520: a killed probe the kernel still holds counts as transport, and nothing
+// scans USB or probes again until it is gone.
+TEST(ManagedWiredApproval, AProbeThatIsSlowToExitIsReportedAndBlocksTheNextOne) {
+    for (const bool timed_out : {false, true}) {
+        SCOPED_TRACE(timed_out);
+        Fixture f;
+        f.prepare();
+        f.probe_hangs = true;
+        f.probe_lingers = true;
+        f.plug();
+        f.step();
+        ASSERT_TRUE(f.probe_running);
+        if (timed_out) {
+            f.advance(21s);
+            f.step();
+            ASSERT_TRUE(f.probe_exiting);
+        }
+        const auto released = f.service.release_all(f.owner, 42, 5000, "sleep");
+        ASSERT_TRUE(released);
+        const auto barrier = std::stoull(released.value().at("barrier"));
+        f.step();
+        ASSERT_TRUE(f.probe_exiting);
+        EXPECT_EQ(f.probe_stops, 1U);
+        ASSERT_TRUE(f.service.resume_grants(f.owner, 42, barrier));
+        f.plug("1-3");
+        const auto scans = f.unknown_scans;
+        f.step(5);
+        EXPECT_EQ(f.probes.size(), 1U);
+        EXPECT_EQ(f.unknown_scans, scans);
+        const auto again = f.service.release_all(f.owner, 42, 5000, "sleep");
+        ASSERT_TRUE(again);
+        EXPECT_NE(again.value().at("revoking").find("transport"), std::string::npos);
+
+        f.probe_exiting = false;
+        f.step();
+        EXPECT_EQ(f.service.get_resources(f.owner).value().at("barrier.outcome"), "released");
+        ASSERT_TRUE(f.service.resume_grants(f.owner, 42, std::stoull(again.value().at("barrier"))));
+        f.step();
+        EXPECT_EQ(f.probes.size(), 2U);
+    }
 }
 
 TEST(ManagedWiredApproval, OpenPromptSurvivesReleaseAllButNoNewPromptOpens) {
