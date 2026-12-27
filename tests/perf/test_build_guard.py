@@ -483,7 +483,9 @@ def test_override_run_is_recorded_and_never_qualifies() -> None:
             "allow_unoptimized_build": True, "verified_on": "target",
             "binaries": {"receiver": {"launched": str(root / "build-debug" / "aa-wired-receiver"),
                                       "build_path": str(root / "build-debug" / "aa-wired-receiver"),
-                                      "verified": "in_build_dir"}},
+                                      "verified": "in_build_dir",
+                                      "sha256": hashlib.sha256(
+                                          (root / "build-debug" / "aa-wired-receiver").read_bytes()).hexdigest()}},
         }, live_capture["build"]
         live_out = root / "live-result.json"
         report_capture(live_path, live_out, "--live")
