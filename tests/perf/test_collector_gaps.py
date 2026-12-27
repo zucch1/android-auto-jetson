@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import json
 import os
 import random
@@ -694,6 +695,22 @@ def real_stalls_stay_media_failures() -> None:
                    log_root=Path("/tmp"))
     assert both["projection_failure"].startswith("media_stalled:"), both
     assert both["interference"] == [], both["interference"]
+    # The disk block must cover the whole stall, in one session. Each case is
+    # (presentations, pairs) at 0, 5, 10, 15 and 20 s, with the log blocked from 15 s.
+    def judged(counts, blocked=(15, 20), last_active=True) -> str | None:
+        samples = [dataclasses.replace(progress_sample(second, pairs), video_presentations=shown)
+                   for second, (shown, pairs) in zip(range(0, 25, 5), counts)]
+        samples[-1] = dataclasses.replace(samples[-1], projection_active=last_active)
+        samples[-1] = dataclasses.replace(samples[-1], t_ns=samples[-1].t_ns + NS // 10)
+        progress = collector.ProjectionProgress.replay(samples)
+        progress.judge_display_log(samples, [*(s * NS for s in blocked), samples[-1].t_ns])
+        return progress.failure
+    held = ((1, 1), (6, 6), (11, 11), (11, 11), (11, 11))
+    assert judged(held) == "host_interference:display_log_blocked", judged(held)
+    # Pairs had stopped at 5 s, before the disk did; the session ended; a counter restarted.
+    assert judged(((1, 1), (6, 6), (11, 6), (11, 6), (11, 6))) == "media_stalled:av_pairs"
+    assert judged(held, last_active=False) == "media_stalled:av_pairs"
+    assert judged((*held[:4], (5, 11))) == "media_stalled:av_pairs"
     # The display crashed: the run ends at once and is never excused.
     crashed = run_gap(jumps=(), duration=30, silent_after={"display": 5}, display_crash_at=6)
     assert crashed["display_survived"] is False and crashed["display_exit_code"] == -11, crashed

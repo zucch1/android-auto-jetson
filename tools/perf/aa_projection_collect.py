@@ -463,24 +463,29 @@ class ProjectionProgress:
         a display that is stuck looks like one whose disk is, so the silence alone
         proves nothing. ``blocked_ns`` lists the samples at which the display was
         caught inside write() on its log. Every sample since the last logged
-        presentation must be one of them, with every receiver stream advancing
-        between samples. Anything else stays a media stall. The run fails either
-        way: nobody saw whether the display kept painting.
+        presentation and A/V pair must be one of them, with the session up and
+        every receiver stream advancing between samples. Anything else stays a
+        media stall. The run fails either way: nobody saw whether the display
+        kept painting.
         """
         if (self.failure not in ("media_stalled:av_pairs", "media_stalled:video_presentations")
                 or not isinstance(blocked_ns, list) or not samples
                 or samples[-1].t_ns != self.last_ns):
             return
-        start = self.advanced_ns["video_presentations"]
+        # Pairs that stopped before the block are a stall of their own.
+        start = min(self.advanced_ns["video_presentations"], self.advanced_ns["av_pairs"])
         window = [sample for sample in samples if sample.t_ns >= start]
         if (self.last_ns - start <= _MEDIA_STALL_SECONDS * 1_000_000_000
                 or window[0].t_ns != start
+                or not all(sample.projection_active for sample in window)
                 or any(sample.t_ns not in blocked_ns for sample in window[1:])):
             return
         for before, after in zip(window, window[1:]):
             if (after.t_ns - before.t_ns > _COLLECTOR_INTERFERENCE_SECONDS * 1_000_000_000
                     or any(getattr(after, key) <= getattr(before, key)
-                           for key in ("video_units", "audio_chunks", "audio_writes"))):
+                           for key in ("video_units", "audio_chunks", "audio_writes"))
+                    or any(getattr(after, key) < getattr(before, key)
+                           for key in ("video_presentations", "av_pairs"))):
                 return
         self.failure = "host_interference:display_log_blocked"
         self.interferences.append({
