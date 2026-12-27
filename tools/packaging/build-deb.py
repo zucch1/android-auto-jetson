@@ -249,6 +249,7 @@ def build(stage, output, architecture):
         # A dirty developer package remains usable, but cannot qualify a release.
         if not git("status", "--porcelain", "--untracked-files=no"):
             tree = subprocess.check_output(["git", "-C", ROOT, "ls-tree", "-rz", "HEAD"])
+            extra_fields.append(f"X-AA-Source-Commit: {git('rev-parse', 'HEAD')}")
             extra_fields.append(f"X-AA-Source-Digest: {hashlib.sha256(tree).hexdigest()}")
         build_options = read_build_options(stage)
         if build_options is not None:

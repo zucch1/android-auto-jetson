@@ -7,6 +7,7 @@ and never represent live Jetson or phone qualification.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import shutil
 import subprocess
@@ -449,6 +450,48 @@ class ReadinessCheckerTests(unittest.TestCase):
                 res = run_checker(report)
                 self.assertEqual(res.returncode, 1, res.stdout)
                 self.assertIn("NOT READY (1 blocking", res.stdout)
+
+    def test_installed_receipt_must_match_repo_head_commit(self) -> None:
+        # Review item #10: tie readiness gate to the commit being released.
+        repo = self.make_copy()
+        subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True)
+        subprocess.run(["git", "-C", str(repo), "config", "user.email", "test@example.com"], check=True)
+        subprocess.run(["git", "-C", str(repo), "config", "user.name", "Test"], check=True)
+        (repo / "README.md").write_text("release\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(repo), "add", "README.md"], check=True)
+        subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "release"], check=True)
+        head = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
+
+        # Receipt has source_commit='1'*40 != head -> must fail readiness.
+        res_mismatch = run_checker(repo / "docs/READINESS.md")
+        self.assertEqual(res_mismatch.returncode, 1, res_mismatch.stdout)
+
+        # Updating exports + installed receipt to match HEAD passes.
+        for mode in ("wired", "wireless"):
+            mpath = repo / f"docs/qualification/{mode}/{mode}.json"
+            doc = json.loads(mpath.read_text(encoding="utf-8"))
+            doc["provenance"]["dependency_versions"]["source_commit"] = head
+            for key in (("perf_30m", "soak_2h") if mode == "wired" else ()):
+                ppath = mpath.parent / doc[key]["path"]
+                pdoc = json.loads(ppath.read_text(encoding="utf-8"))
+                pdoc["provenance"]["dependency_versions"]["source_commit"] = head
+                ppath.write_text(json.dumps(pdoc), encoding="utf-8")
+                doc[key]["sha256"] = hashlib.sha256(ppath.read_bytes()).hexdigest()
+            if mode == "wireless":
+                for stage in ("perf_30m", "soak_2h"):
+                    ppath = mpath.parent / doc["performance"][stage]["result"]["path"]
+                    pdoc = json.loads(ppath.read_text(encoding="utf-8"))
+                    pdoc["provenance"]["dependency_versions"]["source_commit"] = head
+                    ppath.write_text(json.dumps(pdoc), encoding="utf-8")
+                    doc["performance"][stage]["result"]["sha256"] = hashlib.sha256(ppath.read_bytes()).hexdigest()
+            mpath.write_text(json.dumps(doc), encoding="utf-8")
+        paths = {mode: repo / f"docs/qualification/{mode}/{mode}.json" for mode in ("wired", "wireless")}
+        for label in ("installed-jetson-e2e", "live-jetson-rollback"):
+            (repo / f"docs/evidence/{label}.md").write_text(
+                json.dumps(receipt(paths, source_commit=head), indent=2), encoding="utf-8"
+            )
+        res_match = run_checker(repo / "docs/READINESS.md")
+        self.assertEqual(res_match.returncode, 0, res_match.stdout)
 
     def test_section_status_must_be_complete(self) -> None:
         for name in readiness_check.STATUS_LINE_SECTIONS:

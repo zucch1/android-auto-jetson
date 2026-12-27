@@ -65,7 +65,13 @@ def make_package(root: Path, version: int = 2) -> Path:
         'configuration_digest': 'c' * 64,
         'service_definitions': [{'name': unit, 'digest': 'd' * 64}
                                 for unit in ('aa-receiver.service', 'aa-system-helper.service')],
-        'dependency_versions': {'synthetic-library': '1.0', 'android-auto-receiver.sha256': 'e' * 64},
+        'dependency_versions': {
+            'synthetic-library': '1.0',
+            'source_commit': '1' * 40,
+            'android-auto-receiver.sha256': 'e' * 64,
+            'aa-wired-receiver.sha256': '2' * 64,
+            'aa-dummy-display.sha256': '4' * 64,
+        },
         'target_hardware_state': {'model': 'synthetic Jetson', 'power_mode': 'synthetic'},
         'package_digest': None, 'equivalence_status': 'provisional',
     }

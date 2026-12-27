@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import argparse
 import re
+import subprocess
 import sys
 from pathlib import Path
 from typing import Final
@@ -352,6 +353,14 @@ def check_report(report_path: Path, root: Path | None = None) -> tuple[list[str]
     to_confirm: list[str] = []
 
     installed_receipt = None
+    expected_commit: str | None = None
+    if (root / ".git").exists():
+        head = subprocess.run(
+            ["git", "-C", str(root), "rev-parse", "HEAD"],
+            capture_output=True, text=True, check=False,
+        )
+        if head.returncode == 0 and re.fullmatch(r"[0-9a-f]{40}", head.stdout.strip()):
+            expected_commit = head.stdout.strip()
 
     def recorded_evidence(label: str, cell: str) -> list[Path]:
         files = find_evidence_files(cell, report_resolved, root, under_evidence_roots=True)
@@ -361,7 +370,11 @@ def check_report(report_path: Path, root: Path | None = None) -> tuple[list[str]
                 return []
             try:
                 receipt = load(files[0])
-                check_installed.check_bindings(receipt, {"wired": wired_path, "wireless": wireless_path})
+                check_installed.check_bindings(
+                    receipt,
+                    {"wired": wired_path, "wireless": wireless_path},
+                    expected_commit=expected_commit,
+                )
                 if installed_receipt is not None and receipt != installed_receipt:
                     return []
                 installed_receipt = receipt
