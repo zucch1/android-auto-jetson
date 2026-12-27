@@ -15,10 +15,10 @@ TEST_F(NmRetry, PersistentImmediateRemovalFailureIsPacedAndShutdownStaysPrompt) 
     boundary->block_remove = true;
     ASSERT_FALSE(backend->revoke(7));
     // When the persistent failure is observed over a 350ms rate-measurement window.
-    const auto before = boundary->calls.load();
+    const auto before = boundary->removal_requests.load();
     std::promise<void> window;
     EXPECT_EQ(window.get_future().wait_for(350ms), std::future_status::timeout);
-    const auto attempts = boundary->calls.load() - before;
+    const auto attempts = boundary->removal_requests.load() - before;
     // Then retries retain >=100ms pacing, while rejected jobs and shutdown are prompt.
     EXPECT_LE(attempts, 5);
     const auto request = Clock::now();

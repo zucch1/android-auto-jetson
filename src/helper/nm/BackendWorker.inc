@@ -100,7 +100,7 @@
             if (baseline && (request || pending_revocation)) finish_baseline({ApBaseline::pending, {}});
             if (pending_revocation && !revoke) continue;
             if (revoke) {
-                if (protected_interface && !quarantined) quarantined = quarantine_input();
+                if (protected_interface && !quarantined && !table_unsettled) quarantined = quarantine_input();
                 if (!rotated) rotated = credentials(policy, true).has_value();
                 const bool safe = stop();
                 const std::lock_guard lock{mutex};

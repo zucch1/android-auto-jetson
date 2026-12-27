@@ -114,7 +114,11 @@ struct Child final {
 class Boundary final {
 public:
     std::atomic<bool> table{}, country{true}, enabled{true}, wrong_channel{}, block_remove{}, fail_install{}, foreign_table{}, quarantined{}, fail_listing{};
-    std::atomic<int> installations{}, removals{}, radios{}, calls{};
+    // The kernel applies the change, but the command is reported as timed out.
+    std::atomic<bool> timeout_install{}, timeout_remove{};
+    // Another administrator's table wins the race against the install.
+    std::atomic<bool> foreign_at_install{};
+    std::atomic<int> installations{}, removals{}, removal_requests{}, flushes{}, radios{}, calls{};
     std::atomic<unsigned> channel{36};
     std::mutex mutex;
     std::string rules;
@@ -148,17 +152,22 @@ public:
                 else if (request == "/usr/sbin/nft\nlist\ntables\ninet\n\n") {
                     if (!fail_listing) reply = table ? "0table inet aa_receiver_ap\n" : "0";
                 } else if (request == "/usr/sbin/nft\nlist\ntable\ninet\naa_receiver_ap\n\n") {
-                    reply = table ? (foreign_table ? "0table inet aa_receiver_ap { comment \"foreign\"; }\n" :
-                        "0table inet aa_receiver_ap { comment \"aa-system-helper-v1\"; }\n") : "1";
+                    reply = table ? (foreign_table ?
+                        // A copied tag on a rule does not make the table ours.
+                        "0table inet aa_receiver_ap {\n\tcomment \"foreign\"\n\tchain input {\n\t\ttcp dport 22 comment \"aa-system-helper-v1\"\n\t}\n}\n" :
+                        "0table inet aa_receiver_ap {\n\tcomment \"aa-system-helper-v1\"\n\tchain input {\n\t}\n}\n") : "1";
                 } else if (request.starts_with("/usr/sbin/nft\n-f\n-\n\ncreate table inet aa_receiver_ap")) {
+                    if (foreign_at_install) table = foreign_table = true;
                     if (!table && !fail_install) {
                         const std::lock_guard lock{mutex}; rules = request;
-                        table = true; quarantined = false; ++installations; reply = "0";
+                        table = true; quarantined = false; ++installations; reply = timeout_install ? "1" : "0";
                     }
                 } else if (request.starts_with("/usr/sbin/nft\n-f\n-\n\nflush chain inet aa_receiver_ap input\n")) {
+                    ++flushes;
                     if (table) { const std::lock_guard lock{mutex}; rules = request; quarantined = true; reply = "0"; }
                 } else if (request == "/usr/sbin/nft\n-f\n-\n\ndelete table inet aa_receiver_ap\n") {
-                    if (!block_remove) { table = false; ++removals; reply = "0"; }
+                    ++removal_requests;
+                    if (table && !block_remove) { table = false; ++removals; reply = timeout_remove ? "1" : "0"; }
                 }
                 (void)::send(fd, reply.data(), reply.size(), MSG_NOSIGNAL); ::close(fd);
             }
@@ -1147,6 +1156,45 @@ TEST_F(NmDaemon, FailedActivationRollsBackRules) {
 }
 TEST_F(NmDaemon, FirewallFailurePreventsNmActivation) {
     boundary->fail_install = true; start(); acquire(); ASSERT_TRUE(state(State::unavailable)); EXPECT_EQ(nm->starts, 0);
+}
+TEST_F(NmDaemon, TimedOutInstallIsRemovedAndNextStartSucceeds) {
+    boundary->timeout_install = true; start(); acquire(); ASSERT_TRUE(state(State::unavailable));
+    ASSERT_TRUE(eventually([this] { return boundary->installations == 1 && !boundary->table; }));
+    EXPECT_EQ(nm->starts, 0);
+    boundary->timeout_install = false;
+    client->teardown(core::ConsumerId{1}); ASSERT_TRUE(state(State::inactive));
+    acquire(2, true); ASSERT_TRUE(state(State::active));
+    EXPECT_EQ(boundary->installations, 2); EXPECT_TRUE(boundary->table);
+}
+TEST_F(NmDaemon, TimedOutInstallCleanupIsRetriedEvenOnceTheStationIsBack) {
+    boundary->timeout_install = true; boundary->block_remove = true;
+    start(); acquire(); ASSERT_TRUE(state(State::unavailable));
+    ASSERT_TRUE(eventually([this] { return boundary->removal_requests >= 2; }));
+    EXPECT_TRUE(boundary->table);
+    // No AP was started, so ordinary Wi-Fi may already use the interface again.
+    nm->active_now = true;
+    client->teardown(core::ConsumerId{1});
+    // An unreadable listing is not proof of absence either.
+    boundary->fail_listing = true; boundary->block_remove = false;
+    const auto calls = boundary->calls.load();
+    ASSERT_TRUE(eventually([&] { return boundary->calls >= calls + 3; }));
+    EXPECT_TRUE(boundary->table); ASSERT_TRUE(state(State::unavailable));
+    boundary->fail_listing = false;
+    ASSERT_TRUE(eventually([this] { return !boundary->table; })); ASSERT_TRUE(state(State::inactive));
+    EXPECT_TRUE(nm->active_now); EXPECT_EQ(nm->deactivations, 0); EXPECT_EQ(nm->starts, 0);
+}
+TEST_F(NmDaemon, ForeignTableWinningTheInstallRaceIsNeverTouched) {
+    boundary->foreign_at_install = true; start(); acquire(); ASSERT_TRUE(state(State::unavailable));
+    client->teardown(core::ConsumerId{1}); ASSERT_TRUE(state(State::inactive));
+    EXPECT_TRUE(boundary->table); EXPECT_EQ(nm->starts, 0);
+    EXPECT_EQ(boundary->flushes, 0); EXPECT_EQ(boundary->removal_requests, 0);
+}
+TEST_F(NmDaemon, TimedOutRemovalIsRecognisedAndNextStartSucceeds) {
+    start(); acquire(); ASSERT_TRUE(state(State::active)); boundary->timeout_remove = true;
+    client->teardown(core::ConsumerId{1}); ASSERT_TRUE(state(State::inactive));
+    EXPECT_FALSE(boundary->table); EXPECT_EQ(boundary->removal_requests, 1);
+    boundary->timeout_remove = false;
+    acquire(2, true); ASSERT_TRUE(state(State::active));
 }
 TEST_F(NmDaemon, LateReplyCannotOutliveBoundClient) {
     nm->late_reply = true; start(); acquire(); ASSERT_TRUE(state(State::unavailable));
