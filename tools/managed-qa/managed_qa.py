@@ -16,6 +16,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import shlex
 import signal
 import sys
 
@@ -91,7 +92,7 @@ def restore(options):
     undo = benches.Undo(journal)
     for step in json.loads(journal.read_text()):
         # Already gone is as good as removed.
-        undo.steps.append((step, (0, 1) if "pkill" in step or "unload-module" in step else (0,)))
+        undo.steps.append((step, (0, 1) if "pkill" in step else (0,)))
     problems = undo.run()
     for problem in problems:
         print(f"NOT RESTORED: {problem}", file=sys.stderr)
@@ -196,7 +197,9 @@ def run(options, make_bench=benches.Bench):
     finally:
         for number in SIGNALS:
             signal.signal(number, signal.SIG_IGN)
-        problems = undo.run()
+        # The commands may name the phone; restore.json keeps them as they are.
+        names = (shlex.quote(options.phone_name), options.phone_name)
+        problems = [benches.redact(problem, names) for problem in undo.run()]
         for number, handler in before.items():
             signal.signal(number, handler)
     return report(options, judged, problems, refused)

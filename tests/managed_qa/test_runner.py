@@ -32,7 +32,7 @@ import rows  # noqa: E402
 
 EMPTY = '{"schema_version":2,"next_phone_id":1,"phones":[]}\n'
 PROGRAMS = ("aa-qa-receiver", "aa-qa-worker", "aa-qa-helper", "aa-qa-display", "aa-test-grantor")
-TOOLS = ("pactl", "systemctl", "sudo", "busctl", "nmcli", "iw", "ip", "resolvectl", "pgrep", "aa-hfp-link")
+TOOLS = ("pw-cli", "pw-dump", "systemctl", "sudo", "busctl", "nmcli", "iw", "ip", "resolvectl", "pgrep", "aa-hfp-link")
 
 
 class Judging(unittest.TestCase):
@@ -137,8 +137,10 @@ class Fixture(unittest.TestCase):
         self.assertFalse((self.dir / out / "restore.json").exists())
         self.assertEqual(list((self.dir / "run").glob("aa-managed-qa.*")), [])
         calls = self.log.read_text().splitlines()
-        self.assertEqual(calls.count("pactl unload-module 42"),
-                         sum(call.startswith("pactl load-module") for call in calls))
+        self.assertEqual(sum(call.startswith("pw-cli destroy aa_managed_qa_") for call in calls),
+                         sum(call.startswith("pw-cli create-node") for call in calls))
+        self.assertEqual(sum(call.endswith("Trusted b false") for call in calls),
+                         sum(call.endswith("Trusted b true") for call in calls))
         ours = [entry for entry in Path("/proc").glob("[0-9]*/environ") if entry.parent.name != str(os.getpid()) and
                 self.owned(entry)]
         self.assertEqual(ours, [])
@@ -493,7 +495,8 @@ class Stops(Fixture):
         self.restore()
         self.assertTrue((self.dir / "helper").exists())
         self.assertEqual(list((self.dir / "run").glob("aa-managed-qa.*")), [])
-        self.assertIn("pactl unload-module 42", self.log.read_text())
+        self.assertIn("pw-cli destroy aa_managed_qa_", self.log.read_text())
+        self.assertFalse((self.dir / "sink").exists())
 
 
 class ScriptedBench(bench.Bench):

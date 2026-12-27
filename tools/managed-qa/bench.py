@@ -60,6 +60,16 @@ def command(*argv, timeout=30, **options):
         return subprocess.CompletedProcess(argv, 124, "", f"{argv[0]}: timed out")
 
 
+def pipewire_node(name):
+    """The id of the PipeWire node with this name, or None."""
+    try:
+        objects = json.loads(command("pw-dump").stdout)
+    except ValueError:
+        return None
+    return next((str(one["id"]) for one in objects if one.get("type") == "PipeWire:Interface:Node" and
+                 ((one.get("info") or {}).get("props") or {}).get("node.name") == name), None)
+
+
 def running(names):
     found = []
     for entry in Path("/proc").glob("[0-9]*/comm"):
@@ -359,10 +369,16 @@ class Bench:
     def silence(self):
         """Phone sound goes to a null sink of this run, not to the speakers."""
         sink = f"aa_managed_qa_{os.getpid()}"
-        loaded = command("pactl", "load-module", "module-null-sink", f"sink_name={sink}")
-        if loaded.returncode != 0 or not loaded.stdout.strip().isdigit():
-            raise Blocked("no private sound sink: pactl load-module module-null-sink failed")
-        self.undo.add(("pactl", "unload-module", loaded.stdout.strip()))
+        # pw-cli comes with PipeWire; pactl is a separate package that a Jetson may lack.
+        # Undone by name: a node id can belong to something else after PipeWire was restarted.
+        self.undo.add(("pw-cli", "destroy", sink))
+        made = command("pw-cli", "create-node", "adapter",
+                       "{ factory.name=support.null-audio-sink media.class=Audio/Sink object.linger=true "
+                       f"node.name={sink} audio.position=[FL FR] priority.session=0 priority.driver=0 }}")
+        try:
+            wait_for(lambda: pipewire_node(sink), 5, "the private sound sink")
+        except Blocked as missing:
+            raise Blocked(f"{missing}: pw-cli create-node failed {made.stderr.strip()}".strip()) from None
         self.env["PULSE_SINK"] = sink
 
     def prepare_radio(self):
@@ -370,6 +386,7 @@ class Bench:
             raise Blocked(f"{RUN} is left over from another run; finish it with: managed_qa.py restore --out OUT")
         policy, self.interface, self.channel = read_policy()
         self.find_phone()
+        self.authorize_phone()
         # Before the helper's own steps, so the uplink returns after the hotspot has gone.
         before = self.uplink()
         self.uplink_uuid = before["uuid"] if before["association"] else ""
@@ -669,7 +686,7 @@ class Bench:
             if not re.fullmatch(r"/org/bluez/hci\d+/dev_[0-9A-F_]+", path):
                 continue
             device = {"path": path, "address": path.rsplit("/dev_", 1)[1].replace("_", ":")}
-            for name in ("Alias", "Paired", "Bonded", "Connected"):
+            for name in ("Alias", "Paired", "Bonded", "Connected", "Trusted"):
                 value = command("busctl", "get-property", "org.bluez", path, "org.bluez.Device1", name).stdout.strip()
                 # busctl escapes quotes: s "Somebody\'s phone"
                 device[name] = value == "b true" if value.startswith("b ") else re.sub(r"\\([\"'\\])", r"\1",
@@ -688,6 +705,15 @@ class Bench:
                                "Address").stdout.strip()[3:-1]
         if not self.device["Bonded"] or not MAC.fullmatch(self.adapter):
             raise Blocked("the named phone is not paired and bonded with this Jetson")
+
+    def authorize_phone(self):
+        """Infotainment's Bluetooth agent lets its phone open the Android Auto service. Here BlueZ's trust stands in."""
+        if self.device["Trusted"]:
+            return
+        trust = ("busctl", "set-property", "org.bluez", self.device["path"], "org.bluez.Device1", "Trusted", "b")
+        self.undo.add((*trust, "false"))
+        if command(*trust, "true").returncode != 0:
+            raise Blocked("BlueZ would not trust the phone, so it would refuse its Android Auto connection")
 
     def device_now(self):
         return next((one for one in self.bluez() if one["path"] == self.device["path"]), {"Connected": False})
