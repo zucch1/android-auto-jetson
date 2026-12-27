@@ -114,8 +114,9 @@ prints any that still fails, for you to run by hand. After a reboot, only the Wi
 - Row 2's mode switch, power loss and rollback need the programs `retire-helper`, `retire-receiver` and
   `retire-infotainment`, which do not exist yet, plus a provisioned managed installation and a reboot.
 - In #496 the runner reports a decoder failure. It does not break a real decoder.
-- A managed wireless StartSession is one 15 s attempt. The runner repeats it up to three times, as infotainment would
-  have to, and notes each repeat in the result.
+- A managed wireless StartSession is one 15 s attempt. When the phone is too slow (`phone_handoff`), the runner asks
+  again, up to three times, and notes it in the result. An attempt that ends in `ap_activation` or `bluetooth_link`
+  counts against the check at once.
 - The receiver logs no forwarded touches over Wi-Fi, so row 5's input check is BLOCKED there.
 - The bench screen process cannot ask for a keyframe by itself (resource-handoff.md §7). A picture that breaks in the
   middle of a session stays broken until the next open.

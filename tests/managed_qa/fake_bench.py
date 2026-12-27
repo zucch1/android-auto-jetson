@@ -179,6 +179,17 @@ def wireless(s):
         s["attempt"], s["selected"] = 0, 0
         return radio_free(s)
     s["wifi"], lasted = "active", time.monotonic() - s["attempt"]
+    # Faults of the first attempts after a revoke.
+    phase = "ap_activation" if "hotspot_fails" in FAULTS else "phone_handoff"
+    slow = {"hotspot_fails": 1, "slow_phone": 1, "wifi_stuck": 1, "phone_never_comes": 9}
+    if s["revoked"] and s.setdefault("slow", max([0, *(slow.get(name, 0) for name in FAULTS)])):
+        if lasted > ATTEMPT:
+            s["slow"] -= 1
+            s["attempt"], s["selected"] = 0, 0
+            say({"event": "wireless_admission_expired", "reason": "attempt_deadline", "phase": phase})
+            if "wifi_stuck" not in FAULTS:
+                radio_free(s)
+        return
     if lasted > 0.3 and HANDS_FREE.exists() and not BLUETOOTH_OFF.exists() and bonded("AA:BB:CC:DD:EE:01"):
         s["attempt"] = 0
         s["count_sessions"] = s["session"] = s.get("count_sessions", 0) + 1
@@ -336,7 +347,9 @@ def display():
                 attached = s["attached"] = s["count"]
                 s["ui"] = os.getpid()
             opened = gate(s)
-            if opened or "decode_hidden" in FAULTS and s["session"]:
+            if "no_new_picture" in FAULTS and s["session"] > 1:
+                pass  # the new phone session is up, but nothing of it is ever decoded
+            elif opened or "decode_hidden" in FAULTS and s["session"]:
                 # A picture that stands still sends only the keyframe of each open.
                 frames += "still_picture" not in FAULTS or not open_before
             open_before = opened

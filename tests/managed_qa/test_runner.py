@@ -239,6 +239,11 @@ class Rows(RowFixture):
         self.patch(rows, START=2.0)
         self.check("496", "no_restart", "apply")
 
+    def test_row_496_a_new_session_without_a_picture(self):
+        # The old session's frames arrive until its video closes, and the screen process keeps its count.
+        self.patch(rows, START=2.0)
+        self.check("496", "no_new_picture", "apply")
+
     def test_row_496_a_restart_the_consumer_can_see(self):
         self.check("496", "state_changed", "apply")
         self.check_again("new_projection")
@@ -341,6 +346,27 @@ class Radio(RowFixture):
         self.assertEqual(self.run_radio("6", "--revoke-minutes", "1", faults="late_proof"), 1)
         self.assertEqual(self.status("6", "proof_1"), "FAIL")
         self.assert_clean()
+
+    def after_a_revoke(self, fault, status):
+        self.patch(rows, MINUTE=0.2)
+        self.run_radio("6", "--revoke-minutes", "1", faults=fault)
+        self.assertEqual((self.status("6", "proof_1"), self.status("6", "again_1")), ("PASS", status),
+                         json.dumps(self.result["rows"], indent=1))
+        self.assert_clean()
+
+    def test_row_6_a_slow_phone_is_asked_again(self):
+        self.after_a_revoke("slow_phone", "PASS")
+        self.assertIn("expired in phone_handoff", self.result["rows"][0]["notes"][0])
+
+    def test_row_6_a_phone_that_never_comes_back(self):
+        self.after_a_revoke("phone_never_comes", "FAIL")
+
+    def test_row_6_a_hotspot_that_does_not_come_back(self):
+        self.after_a_revoke("hotspot_fails", "FAIL")
+        self.assertIn("ap_activation", json.dumps(self.result))
+
+    def test_row_6_wifi_that_stays_taken_after_an_attempt(self):
+        self.after_a_revoke("wifi_stuck", "FAIL")
 
     def test_row_7_a_revoke_that_drops_hands_free(self):
         self.check("7", "drops_hands_free", "hands_free", "--transport", "radio", "--phone-name", "Test's phone")
@@ -513,9 +539,10 @@ class RealPrograms(Fixture):
             rows.admit(one)
             rows.start_session(one)
             rows.show(one)
-            mark, shown = len(one.screen.lines), rows.frames(one)
+            mark = len(one.screen.lines)
             grantor.must("start wired 0")
             one.screen_closed(mark)
+            shown = rows.frames(one)
             rows.confirm_retired(one)
             rows.start_session(one)
             rows.picture(one, since=shown)

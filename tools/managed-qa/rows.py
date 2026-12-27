@@ -77,13 +77,17 @@ def start_session(bench, error=Blocked):
 
 
 def expired(bench, mark):
-    """Why the wireless attempt after `mark` ran out of time, or None."""
+    """The phase in which the wireless attempt after `mark` ran out of time, or None."""
     events = bench.receiver.events("wireless_admission_expired", mark)
-    return events and f"{events[-1].get('reason')} in {events[-1].get('phase')}"
+    return str(events[-1].get("phase")) if events else None
 
 
 def start_wireless(bench, phone, error):
-    """A managed StartSession is one 15 s attempt. Like infotainment, ask again when it runs out."""
+    """A managed StartSession is one 15 s attempt. Like infotainment, ask again when the phone was too slow.
+
+    A hotspot that did not come up, or a Bluetooth link that was not there, is the answer to the
+    check, not a slow phone.
+    """
     for _ in range(3):
         bench.hands_free()
         before, mark = bench.sessions_begun(), len(bench.receiver.lines)
@@ -93,29 +97,34 @@ def start_wireless(bench, phone, error):
         def ended():
             bench.health()
             return bench.sessions_begun() > before and "up" or expired(bench, mark)
-        why = wait_for(ended, START, "an established phone session", error)
-        if why == "up":
+        phase = wait_for(ended, START, "an established phone session", error)
+        if phase == "up":
             return
-        bench.notes.append(f"StartSession was repeated: the wireless attempt expired ({why})")
-        wifi_back(bench)
-    raise error(f"three wireless attempts expired, the last with {why}")
+        if phase != "phone_handoff":
+            raise error(f"the wireless attempt expired in {phase}")
+        bench.notes.append("a wireless attempt expired in phone_handoff")
+        wifi_back(bench, error)
+    raise error("three wireless attempts expired in phone_handoff")
 
 
-def wifi_back(bench):
-    wait_for(lambda: bench.grantor.resources()["wifi.state"] == "granted", WAIT, "the ended session's Wi-Fi proof")
+def wifi_back(bench, error=Blocked):
+    wait_for(lambda: bench.grantor.resources()["wifi.state"] == "granted", WAIT, "the ended session's Wi-Fi proof",
+             error)
 
 
 def show(bench, error=Blocked):
     """Starts the screen process if needed and waits for a fresh picture."""
-    if bench.screen is None:
+    since = frames(bench) if bench.screen else 0
+    if not bench.screen:
         bench.start_screen()
-    picture(bench, error)
+    picture(bench, error, since)
 
 
 def picture(bench, error=Failed, since=0):
     """Waits for an open gate and more than `since` frames, then hands over the input token.
 
-    `since` is what this screen process had decoded before the gate opened. One
+    `since` is what this screen process had decoded before the gate opened, read once
+    nothing older can arrive: it keeps counting across a new video connection. One
     new frame is enough: a phone picture that stands still sends no more.
     """
     wait_for(lambda: bench.grantor.resources()["screen.gate"] == "open", START, "an open screen gate", error)
@@ -786,8 +795,7 @@ def before_restart(bench):
     """What must differ, and what must not, across one controlled restart."""
     bench.grantor.signals()
     return {"projection": bench.grantor.must("video")["projection"], "session": bench.session(),
-            "receiver": len(bench.receiver.lines), "screen": len(bench.screen.lines),
-            "frames": frames(bench)}
+            "receiver": len(bench.receiver.lines), "screen": len(bench.screen.lines)}
 
 
 def settled(bench, old, *profiles):
@@ -796,6 +804,7 @@ def settled(bench, old, *profiles):
     wait_for(lambda: bench.receiver.events("settings_restart", old["receiver"]), 10, "settings_restart", Failed)
     # The receiver closes video.sock; the screen process sees it and attaches again.
     bench.screen_closed(old["screen"])
+    shown = frames(bench)  # only now: the old session's frames kept arriving until the close
 
     def replaced():
         bench.health()
@@ -806,7 +815,7 @@ def settled(bench, old, *profiles):
         return (bench.session() not in (old["session"], ()) and fields["effective.profile"] in profiles and
                 fields["effective.profile"])
     profile = wait_for(replaced, 3 * START if bench.radio else START, "the replacement session", Failed, 0.2)
-    picture(bench, since=old["frames"])
+    picture(bench, since=shown)
     fields = grantor.must("video")
     if fields["projection"] != old["projection"]:
         raise Failed("the projection token changed")
