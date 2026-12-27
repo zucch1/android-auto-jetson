@@ -6,6 +6,7 @@
 #include <iostream>
 #include <poll.h>
 #include <sys/socket.h>
+#include <thread>
 #include <unistd.h>
 
 namespace aa::helper {
@@ -76,7 +77,7 @@ BluezBackend::Impl::Impl(const std::string& address, Now clock, const std::strin
 BluezBackend::Impl::~Impl() {
     clear_adoption();
     close_window();
-    (void)unregister_profiles();
+    retire_profiles();
     // Only now: a phone let go before its listener closes reconnects right into the closing (#535).
     close_all_refused();
     flush_refused_log();
@@ -215,8 +216,9 @@ bool BluezBackend::Impl::hold_refusal(const char* device_path, GDBusMethodInvoca
 void BluezBackend::Impl::reap_refused() {
     if (refused_connections.empty()) return;
     const auto current = now();
-    std::erase_if(refused_connections, [current](HeldRefusal& held) {
-        bool done = current >= held.until;
+    std::erase_if(refused_connections, [current, stopping = stopping](HeldRefusal& held) {
+        // While stopping, an open held connection is what makes closing the listener safe (#544).
+        bool done = !stopping && current >= held.until;
         if (!done && held.fd >= 0) {
             ::pollfd pfd{held.fd, POLLRDHUP, 0};
             if (::poll(&pfd, 1, 0) > 0 && (pfd.revents & (POLLHUP | POLLERR | POLLNVAL | POLLRDHUP))) {
@@ -247,6 +249,37 @@ void BluezBackend::Impl::close_all_refused() {
         if (held.fd >= 0) { (void)::shutdown(held.fd, SHUT_RDWR); ::close(held.fd); held.fd = -1; }
     }
     refused_connections.clear();
+}
+bool BluezBackend::Impl::no_phone_connecting() {
+    std::vector<Device> devices;
+    // No event is processed after this list is read, so it is as fresh as the held connections it is compared to.
+    if (!inventory(devices)) return false;
+    reap_refused();
+    // RFCOMM allows one connection per channel on a link, so a phone whose connection is held open
+    // here cannot have another one waiting on the listening socket.
+    return std::none_of(devices.begin(), devices.end(), [this](const Device& device) {
+        return device.connected && std::none_of(refused_connections.begin(), refused_connections.end(),
+            [&](const HeldRefusal& held) { return held.device_path == device.path; });
+    });
+}
+void BluezBackend::Impl::retire_profiles() {
+    stopping = true;
+    // The real clock: `now` may be a fixture's, and this limit must hold.
+    const auto limit = Clock::now() + kStopLimit;
+    for (;;) {
+        (void)current_owner();
+        drain_events();
+        // A lost BlueZ, a lost bus and Profile1.Release clear both flags: nothing is left to close.
+        if (!registered && !profile_unknown) return;
+        const bool safe = no_phone_connecting();
+        if (safe || Clock::now() >= limit) {
+            if (!safe) std::cerr << "system-helper: stop limit reached with a Bluetooth device still linked; "
+                                    "unregistering the Android Auto profile anyway\n" << std::flush;
+            (void)unregister_profiles();
+            return;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
 }
 void BluezBackend::Impl::flush_refused_log() {
     if (!refused_count) return;

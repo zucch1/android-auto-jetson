@@ -337,14 +337,17 @@ user prompt. The transaction:
   (and again only if BlueZ drops it), closes any active RFCOMM connection and bootstrap window on revoke or cleanup,
   and refuses every subsequent `Profile1.NewConnection` slowly per connection (taking the socket silently with no
   credentials sent, no session started and no presence reported, closing it after 5 s — or earlier on hangup, when
-  `StartSession` makes a phone welcome, or when the helper stops; bounded to 4 held sockets total and 1 per device,
+  `StartSession` makes a phone welcome, or once a helper stop has unregistered the profile; bounded to 4 held sockets total and 1 per device,
   with `org.bluez.Error.Rejected` beyond that) while no `bluetooth` grant is live or for any phone other than the
   one named in `StartSession`. Release proof (`GetBluetoothBaselineV1` = `3`, `refusing`) confirms the helper holds no
   active session connection and is refusing (and does not wait for held refused sockets); an older `1.9.0` helper
   (`1`, `clean`) is never mistaken for that, and after a helper restart the first check reports `unproven`
   (`helper_unavailable`) before a later check accepts the returning helper's `refusing` baseline.
-  **Remaining gaps:** stopping, crashing, or bus-error exit of `aa-system-helper`, stopping or restarting `bluetoothd`,
-  and removal of the Bluetooth adapter all still close the listening socket and retain the kernel 6.8 `rfcomm` exposure.
+  Stopping the helper unregisters the profile, but only while no phone can be connecting: when no Bluetooth device is
+  linked, or when every linked one has a connection held silently as above. It waits at most 6 s for that, while the
+  hotspot retires in parallel (#544, [Stopping the helper](system-helper.md#stopping-the-helper)).
+  **Remaining gaps:** a crash of `aa-system-helper`, a stop that reaches those 6 s, stopping or restarting `bluetoothd`,
+  and removal of the Bluetooth adapter still close the listening socket and retain the kernel 6.8 `rfcomm` exposure.
 
 ### 4.3 Audio
 

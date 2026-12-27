@@ -3,6 +3,8 @@
 Description=Android Auto reference privileged system helper
 Requires=dbus.service
 After=dbus.service
+# At shutdown the helper must close its Bluetooth profile before bluetoothd stops (#544).
+After=bluetooth.service
 
 [Service]
 Type=simple
@@ -11,7 +13,8 @@ Group=root
 ExecStart=/usr/libexec/aa-system-helper
 Restart=on-failure
 RestartSec=2
-TimeoutStopSec=10
+# Up to 6 s for the Bluetooth profile, then the hotspot worker's last cleanup with slow system services.
+TimeoutStopSec=15
 # iw/nft use netlink administration; NM and BlueZ are accessed through D-Bus.
 # Receiver authentication reads /proc/<receiver-pid>/exe across Unix UIDs.
 CapabilityBoundingSet=CAP_NET_ADMIN CAP_SYS_PTRACE

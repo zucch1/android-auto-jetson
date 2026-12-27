@@ -707,7 +707,10 @@ protected:
         ASSERT_TRUE(backend->reconcile_bonds({primary_peer}));
         ASSERT_EQ(calls(), "") << "enrolment and admission made a Device1 call";
     }
-    void TearDown() override { backend.reset(); mock.reset(); ManagedBonds::TearDown(); }
+    void TearDown() override {
+        if (mock) (void)mock->command("link-down");  // a linked phone keeps the helper 6 s at its stop (#544)
+        backend.reset(); mock.reset(); ManagedBonds::TearDown();
+    }
     bool reconnect() {
         const auto obs = backend->observe();
         return obs && backend->reconnect_peer(obs.value().handle);

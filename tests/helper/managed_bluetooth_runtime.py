@@ -438,6 +438,9 @@ def main() -> None:
             # Stop the helper (this also closes any held refusal and flushes wireless_refused count) and restart it.
             before_stop_lines = [l for l in helper_stderr_path.read_text().splitlines()
                                  if "system-helper: wireless_refused count=" in l]
+            # A stop waits for linked phones to be safe to leave (#544, tests/helper/helper_stop.py).
+            assert command(mock, "link-down") == "ok"
+            assert command(mock, "extra-unlink 0") == "ok"
             helper_proc.terminate()
             helper_proc.wait(timeout=4)
             after_stop_lines = [l for l in helper_stderr_path.read_text().splitlines()

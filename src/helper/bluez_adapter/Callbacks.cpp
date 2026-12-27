@@ -48,7 +48,7 @@ void BluezBackend::Impl::method(GDBusConnection*, const gchar* sender, const gch
     g_variant_get_child(args, 0, "&o", &device);
     if (profile) {
         if (method == "RequestDisconnection") {
-            if (self.managed_mode && self.close_refused(device)) {
+            if (self.close_refused(device)) {
                 g_dbus_method_invocation_return_value(invocation, nullptr); return;
             }
             if ((!self.connected || self.connected->device.path != device) &&
@@ -57,10 +57,10 @@ void BluezBackend::Impl::method(GDBusConnection*, const gchar* sender, const gch
             if (!self.bootstrap || !self.bootstrap->complete()) self.close_connection();
             g_dbus_method_invocation_return_value(invocation, nullptr); return;
         }
-        if (method != "NewConnection" || !self.registered) { reject(); return; }
-        const bool welcome = (!self.managed_mode || self.bluetooth_grant_active) && self.permitted(device, false);
+        if (method != "NewConnection" || (!self.registered && !self.stopping)) { reject(); return; }
+        const bool welcome = !self.stopping && (!self.managed_mode || self.bluetooth_grant_active) && self.permitted(device, false);
         if (!welcome) {
-            if (self.managed_mode) {
+            if (self.managed_mode || self.stopping) {
                 ++self.refused_count;
                 if (self.hold_refusal(device, invocation)) {
                     g_dbus_method_invocation_return_value(invocation, nullptr);
@@ -97,7 +97,9 @@ void BluezBackend::Impl::method(GDBusConnection*, const gchar* sender, const gch
     if (method == "AuthorizeService") {
         const char* uuid{}; g_variant_get_child(args, 1, "&s", &uuid);
         const bool service = std::string_view{uuid} == kAaUuid || std::string_view{uuid} == kHfpUuid;
-        if (!service || !self.permitted(device, false)) { reject(); return; }
+        // While stopping, a phone let through here is only held silently, which lets the stop finish (#544).
+        const bool hold = self.stopping && std::string_view{uuid} == kAaUuid;
+        if (!hold && (!service || !self.permitted(device, false))) { reject(); return; }
     } else {
         // RequestAuthorization (Just Works, no number shown), RequestPinCode and every other
         // method are not the numeric comparison the owner is shown: never accepted.

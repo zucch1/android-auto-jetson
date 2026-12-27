@@ -68,6 +68,10 @@ class MockBluez(ProfileSockets):
         self.timeout_register: set[str] = set()
         self.register_attempts = {AA: 0, HFP: 0}
         self.unregister_attempts = 0
+        # A phone's connection waits on the listening RFCOMM socket, not yet accepted by bluetoothd.
+        # Closing the listener then deadlocks kernel 6.8 (#535, #544), so the mock counts it.
+        self.connecting = False
+        self.closed_while_connecting = 0
         self.default_agent = False
         self.comparison_result = "pending"
         xml = """<node>
@@ -106,6 +110,11 @@ class MockBluez(ProfileSockets):
             return
         for uuid, sender in list(self.profile_senders.items()):
             if sender == name:
+                # BlueZ drops the profile with its owner.
+                del self.profile_senders[uuid]
+                if uuid in self.profile:
+                    self.profile.remove(uuid)
+                    self.closed_while_connecting += self.connecting
                 self.drop_daemon(uuid == HFP)
 
     def name(self, method: str, args: GLib.Variant) -> None:
@@ -230,6 +239,7 @@ class MockBluez(ProfileSockets):
                 uuid = HFP if args.unpack()[0] == ROOT + "/hfp_ag_profile" else AA
                 if uuid in self.profile:
                     self.profile.remove(uuid)
+                    self.closed_while_connecting += self.connecting
                 self.profile_senders.pop(uuid, None)
                 self.drop_daemon(uuid == HFP)
             case "Disconnect":
@@ -351,6 +361,8 @@ class MockBluez(ProfileSockets):
             self.peer_socket.sendall(bytes.fromhex(text.removeprefix("wire-send ")))
             return "ok"
         match text:
+            case "phone-connecting": self.connecting = True
+            case "phone-accepted": self.connecting = False
             case "wire-read":
                 assert self.peer_socket is not None
                 try:
@@ -370,6 +382,7 @@ class MockBluez(ProfileSockets):
                     "paired": self.present and self.paired,
                     "register_attempts": self.register_attempts,
                     "unregister_attempts": self.unregister_attempts,
+                    "closed_while_connecting": self.closed_while_connecting,
                     "remove_attempts": self.remove_attempts, "extras": len(self.extras)})
             case "just-works":
                 # A pairing that shows no number: BlueZ asks the agent to authorize it without
