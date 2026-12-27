@@ -353,6 +353,24 @@ def _cpu_ticks(pid: int) -> int | None:
         return None
 
 
+def _blocked_writing(pid: int, path: Path) -> bool:
+    """Whether a thread of ``pid`` is inside write() on ``path`` right now.
+
+    ``/proc/<pid>/task/<tid>/syscall`` holds the number and arguments of the call a
+    sleeping thread is in, and "running" otherwise. Unreadable counts as not blocked.
+    """
+    number = {"x86_64": 1, "aarch64": 64}.get(platform.machine())
+    for name in glob.glob(f"/proc/{pid}/task/*/syscall"):
+        call = (_read_text(name) or "").split()
+        try:
+            if len(call) > 1 and int(call[0]) == number and os.path.samefile(
+                    f"/proc/{pid}/fd/{int(call[1], 16)}", path):
+                return True
+        except (OSError, ValueError):
+            continue
+    return False
+
+
 def _thermal_inventory() -> Mapping[str, str]:
     return {os.path.basename(path) + ":" + (_read_text(os.path.join(path, "type")) or "unknown"): path
             for path in sorted(glob.glob("/sys/class/thermal/thermal_zone*"))}
@@ -437,6 +455,39 @@ class ProjectionProgress:
     @property
     def seconds(self) -> float:
         return (self.last_ns - self.started_ns) / 1e9 if self.started_ns is not None else 0.0
+
+    def judge_display_log(self, samples: list[Sample], blocked_ns: object) -> None:
+        """Name a stall as host interference when the display could not write its log (#90).
+
+        Presentations are only known from the display's log. When that log stops,
+        a display that is stuck looks like one whose disk is, so the silence alone
+        proves nothing. ``blocked_ns`` lists the samples at which the display was
+        caught inside write() on its log. Every sample since the last logged
+        presentation must be one of them, with every receiver stream advancing
+        between samples. Anything else stays a media stall. The run fails either
+        way: nobody saw whether the display kept painting.
+        """
+        if (self.failure not in ("media_stalled:av_pairs", "media_stalled:video_presentations")
+                or not isinstance(blocked_ns, list) or not samples
+                or samples[-1].t_ns != self.last_ns):
+            return
+        start = self.advanced_ns["video_presentations"]
+        window = [sample for sample in samples if sample.t_ns >= start]
+        if (self.last_ns - start <= _MEDIA_STALL_SECONDS * 1_000_000_000
+                or window[0].t_ns != start
+                or any(sample.t_ns not in blocked_ns for sample in window[1:])):
+            return
+        for before, after in zip(window, window[1:]):
+            if (after.t_ns - before.t_ns > _COLLECTOR_INTERFERENCE_SECONDS * 1_000_000_000
+                    or any(getattr(after, key) <= getattr(before, key)
+                           for key in ("video_units", "audio_chunks", "audio_writes"))):
+                return
+        self.failure = "host_interference:display_log_blocked"
+        self.interferences.append({
+            "reason": "display_log_blocked", "classification": "host_interference",
+            "gap_seconds": (self.last_ns - start) / 1e9, "gap_ns": self.last_ns - start,
+            "start_ns": start, "t_ns": self.last_ns, "projection_failure": self.failure,
+        })
 
     def covers_gap(self, sample: Sample, logged_progress: dict[str, dict] | None) -> bool:
         """Whether receiver-logged events show every stream flowing through a gap.
@@ -1406,6 +1457,7 @@ def collect(args: argparse.Namespace, build: dict | None = None) -> dict:
     parser = EventParser(str(receiver_log))
     parser.wireless = wireless
     progress = ProjectionProgress()
+    display_blocked_ns: list[int] = []
     receiver: subprocess.Popen | None = None
     display: subprocess.Popen | None = None
     # The moving-map soak workload (#137): phone intents and map drags through
@@ -1662,6 +1714,8 @@ def collect(args: argparse.Namespace, build: dict | None = None) -> dict:
                     time.sleep(_COLLECTOR_LOG_POLL_SECONDS)
                     sample = read_sample()
             samples.append(sample)
+            if display is not None and _blocked_writing(display.pid, display_log):
+                display_blocked_ns.append(sample.t_ns)
             running = build_processes(own_processes)
             if running and len(concurrent_builds) < _BUILD_RECORDS_LIMIT:
                 concurrent_builds.append({"t_ns": sample.t_ns, "processes": running[:16]})
@@ -1917,6 +1971,8 @@ def collect(args: argparse.Namespace, build: dict | None = None) -> dict:
     if not stopped_by_us and not early_exit and receiver_exit is None:
         crashes = 1
 
+    if display_survived:
+        progress.judge_display_log(samples, display_blocked_ns)
     capture = {
         "schema": CAPTURE_SCHEMA,
         "mode": "wireless" if wireless else "wired",
@@ -1927,6 +1983,7 @@ def collect(args: argparse.Namespace, build: dict | None = None) -> dict:
         "projection_failure": progress.failure,
         "interference": list(progress.interferences),
         "progress_evidence": list(progress.progress_evidence),
+        "display_log_blocked_ns": display_blocked_ns,
         "measurement_origin": "live",
         "crashes": crashes,
         "early_exit": early_exit,
