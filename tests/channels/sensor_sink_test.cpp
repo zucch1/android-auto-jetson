@@ -2,6 +2,8 @@
 #include <aa/channels/Negotiator.hpp>
 #include <aa/channels/SensorSink.hpp>
 
+#include "../../tools/test_sensor_log.hpp"
+
 #include <aap_protobuf/service/control/message/ServiceDiscoveryResponse.pb.h>
 #include <aap_protobuf/service/sensorsource/message/SensorBatch.pb.h>
 #include <aap_protobuf/service/sensorsource/message/SensorRequest.pb.h>
@@ -113,6 +115,46 @@ TEST_F(SensorWire, LocationRequiresOfferAndSubscriptionAndCoalescesFreshFixes) {
     sink.link_reset();
     ASSERT_TRUE(sink.poll_location(aa::core::Location{17000, 10, 20, 300}, 17000));
     EXPECT_EQ(sent.size(), 3U);
+}
+
+TEST_F(SensorWire, TestOnlyDrivingStatusAnswersWithOneBatchOnEachRequest) {
+    ASSERT_TRUE(submit(request(sensor::SENSOR_DRIVING_STATUS_DATA)));
+    ASSERT_EQ(sent.size(), 1U);
+    expect_response(false);
+    for (const int status : {0, 31}) {
+        sink.test_only_driving_status(status);
+        sink.link_reset();
+        sent.clear();
+        ASSERT_TRUE(submit(request(sensor::SENSOR_DRIVING_STATUS_DATA)));
+        ASSERT_EQ(sent.size(), 2U);
+        expect_response(true);
+        sensor::SensorBatch batch;
+        ASSERT_TRUE(batch.ParseFromArray(sent[1].data() + 2, static_cast<int>(sent[1].size() - 2)));
+        ASSERT_EQ(batch.driving_status_data_size(), 1);
+        EXPECT_TRUE(batch.driving_status_data(0).has_status()); // zero goes on the wire
+        EXPECT_EQ(batch.driving_status_data(0).status(), status);
+        EXPECT_NE(aa::tools::test_sensor_sent_json(sent[1]).find("\"type\":13,\"status\":" + std::to_string(status)),
+                  std::string::npos);
+    }
+}
+
+TEST_F(SensorWire, TestSensorLogReportsRequestsAndSpeedWithoutPositions) {
+    std::vector<std::string> lines;
+    aa::tools::TestSensorLog log{sink, [&](const std::string& line) { lines.push_back(line); }};
+    ASSERT_TRUE(sink.offer_location(true));
+    const auto wire = request(sensor::SENSOR_LOCATION, 1000);
+    ASSERT_TRUE(log.on_message({{proto::ChannelRole::sensors, 1, {}}, wire}));
+    ASSERT_EQ(lines.size(), 1U);
+    EXPECT_EQ(lines[0], "{\"event\":\"test_sensor_request\",\"type\":1,\"period_ms\":1000}");
+    EXPECT_EQ(aa::tools::test_sensor_sent_json(sent.back()),
+              "{\"event\":\"test_sensor_response\",\"accepted\":true}");
+    const aa::core::Location fix{10000, 123456789, -987654321, 5000, 15000};
+    ASSERT_TRUE(sink.poll_location(fix, 10000));
+    EXPECT_EQ(aa::tools::test_sensor_sent_json(sent.back()),
+              "{\"event\":\"test_sensor_batch\",\"type\":1,\"speed_e3\":15000}");
+    ASSERT_TRUE(sink.poll_location(aa::core::Location{11000, 1, 2, 3}, 11000));
+    EXPECT_EQ(aa::tools::test_sensor_sent_json(sent.back()),
+              "{\"event\":\"test_sensor_batch\",\"type\":1,\"speed_e3\":null}");
 }
 
 TEST_F(SensorWire, EveryOtherPinnedSensorAnswersInvalidSensorWithoutBatch) {

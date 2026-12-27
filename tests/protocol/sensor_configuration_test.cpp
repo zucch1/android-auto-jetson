@@ -72,6 +72,24 @@ TEST(ControlMessages, LocationFollowsNightModeOnTheSameSensorService) {
     EXPECT_EQ(decoded.value(), offer);
 }
 
+TEST(ControlMessages, DrivingStatusSitsBetweenNightModeAndLocation) {
+    using K = proto::SensorKind;
+    const auto offer = [](std::vector<K> kinds) {
+        return proto::ServiceDiscoveryResponse{{{proto::ServiceKey{105}, proto::ChannelRole::sensors,
+                                                 proto::SensorConfiguration{std::move(kinds)}}}};
+    };
+    for (const auto& kinds : {std::vector{K::night_mode, K::driving_status},
+                              std::vector{K::night_mode, K::driving_status, K::location}}) {
+        const auto encoded = proto::encode(offer(kinds));
+        ASSERT_TRUE(encoded);
+        const auto decoded = proto::decode_service_discovery_response(encoded.value());
+        ASSERT_TRUE(decoded);
+        EXPECT_EQ(decoded.value(), offer(kinds));
+    }
+    EXPECT_FALSE(proto::encode(offer({K::night_mode, K::location, K::driving_status})));
+    EXPECT_FALSE(proto::encode(offer({K::night_mode, K::driving_status, K::driving_status})));
+}
+
 TEST(MessageReject, SensorConfigurationRejectsEmptyUnknownDuplicateAndWrongAlternative) {
     for (const proto::ServiceConfiguration& configuration : {
         proto::ServiceConfiguration{proto::SensorConfiguration{}},

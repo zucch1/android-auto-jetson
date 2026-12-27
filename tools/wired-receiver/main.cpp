@@ -8,6 +8,7 @@
 #include "../video_profile_status.hpp"
 #include "../wired_enrol_candidate.hpp"
 #include "../screen_description.hpp"
+#include "../test_sensor_log.hpp"
 //
 // Wired end-to-end receiver entry point (task 30 phase-B harness driver): the
 // composed receiver for the real approved phone over USB/AOA. It wires the
@@ -417,7 +418,8 @@ aa::audio::RouterConfig pcm_router_config(
 std::vector<aa::protocol::ServiceDescriptor>
 service_descriptors(const aa::input::CapabilityDescriptor &input,
                     const aa::config::Screen &screen = {},
-                    const std::vector<aa::protocol::VideoProfile>& profiles = aa::config::default_video_profiles()) {
+                    const std::vector<aa::protocol::VideoProfile>& profiles = aa::config::default_video_profiles(),
+                    bool test_driving_status = false) {
     const aa::protocol::VideoConfiguration video{profiles,
                                                  screen};
     const aa::protocol::AudioConfiguration media_audio{{{48000, 16, 2}}};
@@ -432,6 +434,7 @@ service_descriptors(const aa::input::CapabilityDescriptor &input,
         sensors.kinds.push_back(static_cast<aa::protocol::SensorKind>(
             static_cast<std::int32_t>(kind) + 1));
     }
+    if (test_driving_status) sensors.kinds.push_back(aa::protocol::SensorKind::driving_status);
     return {
         {aa::protocol::ServiceKey{99}, aa::protocol::ChannelRole::video, video},
         {aa::protocol::ServiceKey{100}, aa::protocol::ChannelRole::media_audio, media_audio},
@@ -576,6 +579,7 @@ const char *const kUsage =
     "                         [--duration-ms N] [--reconnect-ms N] [--no-bus]\n"
     "                         [--require-video-consumer] [--wired-enrolment]\n"
     "                         [--screen-<field> N]... [--screen-experimental-geometry]\n"
+    "                         [--test-only-driving-status 0..31] [--test-only-sensor-log]\n"
     "                         [--test-only-live-ui-config] [--night-mode day|night]\n"
     "                         [--audio-sink pulse|pipewire|automatic]\n"
     "                         [--audio-playout-ms N] [--video-delay-ms N|match]\n"
@@ -639,6 +643,8 @@ int receiver_session(int argc, char **argv, ResumableControl &resumable) {
     aa::config::Screen screen;
     bool experimental_geometry = false;
     bool test_live_ui_config = false;
+    bool test_sensor_log = false;
+    std::optional<std::int32_t> test_driving_status;
     std::optional<bool> night_mode_option;
     std::string port;
     std::string store_path;
@@ -664,6 +670,15 @@ int receiver_session(int argc, char **argv, ResumableControl &resumable) {
             experimental_geometry = true;
         } else if (std::strcmp(argv[index], "--test-only-live-ui-config") == 0) {
             test_live_ui_config = true;
+        } else if (std::strcmp(argv[index], "--test-only-sensor-log") == 0) {
+            test_sensor_log = true;
+        } else if (std::strcmp(argv[index], "--test-only-driving-status") == 0 && index + 1 < argc) {
+            std::uint64_t mask = 0;
+            if (!aa::tools::parse_uint64_strict(argv[++index], mask) || mask > 31) {
+                std::fputs("invalid --test-only-driving-status\n", stderr);
+                return 2;
+            }
+            test_driving_status = static_cast<std::int32_t>(mask);
         } else if (std::strcmp(argv[index], "--night-mode") == 0 && index + 1 < argc) {
             const auto mode = aa::ipc::DayNightSettings::parse(argv[++index]);
             if (!mode) {
@@ -1035,7 +1050,7 @@ int receiver_session(int argc, char **argv, ResumableControl &resumable) {
                  + " is advertised but the display does not crop to it and touch is not mapped through it; "
                    "expect a wrong touch mapping and a cropped or offset picture\"}");
     }
-    if (!session.configure(service_descriptors(input, screen, video_profiles)).has_value()) {
+    if (!session.configure(service_descriptors(input, screen, video_profiles, test_driving_status.has_value())).has_value()) {
         log_line("{\"event\":\"err\",\"detail\":\"configure\"}");
         return 1;
     }
@@ -1063,9 +1078,16 @@ int receiver_session(int argc, char **argv, ResumableControl &resumable) {
         idr_strategy,
     });
     aa::channels::InputSink input_sink;
-    aa::channels::SensorSink sensor_sink{input, [&session](std::vector<std::byte> payload) {
-        return session.send_channel_payload(aa::protocol::ChannelRole::sensors, std::move(payload));
+    aa::channels::SensorSink sensor_sink{input, [&session, test_sensor_log](std::vector<std::byte> payload) {
+        const auto line = test_sensor_log ? aa::tools::test_sensor_sent_json(payload) : std::string{};
+        auto sent = session.send_channel_payload(aa::protocol::ChannelRole::sensors, std::move(payload));
+        if (!line.empty()) log_line_nonblocking(sent ? line : "{\"event\":\"test_sensor_send_failed\"}");
+        return sent;
     }};
+    if (test_driving_status) sensor_sink.test_only_driving_status(*test_driving_status);
+    aa::tools::TestSensorLog sensor_log{sensor_sink, [](const std::string& line) { log_line_nonblocking(line); }};
+    aa::protocol::MessageSink& sensor_messages =
+        test_sensor_log ? static_cast<aa::protocol::MessageSink&>(sensor_log) : sensor_sink;
     // Day/night (#221): the first night-mode report is the consumer's choice
     // (standalone bus), else --night-mode (the supervisor's choice for its
     // worker), else day. Later changes go from the session thread
@@ -1090,7 +1112,7 @@ int receiver_session(int argc, char **argv, ResumableControl &resumable) {
     if (!register_av_sinks(session, video_outlet, audio_sink).has_value() ||
         !session.register_sink(aa::protocol::ChannelRole::microphone, microphone_sink).has_value() ||
         !session.register_sink(aa::protocol::ChannelRole::input, input_sink).has_value() ||
-        !session.register_sink(aa::protocol::ChannelRole::sensors, sensor_sink).has_value()) {
+        !session.register_sink(aa::protocol::ChannelRole::sensors, sensor_messages).has_value()) {
         log_line("{\"event\":\"err\",\"detail\":\"sink\"}");
         return 1;
     }

@@ -3268,6 +3268,28 @@ TEST(DummyDisplayContractIdle, IdleOwnerCleanupTearsDownAbandonedConsumer) {
     EXPECT_TRUE(again.has_value());
 }
 
+TEST(DummyDisplayTestLocation, MovesOnlyInTheMovingModes) {
+    using aa::display::testcontrol::TestLocation;
+    TestLocation location;
+    auto fix = location.next(1000);
+    const std::map<std::string, std::string> fixed{{"monotonic_ms", "1000"}, {"latitude_e7", "400000000"},
+        {"longitude_e7", "-750000000"}, {"accuracy_mm", "5000"}, {"speed_mm_s", "0"}};
+    EXPECT_EQ(fix, fixed);
+    EXPECT_EQ(location.next(6000).at("latitude_e7"), "400000000");
+    location.set(TestLocation::Mode::speed);
+    fix = location.next(7000); // the still time does not count as movement
+    EXPECT_EQ(fix.at("latitude_e7"), "400001347"); // 15 m north
+    EXPECT_EQ(fix.at("speed_mm_s"), "15000");
+    EXPECT_EQ(fix.at("bearing_e6"), "0");
+    location.set(TestLocation::Mode::no_speed);
+    fix = location.next(8000);
+    EXPECT_EQ(fix.at("latitude_e7"), "400002694");
+    EXPECT_FALSE(fix.contains("speed_mm_s"));
+    location.set(TestLocation::Mode::still);
+    EXPECT_EQ(location.next(9000).at("latitude_e7"), "400002694"); // stops where it is
+    EXPECT_FALSE(TestLocation::parse("fast"));
+}
+
 TEST(DummyDisplayContractAutostart, TestOnlyGateRunsAndRefusesWithoutMarker) {
     // Given: the TEST-ONLY autostart gate (never a production autostart).
     EXPECT_FALSE(is_test_only(TestOnlyAutostart{}));
@@ -3312,7 +3334,7 @@ TEST(DummyDisplayContractAutostart, TestOnlyGateRunsAndRefusesWithoutMarker) {
     bool seeded_before_start = false;
     TestOnlyAutostart gate{TestOnlyAutostart::kMarker, socket};
     gate.before_start = [&](ControlBusClient& registered) -> aa::core::Result<void> {
-        auto seeded = aa::display::testcontrol::start_fixed_location(registered);
+        auto seeded = aa::display::testcontrol::TestLocation{}.start(registered);
         const auto state = registered.get_state();
         auto& source = service->service->service().location();
         seeded_before_start = seeded && state && state.value().projection == ProjectionState::stopped &&

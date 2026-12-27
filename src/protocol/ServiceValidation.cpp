@@ -73,9 +73,15 @@ core::Result<void> validate_service(const ServiceDescriptor& service) {
     }
     case ChannelRole::sensors: {
         const auto* config = std::get_if<SensorConfiguration>(&service.configuration);
-        if (config == nullptr || config->kinds.empty() || config->kinds.size() > 2
-            || (config->kinds.size() == 2 && config->kinds.back() != SensorKind::location)
-            || config->kinds.front() != SensorKind::night_mode) { return malformed; }
+        if (config == nullptr) { return malformed; }
+        // Night mode, then optionally driving status (#431 bench), then location.
+        const auto& kinds = config->kinds;
+        const std::vector<SensorKind> allowed[] = {
+            {SensorKind::night_mode},
+            {SensorKind::night_mode, SensorKind::location},
+            {SensorKind::night_mode, SensorKind::driving_status},
+            {SensorKind::night_mode, SensorKind::driving_status, SensorKind::location}};
+        if (std::find(std::begin(allowed), std::end(allowed), kinds) == std::end(allowed)) { return malformed; }
         return {};
     }
     case ChannelRole::microphone: {

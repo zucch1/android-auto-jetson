@@ -737,6 +737,9 @@ once per second over D-Bus. Omit
 the flag for the control run. Reconnect between runs. The receiver emits
 `location_first_batch` once per link after sending the first fix. This
 confirms a phone subscription and a successful send, not phone use of the fix.
+`--test-only-moving-location=still|speed|no-speed` moves that fix north at
+15 m/s, with or without `speed_mm_s`, and `--test-only-control-stdin` accepts
+`location still|speed|no-speed` to change it during a run (#431).
 
 ### Day/night
 

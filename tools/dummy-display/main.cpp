@@ -250,6 +250,7 @@ constexpr const char* kUsage =
                "                        [--decoder-backend software|nvidia|automatic (legacy flag)]\n"
                "                        [--video-profiles WxH@FPS:CODEC,...]\n"
                "                        [--test-only-fixed-location] (synthetic GNSS, bench only, never for normal use)\n"
+               "                        [--test-only-moving-location=still|speed|no-speed] (same, at 15 m/s)\n"
                "                        [--test-only-autostart] [--test-only-control-stdin]\n"
                "                        [--test-only-live-ui-config]\n"
                "\n"
@@ -272,6 +273,7 @@ int display_main(int argc, char** argv) {
 
     bool test_autostart = false;
     bool test_fixed_location = false;
+    std::optional<aa::display::testcontrol::TestLocation::Mode> test_moving_location;
     bool test_control_stdin = false;
     bool test_live_ui_config = false;
     std::string video_socket =
@@ -286,6 +288,13 @@ int display_main(int argc, char** argv) {
         if (std::strcmp(argv[index], "--test-only-autostart") == 0) {
             test_autostart = true;
         } else if (std::strcmp(argv[index], "--test-only-fixed-location") == 0) {
+            test_fixed_location = true;
+        } else if (const std::string_view arg{argv[index]}; arg.starts_with("--test-only-moving-location=")) {
+            test_moving_location = aa::display::testcontrol::TestLocation::parse(arg.substr(28));
+            if (!test_moving_location) {
+                std::fputs("config_invalid: invalid --test-only-moving-location value\n", stderr);
+                return 2;
+            }
             test_fixed_location = true;
         } else if (std::strcmp(argv[index], "--test-only-control-stdin") == 0) {
             test_control_stdin = true;
@@ -865,14 +874,18 @@ int display_main(int argc, char** argv) {
 
     const aa::ipc::VideoSocketPath video_path{video_socket};
     aa::display::TestOnlyAutostart gate{aa::display::TestOnlyAutostart::kMarker, video_path};
-    if (test_fixed_location) gate.before_start = aa::display::testcontrol::start_fixed_location;
+    aa::display::testcontrol::TestLocation test_location;
+    if (test_moving_location) test_location.set(*test_moving_location);
+    if (test_fixed_location) {
+        gate.before_start = [&](ControlBusClient& registered) { return test_location.start(registered); };
+    }
     std::optional<ControlBusClient> watcher;
     std::optional<aa::display::DisplayController> controller;
     // #272 bench only. Never synthesize a position in the receiver.
     QTimer location_timer;
     QObject::connect(&location_timer, &QTimer::timeout, [&] {
         if (!client) return;
-        const auto sent = aa::display::testcontrol::push_fixed_location(*client);
+        const auto sent = aa::display::testcontrol::push_location(*client, test_location.next());
         if (!sent) errors->report("test_location", sent.error().code());
     });
     QTimer pump_timer;
@@ -986,7 +999,7 @@ int display_main(int argc, char** argv) {
             return;
         }
         if (!test_autostart && test_fixed_location) {
-            if (auto ready = aa::display::testcontrol::start_fixed_location(*candidate); !ready) {
+            if (auto ready = test_location.start(*candidate); !ready) {
                 errors->report("test_location", ready.error().code());
                 return;
             }
@@ -1448,6 +1461,13 @@ int display_main(int argc, char** argv) {
         control->set_settings_hook([&](const std::vector<std::string>& tok) -> std::optional<std::string> {
             if (!accepting_work()) {
                 return std::string{"{\"event\":\"err\",\"reason\":\"restart_pending\"}"}; // input is never echoed
+            }
+            // #431 bench: `location still|speed|no-speed` while projecting.
+            if (tok[0] == "location" && tok.size() == 2 && test_fixed_location) {
+                const auto mode = aa::display::testcontrol::TestLocation::parse(tok[1]);
+                if (!mode) return std::string{"{\"event\":\"err\",\"cmd\":\"location\"}"};
+                test_location.set(*mode);
+                return std::string{"{\"event\":\"ok\",\"cmd\":\"location\"}"};
             }
             if (tok[0] == "apply" && tok.size() == 1) {
                 const auto outcome = apply_now();

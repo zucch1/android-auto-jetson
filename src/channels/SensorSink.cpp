@@ -24,6 +24,14 @@ core::Result<void> SensorSink::on_message(const protocol::MessageView& message) 
         if (accepted) location_period_ = request.value().min_update_period_ms;
         return {};
     }
+    if (driving_status_ && request.value().type == static_cast<std::int32_t>(protocol::SensorKind::driving_status)) {
+        auto reply = protocol::encode_sensor_response(true);
+        if (!reply) return reply.error();
+        if (auto sent = send_(std::move(reply).value()); !sent) return sent.error();
+        auto batch = protocol::encode_driving_status_batch(*driving_status_);
+        if (!batch) return batch.error();
+        return send_(std::move(batch).value());
+    }
     // Remaining non-night types have no provider.
     const auto channel = request.value().type == static_cast<std::int32_t>(protocol::SensorKind::night_mode)
         ? input::SensorChannel::night_mode : input::SensorChannel::location;

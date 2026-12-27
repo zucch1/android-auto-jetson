@@ -42,6 +42,9 @@ public:
         if (!location_offered_) location_offered_ = available;
         return *location_offered_;
     }
+    // #431 bench only: answer sensor type 13 with this DrivingStatus mask.
+    // Without this call type 13 is refused, as before. Survives link_reset().
+    void test_only_driving_status(std::int32_t status) noexcept { driving_status_ = status; }
     [[nodiscard]] bool location_requested() const noexcept { return location_period_.has_value(); }
     // True only on the first successful fix for this link, for bench verification.
     [[nodiscard]] core::Result<bool> poll_location(const std::optional<core::Location>& fix,
@@ -57,6 +60,7 @@ private:
     std::uint64_t unhandled_{0};
     std::optional<bool> location_offered_;
     std::optional<std::uint64_t> location_period_;
+    std::optional<std::int32_t> driving_status_;
     std::int64_t last_fix_{};
     std::int64_t last_send_{};
     bool night_mode_requested_{false};

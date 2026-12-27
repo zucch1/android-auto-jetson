@@ -22,6 +22,7 @@ struct SensorStartRequest final {
 decode_sensor_request(std::span<const std::byte> payload);
 [[nodiscard]] core::Result<std::vector<std::byte>> encode_sensor_response(bool accepted);
 [[nodiscard]] core::Result<std::vector<std::byte>> encode_night_mode_batch(bool night);
+[[nodiscard]] core::Result<std::vector<std::byte>> encode_driving_status_batch(std::int32_t status);
 
 [[nodiscard]] core::Result<std::vector<std::byte>> encode_location_batch(const core::Location& fix);
 
