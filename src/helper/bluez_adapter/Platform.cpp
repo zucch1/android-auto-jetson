@@ -252,8 +252,8 @@ void BluezBackend::Impl::close_all_refused() {
 }
 bool BluezBackend::Impl::no_phone_connecting() {
     std::vector<Device> devices;
+    // No event is processed after this list is read, so it is as fresh as the held connections it is compared to.
     if (!inventory(devices)) return false;
-    drain_events();
     reap_refused();
     // RFCOMM allows one connection per channel on a link, so a phone whose connection is held open
     // here cannot have another one waiting on the listening socket.
@@ -266,10 +266,11 @@ void BluezBackend::Impl::retire_profiles() {
     stopping = true;
     // The real clock: `now` may be a fixture's, and this limit must hold.
     const auto limit = Clock::now() + kStopLimit;
-    while (registered || profile_unknown) {
-        // A lost BlueZ, a lost bus and Profile1.Release clear both flags: nothing is left to close.
+    for (;;) {
         (void)current_owner();
         drain_events();
+        // A lost BlueZ, a lost bus and Profile1.Release clear both flags: nothing is left to close.
+        if (!registered && !profile_unknown) return;
         const bool safe = no_phone_connecting();
         if (safe || Clock::now() >= limit) {
             if (!safe) std::cerr << "system-helper: stop limit reached with a Bluetooth device still linked; "

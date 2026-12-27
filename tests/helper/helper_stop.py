@@ -28,7 +28,7 @@ from composition_runtime import ComposedSurface
 from private_bus import line, process
 
 STOP_LIMIT = 6  # Platform.hpp kStopLimit
-UNIT_TIMEOUT = 10  # TimeoutStopSec
+UNIT_TIMEOUT = 15  # TimeoutStopSec
 
 
 class Stop:

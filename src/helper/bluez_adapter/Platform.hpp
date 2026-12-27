@@ -57,7 +57,7 @@ struct BluezBackend::Impl {
     bool stopping{};
     // Closing the listening RFCOMM socket while a phone's connection waits on it deadlocks kernel 6.8.
     // Unregisters as soon as every linked device has its connection held here (or none is linked), and
-    // at kStopLimit regardless: the unit's TimeoutStopSec=10 also covers the AP worker's last stop.
+    // at kStopLimit regardless: the unit's TimeoutStopSec=15 also covers the AP worker's last stop.
     static constexpr std::chrono::seconds kStopLimit{6};
     void retire_profiles();
     bool no_phone_connecting();

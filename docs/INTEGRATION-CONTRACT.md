@@ -468,8 +468,8 @@ unchanged.
   subsequent `Profile1.NewConnection` slowly per connection (taking the socket
   silently without sending credentials, reading session data, starting a
   session or reporting presence, and closing it after 5 s — or earlier if the
-  phone hangs up, or immediately when `StartSession` makes a phone welcome or
-  the helper stops; bounded to 4 held connections total and 1 per device,
+  phone hangs up, immediately when `StartSession` makes a phone welcome, or once
+  a helper stop has unregistered the profile; bounded to 4 held connections total and 1 per device,
   returning `org.bluez.Error.Rejected` beyond that) without closing the
   listening socket. Release proof requires `GetBluetoothBaselineV1` = `3`
   (`refusing`: no active session connection, window, bootstrap or adoption
@@ -481,7 +481,7 @@ unchanged.
   `aa-system-helper` can take up to about 6 s longer while a Bluetooth device
   is linked: it unregisters the profile only when no phone can be connecting
   (#544, `docs/system-helper.md`). Its bus name is gone and the hotspot retires
-  during that time, so allow the unit's full `TimeoutStopSec=10` for a stop or
+  during that time, so allow the unit's full `TimeoutStopSec=15` for a stop or
   restart. Remaining kernel 6.8 `rfcomm` gaps: a crash of `aa-system-helper`, a
   stop that reaches that limit, stopping or restarting `bluetoothd`, and removal
   of the Bluetooth adapter still close the listening socket.

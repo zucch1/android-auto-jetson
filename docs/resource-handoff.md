@@ -336,7 +336,7 @@ user prompt. The transaction:
   (and again only if BlueZ drops it), closes any active RFCOMM connection and bootstrap window on revoke or cleanup,
   and refuses every subsequent `Profile1.NewConnection` slowly per connection (taking the socket silently with no
   credentials sent, no session started and no presence reported, closing it after 5 s — or earlier on hangup, when
-  `StartSession` makes a phone welcome, or when the helper stops; bounded to 4 held sockets total and 1 per device,
+  `StartSession` makes a phone welcome, or once a helper stop has unregistered the profile; bounded to 4 held sockets total and 1 per device,
   with `org.bluez.Error.Rejected` beyond that) while no `bluetooth` grant is live or for any phone other than the
   one named in `StartSession`. Release proof (`GetBluetoothBaselineV1` = `3`, `refusing`) confirms the helper holds no
   active session connection and is refusing (and does not wait for held refused sockets); an older `1.9.0` helper

@@ -313,8 +313,9 @@ phone connects while `UnregisterProfile` closes the listening socket:
 
 Unregistering the AA profile closes its listening RFCOMM socket, and kernel 6.8
 deadlocks if a phone's connection is waiting on that socket (#535, #544). So on
-an ordinary stop, and when it exits on a bus error, the helper unregisters only
-at a safe moment, in standalone and in managed mode:
+an ordinary stop, and when it exits because its service connection to the bus
+failed while the one to BlueZ still works, the helper unregisters only at a safe
+moment, in standalone and in managed mode:
 
 1. It leaves the bus and ends any pairing, hand-off or adoption. The AP worker
    takes the hotspot, its credentials and its firewall table down meanwhile;
@@ -332,7 +333,8 @@ usually held within about 5 s. After 6 s the helper logs `system-helper: stop
 limit reached with a Bluetooth device still linked; ...`, unregisters anyway and
 exits. That happens on every stop while a device that does not use Android Auto,
 such as a second phone, is connected. The limit is below the unit's
-`TimeoutStopSec=10`, which also covers the AP worker's last cleanup. The unit is
+`TimeoutStopSec=15`, which also covers the AP worker's last cleanup when
+NetworkManager or the firewall tool is slow. The unit is
 ordered after `bluetooth.service`, so that at shutdown the helper stops before
 `bluetoothd`.
 
