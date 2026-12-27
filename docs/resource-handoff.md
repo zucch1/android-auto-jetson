@@ -498,8 +498,19 @@ receiver methods takes the next receiver minor when it lands. Rows marked "helpe
 | 9 | `ReleaseAll`, `ResumeGrants`, sleep | receiver | Suspend and resume with a live session; consecutive sleep and abort cycles; a delayed old `ResumeGrants`; a receiver restart under the barrier |
 | 10 | Allow managed in production | — | Full managed run with infotainment |
 
+**Test-only managed start.** Until row 10 the live checks use separate programs, `aa-qa-receiver`, `aa-qa-worker`,
+`aa-qa-helper` and `aa-qa-display`, built from the shipped sources with `-DAA_MANAGED_QA=ON` (`cmake/ManagedQA.cmake`).
+They have no install rule, a package build refuses the option, and the shipped programs keep refusing managed mode.
+They run only while their launcher holds the exclusive lock on `/etc/android-auto-receiver`. Every installed program
+holds that lock shared, so the two never run together, and `mode.conf` is not changed. The bench receiver differs from
+a row 10 receiver in two ways: it opens the media listeners at startup, because managed mode has no call that does so
+yet, and it reports its own screen and audio baselines clean, plus the radio ones in a USB run, which has no radio. There a
+`wifi` or `bluetooth` grant touches nothing and its release needs no proof.
+
 **Reference tools.** Standalone, the default, keeps every tool and runbook as it is. In managed mode the reference
-display runs only together with the test grantor. `aa-wired-enrol` is for standalone `aa-wired-receiver --wired-enrolment`
+display runs only together with the test grantor, as `aa-qa-display`, which attaches only its screen and makes no
+consumer-only call. So it cannot ask for a keyframe when a picture breaks mid-session, as only the consumer may call
+`RequestIdrRecovery`. The receiver still asks at every screen open, and the grantor has an `idr` command. `aa-wired-enrol` is for standalone `aa-wired-receiver --wired-enrolment`
 only: in managed mode the receiver opens the wired request itself (#455), and `RequestAddPhone` is refused. The qualification checks get
 managed-mode inputs in row 8.
 
