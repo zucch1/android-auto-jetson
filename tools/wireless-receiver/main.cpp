@@ -682,7 +682,9 @@ int run_managed(const Options& options, trust::ApprovedPhoneStore& store, helper
             return wired_available && managed_mode ? find_unknown_wired(store.phones(), kUsbDevices, held_ports())
                                                    : std::vector<UnknownWired>{};
         },
-        [&](const std::string& port) { return probe.start_probe(wired_executable, port, store_path); },
+        [&](const std::string& port, bool return_only) {
+            return probe.start_probe(wired_executable, port, store_path, return_only);
+        },
         [&] { return probe.poll_probe(); },
         [&] { (void)probe.stop(); },
         [&](const trust::WiredIdentity& identity) {
@@ -693,6 +695,7 @@ int run_managed(const Options& options, trust::ApprovedPhoneStore& store, helper
             const bool wired_exiting = wired.exiting();
             return probe.exiting() || wired_exiting;
         },
+        [&] { return probe.probe_candidate(); },
     }};
     supervisor_ptr = &supervisor;
     log_line("{\"event\":\"ready\",\"state\":\"pairing_only\"}");

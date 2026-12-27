@@ -316,11 +316,12 @@ public:
     }
 
     // Managed wired approval (#455): the enrolment probe. The worker switches
-    // the phone on `port` to accessory mode, lets the store decide and exits;
-    // it never starts a session, opens audio or video, or uses the bus. A
-    // refused identity arrives on fd 3 (receive_candidate).
+    // the phone on `port` to accessory mode, lets the store decide, returns the
+    // phone to phone mode (#539) and exits; it never starts a session, opens
+    // audio or video, or uses the bus. A refused identity arrives on fd 3.
+    // `return_only`: only returns a phone already in accessory mode.
     [[nodiscard]] bool start_probe(const std::filesystem::path& executable, const std::string& port,
-                                   const std::filesystem::path& store) {
+                                   const std::filesystem::path& store, bool return_only = false) {
         if (alive()) return false;
         close_handoff();
         int handoff[2]{-1, -1};
@@ -328,6 +329,7 @@ public:
         std::vector<std::string> arguments{
             executable.string(), "--no-bus", "--managed-by", std::to_string(::getpid()),
             "--managed-enrol-probe", "--port", port, "--store", store.string()};
+        if (return_only) arguments.emplace_back("--return-only");
 #ifdef AA_MANAGED_QA
         arguments.insert(arguments.begin() + 1, qa::argument());
 #endif
@@ -364,6 +366,12 @@ public:
         if (video_handoff_fd_ >= 0) candidate = tools::receive_enrol_candidate(video_handoff_fd_);
         close_handoff();
         return candidate;
+    }
+
+    // The same identity while the probe still returns the phone to phone mode
+    // (#539). Never blocks. An identity read here is not reported again.
+    [[nodiscard]] std::optional<trust::WiredIdentity> probe_candidate() const {
+        return video_handoff_fd_ >= 0 ? tools::receive_enrol_candidate(video_handoff_fd_) : std::nullopt;
     }
 
     [[nodiscard]] bool send_video_client(int client_fd, int state_fd,

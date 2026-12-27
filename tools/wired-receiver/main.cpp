@@ -78,6 +78,7 @@
 #include <deque>
 #include <filesystem>
 #include <functional>
+#include <future>
 #include <memory>
 #include <mutex>
 #include <utility>
@@ -497,18 +498,25 @@ std::string live_ui_config_event(aa::channels::AvSink::UiConfigEvent event,
     return line;
 }
 
-// #133: serve the control contract on this (store-owner) thread while the
-// refused phone may be approved by the registered consumer. Nothing is
-// approved here; only the consumer's explicit confirm writes the store. The
-// loop ends on the enrolment's own completion result, never on store
-// admission: a committed-but-not-durable approval admits in memory yet is not
-// a completed enrolment (#141 B2), so it logs wired_enrolment_not_durable and
-// exits 1.
+// Asking a phone who it is switches it to accessory mode, and the phone opens a
+// car session for that. End it, or the phone's next Wi-Fi session drops with it
+// (#539). At most 17 s for a phone that just entered accessory mode.
+void release_phone(const aa::transport::UsbDeviceSelector &selector) {
+    aa::core::CancellationSource stop;
+    auto watch_shutdown = cancel_open_on_shutdown(stop);
+    const auto left = aa::transport::leave_accessory_mode(
+        selector, {std::chrono::steady_clock::now() + std::chrono::seconds{18}, stop.get_token()},
+        [] { return g_running.load(); });
+    log_line("{\"event\":\"enrol_phone_released\",\"port\":\"" +
+             aa::diagnostics::redact_identifier(selector.port_context) + "\",\"result\":\"" +
+             std::string{left ? "ok" : aa::to_string(left.error().code())} + "\"}");
+}
+
 // Managed wired approval (#455): the supervisor's enrolment probe. Switch the
-// phone on `port` to accessory mode, let the store decide, and stop. Nothing
-// here starts a session, opens audio or video, or touches the bus. A refused
-// identity goes to the supervisor over fd 3 (never to a log); an admitted phone
-// is left for a StartSession worker. Exit 3: refused and reported; 0: admitted;
+// phone on `port` to accessory mode, let the store decide, return the phone to
+// phone mode and stop. Nothing here starts a session, opens audio or video, or
+// touches the bus. A refused identity goes to the supervisor over fd 3 (never to
+// a log) before the phone is returned. Exit 3: refused and reported; 0: admitted;
 // 1: no candidate (not an AOA phone, I/O failure, timeout).
 int run_enrol_probe(const std::string &port, const aa::trust::ApprovedPhoneStore &store) {
     if (!aa::tools::validate_video_handoff_fd(3)) {
@@ -523,27 +531,43 @@ int run_enrol_probe(const std::string &port, const aa::trust::ApprovedPhoneStore
     aa::trust::WiredIdentity attempted{};
     aa::core::CancellationSource stop;
     auto watch_shutdown = cancel_open_on_shutdown(stop);
-    // Covers the repeated resets of a phone that just entered accessory mode
-    // (#505); the supervisor stops a probe after its probe_timeout (20 s).
-    aa::core::Deadline budget{std::chrono::steady_clock::now() + std::chrono::seconds{18}, stop.get_token()};
+    // The phone starts in phone mode: the supervisor returns one that is not
+    // first. With release_phone() this stays within the probe_timeout.
+    aa::core::Deadline budget{std::chrono::steady_clock::now() + std::chrono::seconds{10}, stop.get_token()};
     aa::transport::AoaRecovery recovery;
-    auto link = aa::app::open_wired_link(selector, accessory, store, budget, &attempted, &recovery);
-    if (link) {
+    recovery.may_reset = [] { return g_running.load(); };
+    // The link, if any, is closed here.
+    const auto error = [&]() -> std::optional<aa::ErrorCode> {
+        const auto link = aa::app::open_wired_link(selector, accessory, store, budget, &attempted, &recovery);
+        if (link) return std::nullopt;
+        return link.error().code();
+    }();
+    if (!error) {
         log_line("{\"event\":\"enrol_probe_result\",\"result\":\"admitted\"}");
+        release_phone(selector);
         return 0;
     }
-    if (link.error().code() == aa::ErrorCode::transport_unauthorized_peer &&
+    if (*error == aa::ErrorCode::transport_unauthorized_peer &&
         !attempted.port_context.empty() && aa::trust::validated_wired_phone_key(attempted) &&
         aa::tools::send_enrol_candidate(3, attempted)) {
         log_line("{\"event\":\"enrol_probe_result\",\"result\":\"refused\",\"phone_id\":\"" +
                  aa::trust::redacted_label(aa::trust::TransportIdentity{attempted}) + "\"}");
+        release_phone(selector);
         return 3;
     }
     log_line(std::string{"{\"event\":\"enrol_probe_result\",\"result\":\"none\",\"code\":\""} +
-             std::string{aa::to_string(link.error().code())} + "\"}");
+             std::string{aa::to_string(*error)} + "\"}");
+    release_phone(selector);
     return 1;
 }
 
+// #133: serve the control contract on this (store-owner) thread while the
+// refused phone may be approved by the registered consumer. Nothing is
+// approved here; only the consumer's explicit confirm writes the store. The
+// loop ends on the enrolment's own completion result, never on store
+// admission: a committed-but-not-durable approval admits in memory yet is not
+// a completed enrolment (#141 B2), so it logs wired_enrolment_not_durable and
+// exits 1.
 int run_wired_enrolment(aa::ipc::ControlBusService &bus, aa::app::WiredEnrolment &enrolment,
                         const aa::trust::WiredIdentity &refused,
                         std::chrono::steady_clock::time_point deadline) {
@@ -672,6 +696,7 @@ int receiver_session(int argc, char **argv, ResumableControl &resumable) {
     bool managed_screen_gate = false;
     bool wired_enrolment = false;
     bool enrol_probe = false;
+    bool return_only = false;
     std::string required_usb_serial;
     aa::audio::SinkBackend audio_backend = aa::audio::SinkBackend::pulse;
     aa::tools::PlayoutOptions playout{
@@ -756,6 +781,8 @@ int receiver_session(int argc, char **argv, ResumableControl &resumable) {
             wired_enrolment = true;
         } else if (std::strcmp(argv[index], "--managed-enrol-probe") == 0) {
             enrol_probe = true;
+        } else if (std::strcmp(argv[index], "--return-only") == 0) {
+            return_only = true;
         } else if (std::strcmp(argv[index], "--require-usb-serial") == 0 && index + 1 < argc) {
             required_usb_serial = argv[++index];
             if (required_usb_serial.empty()) {
@@ -805,7 +832,7 @@ int receiver_session(int argc, char **argv, ResumableControl &resumable) {
     // Only as the bench supervisor's worker.
     if (!supervisor_pid || (!enrol_probe && !managed_screen_gate)) return 2;
 #endif
-    if (port.empty() || duration_ms < 0 || (wired_enrolment && no_bus) ||
+    if (port.empty() || duration_ms < 0 || (return_only && !enrol_probe) || (wired_enrolment && no_bus) ||
         (supervisor_pid ? (!no_bus || (enrol_probe ? managed_phone.value != 0 : !managed_phone.value) ||
                            !required_usb_serial.empty())
                         : (managed_phone.value != 0 || enrol_probe)) ||
@@ -909,6 +936,13 @@ int receiver_session(int argc, char **argv, ResumableControl &resumable) {
         return 3;
     }
 
+    if (return_only) {
+        // A phone an earlier probe left in accessory mode (#539). Asks nothing.
+        aa::transport::UsbDeviceSelector selector{};
+        selector.port_context = port;
+        release_phone(selector);
+        return 0;
+    }
     if (enrol_probe) return run_enrol_probe(port, store);
 
     if (supervisor_pid) {
@@ -1204,7 +1238,13 @@ int receiver_session(int argc, char **argv, ResumableControl &resumable) {
             first_link.error().code() == aa::ErrorCode::transport_unauthorized_peer &&
             !attempted_identity.port_context.empty() &&
             enrolment.note_refused(attempted_identity).has_value()) {
-            return run_wired_enrolment(*bus, enrolment, attempted_identity, deadline);
+            // The answer needs no USB. Keep serving the bus until the phone is back.
+            auto released = std::async(std::launch::async, [&selector] { release_phone(selector); });
+            const int answered = run_wired_enrolment(*bus, enrolment, attempted_identity, deadline);
+            while (released.wait_for(std::chrono::seconds{0}) != std::future_status::ready &&
+                   bus->cycle(Milliseconds{50})) {
+            }
+            return answered;
         }
         return 3;
     }

@@ -211,7 +211,8 @@ Keys: `resources.mode`, `resources.incarnation`, `resources.control`, `resources
   appears in `ListAttachedPhones` with an approved `phone_id` for `StartSession`; an approval whose save is not
   confirmed authorizes nothing until a later directory sync confirms it. A no, or no answer, means no further prompt
   until the phone is unplugged. No probe runs between `ReleaseAll` and `ResumeGrants`; a running one is stopped and
-  reaped and counts as `transport` until then. See
+  reaped and counts as `transport` until then. No probe starts while a wireless session is selected or running, and a
+  wireless start waits until a probed phone is back in phone mode (#539). See
   [managed wired approval](INTEGRATION-CONTRACT.md#managed-wired-approval) (#455).
 - The supervisor's transport arbitration, wired-first takeover and the legacy wired auto-project path are
   standalone only. In managed mode a running session is replaced only by a new `StartSession` from infotainment.

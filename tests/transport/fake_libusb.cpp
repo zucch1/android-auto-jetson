@@ -35,6 +35,7 @@
 #include <algorithm>
 #include <array>
 #include <cstdio>
+#include <csignal>
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
@@ -371,14 +372,22 @@ int libusb_get_port_numbers(ua::LibusbDevice *dev, std::uint8_t *ports, int port
     if (ports_length < 2) {
         return ua::kLibusbErrorIo;
     }
+    const char *port = ::getenv("AA_FAKE_LIBUSB_PORT"); // 1-2.<port>, 1 by default
     ports[0] = 2;
-    ports[1] = 1;
+    ports[1] = static_cast<std::uint8_t>(port == nullptr ? 1 : std::atoi(port));
     return 2;
 }
 
 int libusb_open(ua::LibusbDevice *dev, ua::LibusbDeviceHandle **handle) {
     (void)dev;
     log_line("libusb_open");
+    // Asks this process to stop during its n-th open, just before a reset. The
+    // count is kept in the variable: each session loads this library anew.
+    if (const char *left = ::getenv("AA_FAKE_LIBUSB_SIGTERM_ON_OPEN")) {
+        const int opens = std::atoi(left) - 1;
+        if (opens == 0) (void)::raise(SIGTERM);
+        (void)::setenv("AA_FAKE_LIBUSB_SIGTERM_ON_OPEN", std::to_string(opens).c_str(), 1);
+    }
     std::lock_guard lock(g_mutex);
     if (g_open_failures_remaining > 0) {
         --g_open_failures_remaining;

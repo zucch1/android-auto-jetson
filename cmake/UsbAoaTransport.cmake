@@ -58,6 +58,8 @@ if(NOT CMAKE_CROSSCOMPILING)
     # (CWD), so a fake named libusb-1.0.so.0 in the build root would shadow the
     # real libusb for every test that links AASDK.
     add_library(aa_fake_libusb SHARED tests/transport/fake_libusb.cpp)
+    # Its calls to itself must not reach a real libusb loaded before it.
+    target_link_options(aa_fake_libusb PRIVATE "-Wl,-Bsymbolic")
     set_target_properties(aa_fake_libusb PROPERTIES
         PREFIX "" OUTPUT_NAME "libusb-1.0.so.0" SUFFIX ""
         LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/fake-libusb"

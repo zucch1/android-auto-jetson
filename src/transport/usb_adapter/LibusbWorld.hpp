@@ -31,4 +31,10 @@ struct LibusbClock final {
 [[nodiscard]] core::Result<std::unique_ptr<AoaLinkFactory>>
 make_libusb_link_factory_with_clock(LibusbClock clock);
 
+// transport::leave_accessory_mode() on the given clock.
+[[nodiscard]] core::Result<void>
+leave_accessory_mode_with_clock(const UsbDeviceSelector &selector, const core::Deadline &deadline,
+                                const std::function<bool()> &may_reset,
+                                const LibusbClock &clock);
+
 } // namespace aa::transport::usb_adapter

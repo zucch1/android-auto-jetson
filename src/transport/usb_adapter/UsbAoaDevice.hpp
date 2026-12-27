@@ -41,6 +41,10 @@ inline constexpr core::Milliseconds kResetReenumWaitMs{5'000};
 inline constexpr core::Milliseconds kResetRetryMs{3'000};
 inline constexpr unsigned kMaxResets = 5;
 
+// A phone that ignores a reset is back well within this. One that is gone for
+// longer has left accessory mode, or was unplugged (#539).
+inline constexpr core::Milliseconds kLeftAccessoryMs{2'000};
+
 // One claimed accessory bulk pipe (IN 0x81 / OUT 0x01). A zero read/write count
 // means the bounded transfer timed out with no data - NOT end-of-stream. A
 // typed error means the pipe failed (hotplug returns transport_closed) and the
