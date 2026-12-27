@@ -464,9 +464,6 @@ agent, quiet path, unnamed observation and pairing window unchanged.
   adopted phone, or infotainment sets `Device1.Trusted` on it. Without either,
   BlueZ rejects every connection and each wireless attempt expires in
   `phone_handoff`.
-- **After a failed wireless attempt:** The `wifi` grant ends with it
-  (`revoking`, reason `hardware_lost`, then `idle`). Grant `wifi` again before
-  the next `StartSession`.
 - **Adoption and lookup:** After infotainment's own user prompt, the active
   consumer calls `AdoptBondedPhone(address, adapter)` (exact uppercase MACs,
   live `bluetooth` grant required). The 4-step transaction (`prepared`,

@@ -92,7 +92,7 @@ def restore(options):
     undo = benches.Undo(journal)
     for step in json.loads(journal.read_text()):
         # Already gone is as good as removed.
-        undo.steps.append((step, (0, 1) if "pkill" in step or "destroy" in step else (0,)))
+        undo.steps.append((step, (0, 1) if "pkill" in step else (0,)))
     problems = undo.run()
     for problem in problems:
         print(f"NOT RESTORED: {problem}", file=sys.stderr)

@@ -109,7 +109,7 @@ def start_wireless(bench, phone, error):
 
 
 def wifi_back(bench, error=Blocked):
-    """After a wireless session. A failed attempt also ends the Wi-Fi grant, so that is lent again."""
+    """After a wireless session. An attempt that lost the hotspot also ends the grant."""
     def settled():
         state = bench.grantor.resources()["wifi.state"]
         return state in ("granted", "idle") and state

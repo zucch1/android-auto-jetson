@@ -137,7 +137,7 @@ class Fixture(unittest.TestCase):
         self.assertFalse((self.dir / out / "restore.json").exists())
         self.assertEqual(list((self.dir / "run").glob("aa-managed-qa.*")), [])
         calls = self.log.read_text().splitlines()
-        self.assertEqual(calls.count("pw-cli destroy 42"),
+        self.assertEqual(sum(call.startswith("pw-cli destroy aa_managed_qa_") for call in calls),
                          sum(call.startswith("pw-cli create-node") for call in calls))
         self.assertEqual(sum(call.endswith("Trusted b false") for call in calls),
                          sum(call.endswith("Trusted b true") for call in calls))
@@ -495,7 +495,8 @@ class Stops(Fixture):
         self.restore()
         self.assertTrue((self.dir / "helper").exists())
         self.assertEqual(list((self.dir / "run").glob("aa-managed-qa.*")), [])
-        self.assertIn("pw-cli destroy 42", self.log.read_text())
+        self.assertIn("pw-cli destroy aa_managed_qa_", self.log.read_text())
+        self.assertFalse((self.dir / "sink").exists())
 
 
 class ScriptedBench(bench.Bench):
