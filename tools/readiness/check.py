@@ -14,8 +14,8 @@ qualification/rollback/FULL-PASS/F1-F4 items link to non-empty evidence files
 under docs/qualification/ or docs/evidence/ that record a passing result (plus
 commands and zero exit codes for F1-F4), the capability, wired and wireless
 sections are marked COMPLETE, the installed-package receipt passes its checker
-and qualifies a commit since which only evidence and this report changed, and every reduced-scope sign-off links to a GitHub issue comment in
-this repository. Sign-off links and evidence files are printed so a person can
+and qualifies a commit since which only evidence and this report changed, and
+every reduced-scope sign-off links to a GitHub issue comment in this repository. Sign-off links and evidence files are printed so a person can
 confirm them: the checker can't tell whether a recorded result is true.
 Exits 1 otherwise, and 2 on CLI usage errors.
 """

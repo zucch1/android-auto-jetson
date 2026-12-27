@@ -56,7 +56,8 @@ block above. With GPU video on, add `--video-setup gpu-1080p60` to every smoke a
    systemctl --user daemon-reload
    sed -i "1i export HU_KEY_PATH=$HU_KEY_PATH" ~/.bashrc     # first line: SSH commands stop reading further down
    ```
-3. Let the tools reach this Jetson over SSH. Accept the host key once; then this must print `ready`:
+3. Let the tools reach this Jetson over SSH. Accept the host key once; then this must print `ready`
+   without a question. If it asks for a password, run `ssh-copy-id "$target"` first.
    ```sh
    ssh "$target" 'test -r "$HU_KEY_PATH" && sudo -n true && echo ready'
    ```
@@ -169,6 +170,7 @@ once**: the restart alone has taken 22 s.
      && systemctl --user daemon-reload && systemctl --user restart aa-receiver.service && echo PRESS F7 THEN F5
    ```
 3. At `PRESS F7 THEN F5`, click the display window and press **F7**, then **F5**. Swipe the map on the phone's picture.
+   If no picture comes in the rehearsal, run the HFP line of step 1 again after the restart, and do the same when timed.
 4. With the picture moving:
    ```sh
    python3 -B tools/qualification/installed_probe.py --display-log "$session/display.log" --out "$session/rolled-back.json"
@@ -212,10 +214,10 @@ Run the probe first; its `FIX` lines are the repair. These need more than that:
 | What you see | What it means and what to do |
 | --- | --- |
 | The deploy tool failed before "package and configuration changes completed" | The probe shows which version is installed. Run the same deploy command again. |
-| It failed after that line, about the infotainment tree | The package **is** installed. Find out who changed the tree, probe `before` again and restart at section 5. |
+| It failed after that line, about the infotainment tree | The package **is** installed. Find out who changed the tree, then restart at section 5. If B is already installed, run `aa-deploy.sh "$target" --rollback` before that, because APT refuses A over B. |
 | `apt` refuses A as a downgrade | A is older than the installed package. Build A from a later commit. Nothing changed. |
 | B is broken and the Jetson is needed now | `tools/deploy/aa-deploy.sh "$target" --rollback`, then `systemctl --user daemon-reload && systemctl --user restart aa-receiver.service` |
-| The rollback says there is nothing to restore | It was used already. Install the version you want with `aa-deploy.sh "$target" "$A"` or `"$B"`; to go back from B to A, that is `--rollback` straight after installing B. |
+| The rollback says there is nothing to restore | It was used already, so A is installed. Install B, then roll back again. |
 | The session must stop early | Do section 8 without `--write`. B is then installed, and the services and the helper pin are right. |
 
 ## What this does not show
