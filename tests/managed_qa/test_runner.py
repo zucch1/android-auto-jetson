@@ -362,7 +362,11 @@ class Radio(RowFixture):
 
     def test_row_6_a_slow_phone_is_asked_again(self):
         self.after_a_revoke("slow_phone", "PASS")
-        self.assertIn("expired in phone_handoff", self.result["rows"][0]["notes"][0])
+        self.assertIn("ended in phone_handoff", self.result["rows"][0]["notes"][0])
+
+    def test_row_6_a_phone_that_hangs_up_is_asked_again(self):
+        self.after_a_revoke("phone_hangs_up", "PASS")
+        self.assertIn("ended in phone_hung_up", self.result["rows"][0]["notes"][0])
 
     def test_row_6_a_phone_that_never_comes_back(self):
         self.after_a_revoke("phone_never_comes", "FAIL")
@@ -387,6 +391,11 @@ class Radio(RowFixture):
         self.assertEqual(self.run_radio("535", faults="bluez_hangs"), 1)
         self.assertEqual(self.status("535", "alive"), "FAIL")
         self.assertIn("release 1", json.dumps(self.result))
+
+    def test_row_535_without_a_phone_that_connects_proves_nothing(self):
+        self.patch(rows, TAKES=3, RETRY=0.1)
+        self.assertEqual(self.run_radio("535", faults="phone_stays_away"), 3)
+        self.assertEqual(self.status("535", "met"), "BLOCKED")
 
     def test_a_policy_it_cannot_read_stops_the_run(self):
         (self.dir / "no-sudo").touch()

@@ -181,12 +181,15 @@ def wireless(s):
     s["wifi"], lasted = "active", time.monotonic() - s["attempt"]
     # Faults of the first attempts after a revoke.
     phase = "ap_activation" if "hotspot_fails" in FAULTS else "phone_handoff"
-    slow = {"hotspot_fails": 1, "slow_phone": 1, "wifi_stuck": 1, "phone_never_comes": 9}
+    slow = {"hotspot_fails": 1, "slow_phone": 1, "phone_hangs_up": 1, "wifi_stuck": 1, "phone_never_comes": 9}
     if s["revoked"] and s.setdefault("slow", max([0, *(slow.get(name, 0) for name in FAULTS)])):
         if lasted > ATTEMPT:
             s["slow"] -= 1
             s["attempt"], s["selected"] = 0, 0
-            say({"event": "wireless_admission_expired", "reason": "attempt_deadline", "phase": phase})
+            if "phone_hangs_up" in FAULTS:
+                print("aa-wireless-receiver: wireless link retired: transport_closed", file=sys.stderr, flush=True)
+            else:
+                say({"event": "wireless_admission_expired", "reason": "attempt_deadline", "phase": phase})
             if "wifi_stuck" not in FAULTS:  # a failed attempt ends the grant too
                 s["wifi_grant"] = 0
                 radio_free(s)
@@ -262,6 +265,8 @@ def answer(s, incarnation, words):
             HANDS_FREE.unlink()
         if words[1] == "bluetooth" and "bluez_hangs" in FAULTS:
             (HOME / "bluez-hung").touch()
+        if words[1] == "bluetooth" and "phone_stays_away" not in FAULTS:
+            (HOME / "refused").touch()
         s[words[1]], s[f"{words[1]}_grant"] = "idle", 0
         radio_free(s)
         return "ok revoke state=revoking"
@@ -388,6 +393,9 @@ def helper():
         sys.exit("system-helper: invalid ap.conf; explicitly confirm jurisdiction")
     signal.signal(signal.SIGTERM, lambda *_: (HOTSPOT.unlink(missing_ok=True), sys.exit(0)))
     while True:
+        if (HOME / "refused").exists():
+            (HOME / "refused").unlink()
+            print("system-helper: wireless_refused count=1", file=sys.stderr, flush=True)
         time.sleep(0.05)
 
 

@@ -69,7 +69,7 @@ first run: if the Jetson does not wake up, someone must press its power button.
 | 5 hide, show, 10 crashes | both | nobody once music and a moving picture are on |
 | 6 Wi-Fi revoked | Wi-Fi | nobody |
 | 7 Bluetooth | Wi-Fi | nobody; a second device must be bonded with the Jetson |
-| 535 Bluetooth taken back while the phone connects | Wi-Fi | nobody |
+| 535 Bluetooth taken back while the phone connects | Wi-Fi | nobody; blocked if the phone rarely tried to connect |
 | 9 sleep | both | nobody, with `--suspend` |
 | 455 first approval | USB | someone at the cable and looking at the phone |
 | 496 managed restart | both | nobody |

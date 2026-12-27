@@ -6,6 +6,7 @@ bench and hands every observation to its Row; it never decides a row is good.
 """
 import contextlib
 import random
+import re
 import time
 
 from bench import Blocked, Child, Failed, Screen, command, wait_for
@@ -86,8 +87,19 @@ def expired(bench, mark):
     return str(events[-1].get("phase")) if events else None
 
 
+def hung_up(bench, mark):
+    """The phone closed the connection before the session after `mark` was established."""
+    return any("wireless link retired: transport_closed" in line for line in bench.receiver.lines[mark:])
+
+
+def refusals(bench, mark=0):
+    """Phones the helper turned away. It says so when a phone is welcome again, and when it stops."""
+    return sum(int(found[1]) for line in bench.helper.lines[mark:]
+               if (found := re.search(r"wireless_refused count=(\d+)", line)))
+
+
 def start_wireless(bench, phone, error):
-    """A managed StartSession is one 15 s attempt. Like infotainment, ask again when the phone was too slow.
+    """A managed StartSession is one 15 s attempt. Like infotainment, ask again when the phone was too slow or hung up.
 
     A hotspot that did not come up, or a Bluetooth link that was not there, is the answer to the
     check, not a slow phone.
@@ -100,15 +112,16 @@ def start_wireless(bench, phone, error):
 
         def ended():
             bench.health()
-            return bench.sessions_begun() > before and "up" or expired(bench, mark)
+            return (bench.sessions_begun() > before and "up" or expired(bench, mark) or
+                    hung_up(bench, mark) and "phone_hung_up")
         phase = wait_for(ended, START, "an established phone session", error)
         if phase == "up":
             return
-        if phase != "phone_handoff":
+        if phase not in ("phone_handoff", "phone_hung_up"):
             raise error(f"the wireless attempt expired in {phase}")
-        bench.notes.append("a wireless attempt expired in phone_handoff")
+        bench.notes.append(f"a wireless attempt ended in {phase}")
         wifi_back(bench, error)
-    raise error("three wireless attempts expired in phone_handoff")
+    raise error(f"three wireless attempts ended without a session, the last in {phase}")
 
 
 def wifi_back(bench, error=Blocked):
@@ -587,7 +600,10 @@ def row535(row, bench):
     grantor = begin(bench)
     admit(bench)
     the_phone(bench)
-    bench.hands_free()  # the phone looks for Android Auto as long as this link is up
+    # The helper registers Android Auto with BlueZ at the first StartSession. From then on the
+    # phone looks for it as long as the hands-free link is up.
+    start_session(bench)
+    mark = len(bench.helper.lines)
     for number in range(1, TAKES + 1):
         # Over all rounds, the phone's own retry (about every 5 s) meets the revoke at every moment.
         time.sleep(random.uniform(0, RETRY))
@@ -608,6 +624,11 @@ def row535(row, bench):
         start_session(bench, Failed)
         show(bench, Failed)
     row.passed("again", "the phone projects after the last grant")
+    met, needed = refusals(bench, mark), max(1, TAKES // 4)
+    if met < needed:
+        row.blocked("met", f"the phone tried {met} times during {TAKES} releases, {needed} needed")
+    else:
+        row.passed("met", f"the phone tried and was refused {met} times during {TAKES} releases")
 
 
 # ---- row 9 --------------------------------------------------------------------
@@ -917,7 +938,8 @@ def rows(options):
         "535": ("Bluetooth taken back while the phone connects", 4, "", {
             "alive": "the Jetson's Bluetooth keeps answering",
             "release": "every release is proven and Bluetooth can be lent again",
-            "again": "the phone still projects afterwards"}, row535),
+            "again": "the phone still projects afterwards",
+            "met": "the phone kept connecting during the releases"}, row535),
         "7": ("infotainment's Bluetooth phone", 2, "the phone and a second device paired with the Jetson", {
             "adopted": "an infotainment-paired phone is adopted and projects",
             "refuse": "revoking bluetooth keeps the profile registered and refuses the phone",
