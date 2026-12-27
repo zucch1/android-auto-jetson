@@ -268,6 +268,9 @@ public:
         // RuntimeSettings: --idr-recovery, --video-pacing, --video-delay-ms,
         // --driving-limits.
         arguments.insert(arguments.end(), runtime_arguments.begin(), runtime_arguments.end());
+#ifdef AA_MANAGED_QA
+        arguments.insert(arguments.begin() + 1, qa::argument());
+#endif
         std::vector<char*> argv;
         for (auto& argument : arguments) argv.push_back(argument.data());
         argv.push_back(nullptr);
@@ -325,6 +328,9 @@ public:
         std::vector<std::string> arguments{
             executable.string(), "--no-bus", "--managed-by", std::to_string(::getpid()),
             "--managed-enrol-probe", "--port", port, "--store", store.string()};
+#ifdef AA_MANAGED_QA
+        arguments.insert(arguments.begin() + 1, qa::argument());
+#endif
         std::vector<char*> argv;
         for (auto& argument : arguments) argv.push_back(argument.data());
         argv.push_back(nullptr);

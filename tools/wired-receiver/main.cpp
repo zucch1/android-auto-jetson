@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include <aa/config/InstallationMode.hpp>
+#ifdef AA_MANAGED_QA
+#include "../managed-qa/Admission.hpp"
+#endif
 #include "../day_night_event.hpp"
 #include "../json_stdout.hpp"
 #include "../media_playout_options.hpp"
@@ -787,6 +790,10 @@ int receiver_session(int argc, char **argv, ResumableControl &resumable) {
             return 2;
         }
     }
+#ifdef AA_MANAGED_QA
+    // Only as the bench supervisor's worker.
+    if (!supervisor_pid || (!enrol_probe && !managed_screen_gate)) return 2;
+#endif
     if (port.empty() || duration_ms < 0 || (wired_enrolment && no_bus) ||
         (supervisor_pid ? (!no_bus || (enrol_probe ? managed_phone.value != 0 : !managed_phone.value) ||
                            !required_usb_serial.empty())
@@ -2145,7 +2152,11 @@ int receiver_main(int argc, char **argv) {
 } // namespace
 
 int main(int argc, char **argv) {
+#ifdef AA_MANAGED_QA
+    if (!aa::qa::start(argc, argv)) return 2;
+#else
     if (!aa::config::standalone_start(argc, argv, "AA-mode-v1:wired")) return 2;
+#endif
     // Before any GStreamer/NVIDIA load: JSON moves to a private descriptor and
     // fd 1 becomes /dev/null (tools/json_stdout.hpp).
     aa::tools::StdoutIsolation isolation;
