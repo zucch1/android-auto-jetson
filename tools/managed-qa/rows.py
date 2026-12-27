@@ -11,6 +11,7 @@ from bench import Blocked, Child, Failed, Screen, command, wait_for
 
 QUIET = 8.0       # how long "nothing happens" is watched
 SETTLE = 1.0      # frames and events already on their way when something is closed
+MUSIC = 10.0      # the phone starts its music again a few seconds into a session
 START = 60.0      # a phone session, or a new picture
 WAIT = 30.0       # something the bench needs before it can go on
 RELEASE_MS = 10000
@@ -390,6 +391,8 @@ def row5(row, bench):
     if touches is not None:
         with row.judging("input"):
             wait_for(lambda: bench.forwarded() > touches, 5, "a forwarded touch while visible", Failed)
+    with contextlib.suppress(Blocked):  # the phone may restart its music some seconds after the session
+        wait_for(bench.audio, MUSIC, "phone sound")
     session, faults, live = bench.session(), bench.audio_faults(), moving(bench)
 
     # Hide and show.

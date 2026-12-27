@@ -29,7 +29,7 @@ The last four targets are only for row 2. Zero copy has its own requirements, se
 2. Set `DISPLAY` and `XAUTHORITY` to the Jetson's desktop session, and find the phone's port
    (`grep -l . /sys/bus/usb/devices/*/idVendor`, for example `1-2.3`). Leave no other approved phone on USB.
 3. Unlock the phone, start music, and show a moving picture such as map navigation. Without them row 5 is BLOCKED.
-   The sound goes to a private null sink, so the Jetson stays silent.
+   The sound goes to a private null sink, made with PipeWire's `pw-cli`, so the Jetson stays silent.
 4. For Wi-Fi, the phone must be paired with the Jetson, also be approved over USB (row 4 needs that), and the
    installation must have its `ap.conf`. The runner reads that file with `sudo`, so `sudo` must not ask for a password.
    Connect to the Jetson over the cable: the run takes Wi-Fi down, and refuses to start from an ssh session that uses it.
