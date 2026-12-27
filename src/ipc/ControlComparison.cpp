@@ -66,6 +66,10 @@ void ControlService::advance_enrolment() {
     bool durable = true;
     const auto approved = persist_pairing(*registered_, request, &durable);
     if (!approved) { open_pairing_.reset(); return; }
+    finish_comparison(request, durable);
+}
+
+void ControlService::finish_comparison(core::PairingRequestId request, bool durable) {
     // Second, explicit step: only a durable trust write is committed to the helper, which admits
     // the bond (services, reconnect) and drops its journal entry only now. A failed or lost
     // commit, or a write that is not durable, retracts the approval: the bond is not admitted, so

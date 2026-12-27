@@ -132,21 +132,20 @@ core::Result<core::PhoneId> WiredEnrolment::pairing_confirmed(core::PairingReque
         return Error{ErrorCode::trust_rejected};
     }
     untrack(request);
-    auto approved = policy_.pairing_confirmed(request);
+    return finish_approval(policy_.confirm_with_retries(request, kDirectorySyncAttempts));
+}
+
+core::Result<core::PhoneId> WiredEnrolment::poll_approval() {
+    return finish_approval(policy_.poll_approval());
+}
+
+core::Result<core::PhoneId> WiredEnrolment::finish_approval(core::Result<core::PhoneId> approved) {
     if (approved) {
         completion_ = Completion{approved.value(), true};
         return approved;
     }
     const auto committed = policy_.committed_pairing();
     if (approved.error().code() != ErrorCode::trust_store_not_durable || !committed) return approved;
-    // The rename landed; only the directory sync failed. Keep the record and
-    // retry the sync (bounded) before calling this a completed enrolment.
-    for (int attempt = 0; attempt < kDirectorySyncAttempts; ++attempt) {
-        if (store_.sync_directory()) {
-            completion_ = Completion{*committed, true};
-            return *committed;
-        }
-    }
     completion_ = Completion{*committed, false};
     if (managed_) {
         unconfirmed_.push_back(*committed);

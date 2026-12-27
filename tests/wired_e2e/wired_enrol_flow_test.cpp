@@ -24,6 +24,8 @@ struct FakeClient final {
     std::vector<std::string> calls{};
     aa::core::Result<aa::core::PairingRequestId> request{aa::core::PairingRequestId{77}};
     aa::core::Result<void> confirm{};
+    int pending_polls{0};
+    aa::core::Result<std::string> outcome{std::string{"approved"}};
 
     aa::core::Result<aa::core::ConsumerId> register_consumer(const aa::ipc::BusName&) {
         calls.emplace_back("register");
@@ -42,6 +44,11 @@ struct FakeClient final {
     aa::core::Result<void> confirm_phone_pairing(aa::core::PairingRequestId) {
         calls.emplace_back("confirm");
         return confirm;
+    }
+    aa::core::Result<std::string> pairing_outcome(aa::core::PairingRequestId) {
+        calls.emplace_back("outcome");
+        if (pending_polls > 0) { --pending_polls; return std::string{"pending"}; }
+        return outcome;
     }
     aa::core::Result<void> cancel_phone_pairing(aa::core::PairingRequestId) {
         calls.emplace_back("cancel");
@@ -101,6 +108,30 @@ TEST(WiredEnrolFlow, NotDurableApprovalIsAFailureNotApproved) {
     EXPECT_NE(out.str().find("trust_store_not_durable"), std::string::npos) << out.str();
     EXPECT_EQ(out.str().find("approved:"), std::string::npos) << out.str();
     EXPECT_EQ(client.calls.back(), "unregister");
+}
+
+// #90: the receiver is still saving. Only its final outcome decides.
+TEST(WiredEnrolFlow, SlowSaveWaitsForTheFinalOutcome) {
+    const auto run = [](aa::core::Result<std::string> outcome, int pending_polls, std::ostringstream& out) {
+        FakeClient client;
+        client.confirm = Error{ErrorCode::trust_approval_pending};
+        client.outcome = std::move(outcome);
+        client.pending_polls = pending_polls;
+        const auto result = enrol::run(client, aa::ipc::BusName{"x.y"}, out, answer("y"),
+                                       enrol::kAnswerBudget, aa::core::Milliseconds{400});
+        EXPECT_EQ(client.calls.back(), "unregister");
+        return result;
+    };
+    std::ostringstream approved, failed, not_durable, left, slow;
+    EXPECT_EQ(run(std::string{"approved"}, 1, approved), enrol::Outcome::approved);
+    EXPECT_NE(approved.str().find("approved:"), std::string::npos) << approved.str();
+    EXPECT_EQ(run(std::string{"failed"}, 0, failed), enrol::Outcome::failed);
+    EXPECT_EQ(run(std::string{"not_durable"}, 0, not_durable), enrol::Outcome::failed);
+    EXPECT_NE(not_durable.str().find("trust_store_not_durable"), std::string::npos) << not_durable.str();
+    EXPECT_EQ(run(Error{ErrorCode::ipc_peer_unauthorized}, 0, left), enrol::Outcome::pending);
+    EXPECT_EQ(run(std::string{"approved"}, 1000, slow), enrol::Outcome::pending);
+    for (const auto* out : {&failed, &not_durable, &left, &slow})
+        EXPECT_EQ(out->str().find("approved:"), std::string::npos) << out->str();
 }
 
 TEST(WiredEnrolFlow, RunPassesTheInjectedBudgetToTheReader) {

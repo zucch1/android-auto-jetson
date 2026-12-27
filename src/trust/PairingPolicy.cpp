@@ -2,6 +2,7 @@
 #include <aa/trust/PairingPolicy.hpp>
 
 #include <chrono>
+#include <system_error>
 
 namespace aa::trust {
 
@@ -234,6 +235,18 @@ core::Result<void> PairingPolicy::validate_pairing(core::PairingRequestId reques
 }
 
 core::Result<core::PhoneId> PairingPolicy::pairing_confirmed(core::PairingRequestId request) {
+    return confirm_with_retries(request, 0);
+}
+
+PairingPolicy::~PairingPolicy() {
+    if (write_.valid()) {
+        write_.wait();
+        (void)poll_approval();
+    }
+}
+
+core::Result<core::PhoneId> PairingPolicy::confirm_with_retries(core::PairingRequestId request, int retries) {
+    if (store_.approving_) return Error{ErrorCode::ipc_queue_full};
     committed_pairing_.reset();
     const auto live = validate_pairing(request);
     if (!live) return live.error();
@@ -243,12 +256,52 @@ core::Result<core::PhoneId> PairingPolicy::pairing_confirmed(core::PairingReques
     // SNAPSHOT-ONLY PAIRING CONTRACT in PairingPolicy.hpp).
     const TransportIdentity identity = std::move(pending_[index].identity);
     drop_at(index);
-    const auto approved = store_.approve(identity);
-    if (!approved && approved.error().code() == ErrorCode::trust_store_not_durable) {
-        for (const auto& phone : store_.phones())
-            if (match_key(phone.identity) == match_key(identity)) committed_pairing_ = phone.phone_id;
+    // The worker owns a private copy; only the file is shared with the live store,
+    // through the write sequencer. The live store refuses every other mutation
+    // until poll_approval() publishes the result.
+    snapshot_ = std::make_unique<ApprovedPhoneStore>(store_.path_);
+    snapshot_->phones_ = store_.phones_;
+    snapshot_->next_phone_id_ = store_.next_phone_id_;
+    snapshot_->usable_ = store_.usable_;
+    snapshot_->sequencer_ = store_.sequencer_;
+    try {
+        write_ = std::async(std::launch::async, [copy = snapshot_.get(), identity, retries] {
+            auto result = copy->approve(identity);
+            if (!result && result.error().code() == ErrorCode::trust_store_not_durable) {
+                for (int attempt = 0; attempt < retries; ++attempt) {
+                    if (copy->sync_directory()) return core::Result<core::PhoneId>{copy->phones().back().phone_id};
+                }
+            }
+            return result;
+        });
+    } catch (const std::system_error&) {
+        snapshot_.reset();
+        return Error{ErrorCode::trust_store_io};
     }
-    return approved;
+    store_.approving_ = true;
+    // The copy still lists a phone whose off-owner forget was prepared earlier,
+    // and this newer document replaces that one. Supersede the forget now, so it
+    // is never applied (reported done) and then undone by the published copy.
+    ++store_.mutation_epoch_;
+    write_.wait_for(kReplyBudget);
+    return poll_approval();
+}
+
+core::Result<core::PhoneId> PairingPolicy::poll_approval() {
+    if (!write_.valid()) return Error{ErrorCode::trust_rejected};
+    if (write_.wait_for(std::chrono::milliseconds{0}) != std::future_status::ready)
+        return Error{ErrorCode::trust_approval_pending};
+    const auto result = write_.get();
+    store_.approving_ = false;
+    if (result || result.error().code() == ErrorCode::trust_store_not_durable) {
+        // approve_impl appends exactly one row when replacement landed.
+        if (!result) committed_pairing_ = snapshot_->phones().back().phone_id;
+        store_.phones_ = std::move(snapshot_->phones_);
+        store_.next_phone_id_ = snapshot_->next_phone_id_;
+        ++store_.mutation_epoch_;
+    }
+    snapshot_.reset();
+    return result;
 }
 
 void PairingPolicy::pairing_cancelled(core::PairingRequestId request) {

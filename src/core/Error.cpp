@@ -64,6 +64,7 @@ std::string_view Error::message() const noexcept {
     case ErrorCode::trust_rejected: return "phone rejected by trust store";
     case ErrorCode::trust_port_only_requires_opt_in: return "port-only approval requires explicit opt-in";
     case ErrorCode::trust_not_wired_candidate: return "pairing request has no wired candidate";
+    case ErrorCode::trust_approval_pending: return "approval pending, check GetPairingOutcome";
     case ErrorCode::trust_store_not_durable:
         return "Trust store replaced; crash durability unconfirmed.";
 
@@ -141,6 +142,7 @@ std::string_view to_string(ErrorCode code) noexcept {
     case ErrorCode::trust_rejected: return "trust_rejected";
     case ErrorCode::trust_port_only_requires_opt_in: return "trust_port_only_requires_opt_in";
     case ErrorCode::trust_not_wired_candidate: return "trust_not_wired_candidate";
+    case ErrorCode::trust_approval_pending: return "trust_approval_pending";
     case ErrorCode::trust_store_not_durable: return "trust_store_not_durable";
 
     case ErrorCode::config_invalid: return "config_invalid";

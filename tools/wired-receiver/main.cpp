@@ -324,6 +324,9 @@ class SwitchablePhones final : public aa::ipc::PhoneDirectory {
     pairing_confirmed(aa::core::PairingRequestId request) override {
         return now().pairing_confirmed(request);
     }
+    aa::core::Result<aa::core::PhoneId> poll_approval() override {
+        return now().poll_approval();
+    }
     aa::core::Result<void> validate_pairing(aa::core::PairingRequestId request) override {
         return now().validate_pairing(request);
     }
@@ -543,15 +546,24 @@ int run_wired_enrolment(aa::ipc::ControlBusService &bus, aa::app::WiredEnrolment
     const auto until = std::min(deadline, std::chrono::steady_clock::now() + window);
     log_line("{\"event\":\"wired_enrolment_open\",\"phone_id\":\"" + label +
              "\",\"window_ms\":" + std::to_string(window.count()) + "}");
-    while (g_running.load() && std::chrono::steady_clock::now() < until && !enrolment.completion()) {
+    // A yes on a slow disk (#90) can outlast the window, or a stop request.
+    // Serve the bus until the write has ended, so its result is reported.
+    bool delayed = false;
+    while (bus.service().approval_pending() ||
+           (g_running.load() && !enrolment.completion() && std::chrono::steady_clock::now() < until)) {
+        delayed = delayed || bus.service().approval_pending();
         const auto left = std::chrono::ceil<std::chrono::milliseconds>(
             until - std::chrono::steady_clock::now()).count();
-        const auto step = bus.cycle(Milliseconds{std::clamp<std::int64_t>(left, 0, 1000)});
+        const auto step = bus.cycle(Milliseconds{std::clamp<std::int64_t>(left, 1, delayed ? 100 : 1000)});
         if (!step.has_value()) {
             log_line("{\"event\":\"err\",\"detail\":\"dbus\"}");
             break;
         }
     }
+    // A client that polls for a late result needs a moment to read it.
+    const auto grace = std::chrono::steady_clock::now() + std::chrono::seconds{1};
+    while (delayed && enrolment.completion() && g_running.load() &&
+           std::chrono::steady_clock::now() < grace && bus.cycle(Milliseconds{100})) {}
     const auto completion = enrolment.completion();
     enrolment.close();
     // Close any request still outstanding (PairingClosed) before leaving.

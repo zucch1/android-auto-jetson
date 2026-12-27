@@ -73,6 +73,7 @@ core::Result<void> ControlService::confirm_phone_pairing(const BusName& caller, 
     helper::Confirmation* const confirmation = is_wired_prompt(request) ? nullptr : confirmation_;
     const auto peer = phones_.pairing_wireless_identity(request);
     if (peer && revocation_blocks(*peer)) return Error{ErrorCode::trust_rejected};
+    if (saving_) return Error{ErrorCode::ipc_queue_full};
     const auto opened = gate_.confirm({active.value().consumer, active.value().name}, request);
     if (!opened) {
         events_.emit(DiagnosticEmitted{DiagnosticSeverity::warning, "pairing_request_denied", request.value});
@@ -131,11 +132,51 @@ core::Result<void> ControlService::persist_pairing(const Registered& active, cor
     const bool comparison = open_pairing_ && open_pairing_->request == request && open_pairing_->awaiting_acceptance;
     // Captured before pairing_confirmed() consumes the pending snapshot.
     const auto compared_peer = comparison ? open_pairing_->peer : phones_.pairing_wireless_identity(request);
+    SavingApproval job{active, request, comparison, compared_peer};
     auto approved = phones_.pairing_confirmed(request);
+    if (!approved && approved.error().code() == ErrorCode::trust_approval_pending) {
+        saving_ = job;
+        open_pairing_.reset();
+        return approved.error();
+    }
+    return finish_approval(job, approved, *durable);
+}
+
+void ControlService::poll_approval() {
+    if (!saving_) return;
+    auto approved = phones_.poll_approval();
+    if (!approved && approved.error().code() == ErrorCode::trust_approval_pending) return;
+    auto job = *saving_;
+    saving_.reset();
+    if (!registered_ || registered_->consumer != job.owner.consumer) {
+        // The registration ended during the write. The store keeps what landed (consent was
+        // given), but nothing opens for the next owner. The teardown released the helper source:
+        // a comparison bond is settled by reconciliation against the store, as when the owner is
+        // lost during the commit step.
+        const bool landed = approved || approved.error().code() == ErrorCode::trust_store_not_durable;
+        if (approved) events_.emit(DiagnosticEmitted{DiagnosticSeverity::info, "pairing_approved", job.request.value});
+        if (!job.comparison) {
+            finalize_pairing_outcome(job.request, approved ? "approved" : landed ? "not_durable" : "failed");
+            return;
+        }
+        finalize_pairing_outcome(job.request, !landed ? "failed"
+                                 : approved && confirmation_->reconciles() ? "approved_commit_failed"
+                                                                           : "retraction_failed");
+        if (!landed) retire_acknowledged_pairing(job.owner.consumer, job.request, job.peer);
+        request_reconcile();
+        return;
+    }
+    bool durable = true;
+    if (finish_approval(job, approved, durable) && job.comparison) finish_comparison(job.request, durable);
+}
+
+core::Result<void> ControlService::finish_approval(const SavingApproval& job,
+    core::Result<core::PhoneId> approved, bool& durable) {
+    const auto& [active, request, comparison, compared_peer] = job;
     if (!approved && approved.error().code() == ErrorCode::trust_store_not_durable) {
         if (const auto committed = phones_.committed_pairing()) {
             approved = *committed;
-            *durable = false;
+            durable = false;
             events_.emit(DiagnosticEmitted{DiagnosticSeverity::warning, "pairing_approval_not_durable", request.value});
         }
     }
@@ -159,7 +200,7 @@ core::Result<void> ControlService::persist_pairing(const Registered& active, cor
                                now() + std::chrono::seconds(60)};
     if (!comparison) {
         events_.emit(PairingOpened{request});
-        finalize_pairing_outcome(request, *durable ? "approved" : "not_durable");
+        finalize_pairing_outcome(request, durable ? "approved" : "not_durable");
     }
     events_.emit(DiagnosticEmitted{DiagnosticSeverity::info, comparison ? "pairing_approved" : "pairing_opened", request.value});
     return {};
@@ -200,6 +241,7 @@ core::Result<void> ControlService::cancel_phone_pairing(const BusName& caller, c
     if (!active) return active.error();
     const auto admitted = admit(caller, active.value());
     if (!admitted) return admitted.error();
+    if (saving_ && saving_->request == request) return Error{ErrorCode::trust_approval_pending};
     const auto closed = gate_.cancel({active.value().consumer, active.value().name}, request);
     if (!closed) {
         events_.emit(DiagnosticEmitted{DiagnosticSeverity::warning, "pairing_request_denied", request.value});
@@ -381,6 +423,7 @@ core::Result<core::PhoneId> ControlService::adopt_bonded_phone(const BusName& ca
     const helper::PeerIdentity peer{std::string{address}, std::string{adapter}};
     if (revocation_blocks(peer)) return Error{ErrorCode::trust_rejected};
     if (confirmation_ == nullptr) return Error{ErrorCode::helper_unavailable};
+    if (saving_) return Error{ErrorCode::ipc_queue_full};
     if (!recover_pending_adoptions()) return Error{ErrorCode::helper_unavailable};
     const auto existing = phones_.lookup_wireless(peer);
     if (!existing) return existing.error();

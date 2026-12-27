@@ -12,14 +12,17 @@
 #include "../../src/ipc/dbus_adapter/BusConnection.hpp"
 #include "../dbus/fakes.hpp"
 #include "fakes.hpp"
+#include "syscall_faults.hpp"
 
 #include <unistd.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cstdint>
 #include <memory>
 #include <optional>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include <gtest/gtest.h>
@@ -146,6 +149,50 @@ TEST(TrustBusFlow, ApproveOnceOverTheWireThenForget) {
     ASSERT_EQ(forget_error.read_string().value(), aa::Error{ErrorCode::helper_unavailable}.message());
     EXPECT_EQ(bus_state.service->pending_revocations(), 1U);
     EXPECT_EQ(bus_state.store.lookup(identity), trust::Decision::unknown);
+}
+
+// #90: the disk stalls while a yes is being saved. The caller gets the typed
+// interim error well inside its 2 s reply deadline, other calls are answered,
+// and the outcome says approved only once the write has ended.
+TEST(TrustBusFlow, ConfirmOnAStalledDiskAnswersApprovalPending) {
+    using namespace std::chrono_literals;
+    TrustBus bus_state;
+    bus_state.start();
+    register_consumer(bus_state);
+    bus_state.policy.note_candidate(trust::TransportIdentity{test::kWired});
+    bus::MessageWriter empty;
+    empty.body_signature("");
+    const auto requested = round_trip(bus_state, "RequestAddPhone", empty);
+    ASSERT_TRUE(requested.has_value());
+    bus::MessageWriter request;
+    request.body_signature("t").put_u64(parse_u64(requested.value()));
+    const auto outcome = [&] {
+        const auto reply = round_trip(bus_state, "GetPairingOutcome", request);
+        if (!reply || reply.value().type != bus::MessageType::method_return) return std::string{"error"};
+        bus::Cursor body(reply.value().body);
+        return std::string{body.read_string().value()};
+    };
+
+    test::faults::ScopedStall disk;
+    const auto start = std::chrono::steady_clock::now();
+    const auto confirmed = round_trip(bus_state, "ConfirmPhonePairing", request);
+    ASSERT_TRUE(confirmed.has_value());
+    ASSERT_EQ(confirmed.value().type, bus::MessageType::error_reply);
+    EXPECT_EQ(confirmed.value().error_name, "org.custom.AndroidAutoReceiver1.Error.ApprovalPending");
+    const auto cancelled = round_trip(bus_state, "CancelPhonePairing", request);
+    ASSERT_TRUE(cancelled.has_value());
+    EXPECT_EQ(cancelled.value().error_name, "org.custom.AndroidAutoReceiver1.Error.ApprovalPending");
+    EXPECT_EQ(outcome(), "pending");
+    EXPECT_LT(std::chrono::steady_clock::now() - start, 1500ms);
+
+    disk.release();
+    std::string settled = outcome();
+    for (int turn = 0; settled == "pending" && turn < 1000; ++turn) {
+        std::this_thread::sleep_for(5ms);
+        settled = outcome();
+    }
+    EXPECT_EQ(settled, "approved");
+    EXPECT_EQ(bus_state.store.phones().size(), 1U);
 }
 
 TEST(TrustBusFlow, ExpiredConfirmOverTheWireIsRejectedNotPersisted) {

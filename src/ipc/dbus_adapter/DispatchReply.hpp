@@ -31,6 +31,8 @@ inline constexpr std::string_view kIllegalTransitionError =
 // Contract 1.1.0 (#133): typed wired-enrolment failures.
 inline constexpr std::string_view kNotWiredCandidateError =
     "org.custom.AndroidAutoReceiver1.Error.NotWiredCandidate";
+// #90: the approval is accepted and still being written to a slow disk.
+inline constexpr std::string_view kApprovalPendingError = "org.custom.AndroidAutoReceiver1.Error.ApprovalPending";
 inline constexpr std::string_view kNotDurableError = "org.custom.AndroidAutoReceiver1.Error.NotDurable";
 // Contract 1.15.0 (#269): typed resource-grant errors.
 inline constexpr std::string_view kStaleIncarnationError =

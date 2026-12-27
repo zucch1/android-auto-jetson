@@ -10,7 +10,8 @@
 //   and as the same Unix user. --answer-budget-ms (1..50000, default 50000)
 //   bounds the y/N answer. exit: 0 approved, 1 declined (or no complete answer
 //   line in time), 2 usage, 3 failed (no receiver, no refused phone, refused
-//   or not-durable approval).
+//   or not-durable approval), 4 the approval was still being saved when the
+//   receiver left or 60 s passed: check ListPhones.
 #include "AnswerReader.hpp"
 #include "EnrolFlow.hpp"
 

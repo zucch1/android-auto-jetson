@@ -44,6 +44,11 @@ candidate only when admission has refused it.
    fails with `Error.NotDurable` (`trust_store_not_durable`), the request
    closes, and the consumer must not report an approval. The record may still
    be on disk; whether it survives a crash is unknown.
+8. When the disk is slow (#90), the write goes on after `ConfirmPhonePairing`
+   has answered `Error.ApprovalPending`. The receiver keeps serving the bus,
+   past the window and past a stop request, until the write has ended, then
+   reports the outcome as in steps 6 and 7. See "Approving a phone on a slow
+   disk" in the [integration contract](INTEGRATION-CONTRACT.md#approving-a-phone-on-a-slow-disk).
 
 Consumer loss (name owner change, `UnregisterConsumer`) closes every
 outstanding request without writing anything.
@@ -88,7 +93,8 @@ newline, more than 64 bytes, or no complete line within the budget (default
 answer is read incrementally against one deadline, so a writer that sends a
 partial line and keeps the input open cannot hold the tool past it. Exit
 codes: 0 approved, 1 declined, 2 usage, 3 failed (including a not-durable
-approval). It must run as the receiver's user on the same session bus.
+approval), 4 the approval was still being saved when the receiver left or 60 s
+passed, so check `ListPhones`. It must run as the receiver's user on the same session bus.
 
 Owner bring-up:
 

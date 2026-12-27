@@ -23,6 +23,7 @@ core::Result<std::filesystem::path> ApprovedPhoneStore::default_path() {
 }
 
 core::Result<void> ApprovedPhoneStore::load() {
+    if (approving_) return Error{ErrorCode::ipc_queue_full};
     ++reload_epoch_;
     dropped_port_only_count_ = 0;
     auto text = detail::read_file(path_);
@@ -137,6 +138,7 @@ core::Result<core::PhoneId> ApprovedPhoneStore::approve_port_only(const WiredIde
 
 core::Result<core::PhoneId> ApprovedPhoneStore::approve_impl(
     const TransportIdentity& identity, bool allow_port_only) {
+    if (approving_) return Error{ErrorCode::ipc_queue_full};
     if (!usable_) {
         return Error{ErrorCode::trust_store_io};
     }
@@ -178,6 +180,7 @@ core::Result<core::PhoneId> ApprovedPhoneStore::approve_impl(
 
 core::Result<core::PhoneId> ApprovedPhoneStore::approve_adopted(
     const WirelessIdentity& identity, std::uint64_t adoption_marker) {
+    if (approving_) return Error{ErrorCode::ipc_queue_full};
     if (!usable_) {
         return Error{ErrorCode::trust_store_io};
     }
@@ -212,6 +215,7 @@ core::Result<core::PhoneId> ApprovedPhoneStore::approve_adopted(
 
 core::Result<void> ApprovedPhoneStore::finalize_adopted(core::PhoneId phone,
                                                         std::uint64_t adoption_marker) {
+    if (approving_) return Error{ErrorCode::ipc_queue_full};
     if (!usable_) {
         return Error{ErrorCode::trust_store_io};
     }
@@ -285,6 +289,7 @@ core::Result<void> ApprovedPhoneStore::forget_phone(core::PhoneId phone) {
 }
 
 core::Result<PreparedForget> ApprovedPhoneStore::prepare_forget(core::PhoneId phone) const {
+    if (approving_) return Error{ErrorCode::ipc_queue_full};
     if (!usable_) {
         return Error{ErrorCode::trust_store_io};
     }

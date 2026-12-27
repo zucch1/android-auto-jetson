@@ -3,10 +3,17 @@
 #include <aa/app/WirelessConfirmation.hpp>
 #include "../trust/syscall_faults.hpp"
 
+#include <thread>
+
+std::chrono::steady_clock::time_point real_steady_now() noexcept
+    asm("__real__ZNSt6chrono3_V212steady_clock3nowEv");
+
 namespace {
+// Starts at the real time: an approval waits for its write against this clock (#90),
+// and the kernel compares that deadline with the real one.
 struct ComparisonClock final {
     static inline ComparisonClock* active{};
-    std::chrono::steady_clock::time_point now{std::chrono::seconds{1000}};
+    std::chrono::steady_clock::time_point now{real_steady_now()};
     int reads_until_expiry{-1};
     int expiry_transitions{};
     ComparisonClock() { active = this; }
@@ -14,8 +21,6 @@ struct ComparisonClock final {
 };
 }
 
-std::chrono::steady_clock::time_point real_steady_now() noexcept
-    asm("__real__ZNSt6chrono3_V212steady_clock3nowEv");
 std::chrono::steady_clock::time_point wrapped_steady_now() noexcept
     asm("__wrap__ZNSt6chrono3_V212steady_clock3nowEv");
 std::chrono::steady_clock::time_point wrapped_steady_now() noexcept {
@@ -560,6 +565,80 @@ TEST_F(AcknowledgementOrder, StoreWriteFailureAfterAcknowledgementIsLeftToReconc
     ASSERT_FALSE(bridge.reconciled_sets.empty());
     EXPECT_TRUE(bridge.reconciled_sets.back().empty());
     EXPECT_TRUE(control.request_add_phone(caller)) << "the receiver blocked a re-enrolment the helper journal decides";
+}
+// #90: the disk stalls during the trust write. The helper hears nothing until the write has
+// ended: no commit, and no approved set that leaves the phone out (it would demote the bond).
+class SlowApproval : public AcknowledgementOrder {
+protected:
+    void SetUp() override { AcknowledgementOrder::SetUp(); bridge.reconciling = true; }
+    // Serves other calls until the write has ended. The frozen clock steps, so paced work runs.
+    void settle() {
+        for (int turn = 0; control.approval_pending() && turn < 1000; ++turn) {
+            std::this_thread::sleep_for(std::chrono::milliseconds{5});
+            clock.now += std::chrono::milliseconds{5};
+            (void)control.state();
+        }
+        EXPECT_FALSE(control.approval_pending());
+    }
+};
+TEST_F(SlowApproval, CommitsAndReportsOnlyAfterTheWriteHasEnded) {
+    trust::test::faults::ScopedStall disk;
+    accept();
+    ASSERT_TRUE(control.approval_pending());
+    bridge.reconciled_sets.clear();
+    clock.now += std::chrono::seconds{30};
+    (void)control.state();
+    EXPECT_EQ(control.pairing_outcome(caller, request).value(), "pending");
+    EXPECT_EQ(bridge.commits, 0);
+    EXPECT_TRUE(bridge.reconciled_sets.empty());
+    EXPECT_TRUE(store.phones().empty());
+    disk.release();
+    settle();
+    EXPECT_EQ(bridge.commits, 1);
+    EXPECT_TRUE(bridge.approved_at_commit);
+    EXPECT_EQ(control.pairing_outcome(caller, request).value(), "approved");
+    EXPECT_EQ(store.phones().size(), 1U);
+}
+TEST_F(SlowApproval, FailedWriteApprovesNothingAndIsLeftToReconciliation) {
+    trust::test::faults::ScopedFault failing{trust::test::faults::Fault::temp_fsync};
+    trust::test::faults::ScopedStall disk;
+    accept();
+    ASSERT_TRUE(control.approval_pending());
+    disk.release();
+    settle();
+    EXPECT_EQ(control.pairing_outcome(caller, request).value(), "failed");
+    EXPECT_EQ(bridge.commits, 0);
+    EXPECT_TRUE(store.phones().empty());
+    (void)control.state();
+    ASSERT_FALSE(bridge.reconciled_sets.empty());
+    EXPECT_TRUE(bridge.reconciled_sets.back().empty());
+}
+TEST_F(SlowApproval, NotDurableWriteIsRetractedAsBefore) {
+    trust::test::faults::ScopedFault uncertain{trust::test::faults::Fault::dir_fsync};
+    trust::test::faults::ScopedStall disk;
+    accept();
+    ASSERT_TRUE(control.approval_pending());
+    disk.release();
+    settle();
+    EXPECT_EQ(bridge.commits, 0);
+    EXPECT_TRUE(store.phones().empty());
+    EXPECT_EQ(control.pairing_outcome(caller, request).value(), "not_durable");
+}
+TEST_F(SlowApproval, ConsumerLostDuringTheWriteLeavesTheBondToReconciliation) {
+    trust::test::faults::ScopedStall disk;
+    accept();
+    ASSERT_TRUE(control.approval_pending());
+    ASSERT_TRUE(control.unregister_consumer(caller));
+    ASSERT_TRUE(control.register_consumer(caller, name));
+    disk.release();
+    settle();
+    EXPECT_EQ(bridge.commits, 0) << "a commit for a consumer that has left";
+    EXPECT_FALSE(control.pairing_window_open());
+    EXPECT_EQ(store.phones().size(), 1U);
+    EXPECT_EQ(control.recorded_pairing_outcome(request).value_or(""), "approved_commit_failed");
+    (void)control.state();
+    ASSERT_FALSE(bridge.reconciled_sets.empty());
+    EXPECT_EQ(bridge.reconciled_sets.back(), std::vector<helper::PeerIdentity>{*bridge.prepared});
 }
 // Finding 3: revocation records whose bond leg the helper keeps refusing (it has no authority left,
 // e.g. its managed state was lost) used to pin all 256 slots and block pairing and revocation. A

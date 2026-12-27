@@ -14,6 +14,8 @@
 #include "../trust/syscall_faults.hpp"
 
 #include <algorithm>
+#include <chrono>
+#include <thread>
 #include <filesystem>
 #include <system_error>
 
@@ -180,6 +182,39 @@ TEST(WiredEnrolment, TransientDirectorySyncFailureIsRetriedToDurableSuccess) {
     trust::ApprovedPhoneStore fresh{f.dir.file()};
     ASSERT_TRUE(fresh.load().has_value());
     EXPECT_TRUE(aa::transport::admit_via(fresh)(kPhone));
+}
+
+// #90: a stalled disk holds the write back past the reply. The enrolment is
+// complete only once the write has ended, with that write's own durability.
+TEST(WiredEnrolment, SlowSaveCompletesOnlyWhenTheWriteHasEnded) {
+    for (const bool durable : {true, false}) {
+        Fixture f;
+        std::filesystem::create_directories(f.dir.file().parent_path());
+        std::filesystem::permissions(f.dir.file().parent_path(), std::filesystem::perms::owner_all);
+        ASSERT_TRUE(f.refuse(kPhone));
+        const auto request = f.service.request_add_phone(f.consumer);
+        ASSERT_TRUE(request.has_value());
+        ASSERT_TRUE(f.service.pairing_candidate(f.consumer, request.value()).has_value());
+        const ttest::faults::ScopedFault fault{durable ? ttest::faults::Fault::none
+                                                       : ttest::faults::Fault::dir_fsync};
+        ttest::faults::ScopedStall disk;
+        const auto confirmed = f.service.confirm_phone_pairing(f.consumer, request.value());
+        ASSERT_FALSE(confirmed.has_value());
+        EXPECT_EQ(confirmed.error().code(), ErrorCode::trust_approval_pending);
+        EXPECT_FALSE(f.enrolment.completion().has_value());
+        EXPECT_FALSE(f.admitted(kPhone));
+        EXPECT_EQ(f.service.pairing_outcome(f.consumer, request.value()).value(), "pending");
+        disk.release();
+        for (int turn = 0; f.service.approval_pending() && turn < 1000; ++turn) {
+            std::this_thread::sleep_for(std::chrono::milliseconds{5});
+            f.service.refresh_consumer_owner();
+        }
+        ASSERT_TRUE(f.enrolment.completion().has_value());
+        EXPECT_EQ(f.enrolment.completion()->durable, durable);
+        EXPECT_EQ(f.service.pairing_outcome(f.consumer, request.value()).value(),
+                  durable ? "approved" : "not_durable");
+        EXPECT_EQ(f.events.count_opened(), durable ? 1U : 0U);
+    }
 }
 
 TEST(WiredEnrolment, ExplicitNoWritesNothing) {

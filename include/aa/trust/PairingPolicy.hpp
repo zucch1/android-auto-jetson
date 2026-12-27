@@ -41,6 +41,12 @@
 // locks: note_candidate(), forget(), pairing_requested/pairing_confirmed/
 // pairing_cancelled, reap_expired() and take_invalidated_pairings() (and
 // therefore gate reconciliation) MUST all run serialized on that thread.
+//
+// Slow disk (#90): the approval's file write runs on a worker with a private
+// copy of the store. A confirm that outlives kReplyBudget returns
+// trust_approval_pending: the request is spent, the phone is not approved yet,
+// and poll_approval() publishes the result once the write has ended. Until
+// then every other mutation of the store fails with ipc_queue_full.
 
 #include <aa/core/Ids.hpp>
 #include <aa/core/Result.hpp>
@@ -49,7 +55,10 @@
 #include <aa/trust/Identity.hpp>
 #include <aa/trust/Store.hpp>
 
+#include <chrono>
 #include <cstddef>
+#include <future>
+#include <memory>
 #include <optional>
 #include <vector>
 
@@ -91,6 +100,8 @@ public:
 class PairingPolicy final : public ipc::PhoneDirectory {
 public:
     static constexpr core::Milliseconds kConfirmWindow{60'000};
+    // How long a confirm waits for its write before trust_approval_pending.
+    static constexpr std::chrono::milliseconds kReplyBudget{250};
 
     PairingPolicy(ApprovedPhoneStore& store, const Clock& clock)
         : store_(store), clock_(clock) {}
@@ -136,6 +147,13 @@ public:
     [[nodiscard]] core::Result<void> pairing_requested(core::PairingRequestId request) override;
     [[nodiscard]] core::Result<core::PhoneId> pairing_confirmed(
         core::PairingRequestId request) override;
+    // Same, with up to `retries` more directory syncs after a not-durable write.
+    [[nodiscard]] core::Result<core::PhoneId> confirm_with_retries(core::PairingRequestId request,
+                                                                   int retries);
+    [[nodiscard]] core::Result<core::PhoneId> poll_approval() override;
+    // Waits for an approval that is still being written: consent was given, so
+    // a clean shutdown keeps it.
+    ~PairingPolicy() override;
     core::Result<void> validate_pairing(core::PairingRequestId request) override;
     std::optional<core::PhoneId> committed_pairing() const override { return committed_pairing_; }
     void pairing_cancelled(core::PairingRequestId request) override;
@@ -170,6 +188,8 @@ private:
     [[nodiscard]] bool expired(const Pending& pending) const;
 
     ApprovedPhoneStore& store_;
+    std::unique_ptr<ApprovedPhoneStore> snapshot_;
+    std::future<core::Result<core::PhoneId>> write_;
     const Clock& clock_;
     std::optional<TransportIdentity> candidate_{};
     std::vector<Pending> pending_{};

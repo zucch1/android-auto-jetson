@@ -203,6 +203,10 @@ private:
     [[nodiscard]] core::Result<void> persist();
     [[nodiscard]] std::optional<std::size_t> index_of_key(const std::string& key) const;
 
+    // Set while PairingPolicy writes an approval from a private copy of this
+    // store (#90): lookups see the old state and mutations fail ipc_queue_full.
+    friend class PairingPolicy;
+    bool approving_{false};
     std::filesystem::path path_;
     std::vector<ApprovedPhone> phones_{};
     std::uint64_t next_phone_id_{1};

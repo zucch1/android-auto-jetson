@@ -146,6 +146,9 @@ public:
         core::PairingRequestId request) = 0;
     [[nodiscard]] virtual core::Result<core::PhoneId> pairing_confirmed(
         core::PairingRequestId request) = 0;
+    // The result of a pairing_confirmed() that answered trust_approval_pending,
+    // or trust_approval_pending while its write is still running (#90).
+    [[nodiscard]] virtual core::Result<core::PhoneId> poll_approval() { return Error{ErrorCode::trust_rejected}; }
     // Validate the bound request and expire it without persisting. Called
     // before privileged confirmation; pairing_confirmed rechecks after RPC.
     virtual core::Result<void> validate_pairing(core::PairingRequestId) {
@@ -534,6 +537,9 @@ public:
     }
     [[nodiscard]] std::optional<Viewport> viewport() const { return viewport_; }
 
+    // An accepted approval is still being written to disk (#90).
+    [[nodiscard]] bool approval_pending() const noexcept { return saving_.has_value(); }
+
     // Pairing-window observability (the todo-27 machinery hooks this). Cached:
     // reflects the gate state as of the last control call.
     [[nodiscard]] bool pairing_window_open() const noexcept { return gate_.window_open(); }
@@ -562,6 +568,19 @@ private:
     void report_failed_saves();
     [[nodiscard]] core::Result<Registered> require_consumer(core::PhoneId skip_phone = {});
     [[nodiscard]] core::Result<void> admit(const BusName& caller, const Registered& active);
+    // An approval whose store write outlived the call (#90). refresh_consumer_owner()
+    // finishes it once the write has ended.
+    struct SavingApproval {
+        Registered owner;
+        core::PairingRequestId request;
+        bool comparison;
+        std::optional<helper::PeerIdentity> peer;
+    };
+    std::optional<SavingApproval> saving_;
+    void poll_approval();
+    void finish_comparison(core::PairingRequestId request, bool durable);
+    [[nodiscard]] core::Result<void> finish_approval(const SavingApproval& job, core::Result<core::PhoneId> approved,
+                                                     bool& durable);
     // durable (optional out): false when the approval landed only as a committed-but-not-durable
     // store result (703).
     core::Result<void> persist_pairing(const Registered&, core::PairingRequestId, bool* durable = nullptr);
