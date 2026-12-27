@@ -1831,6 +1831,33 @@ TEST(ScreenGate, InputQueueResetLinkAndCountDropPreserveGateAndCount) {
     EXPECT_EQ(queue.dropped(), 4u);
 }
 
+TEST(ScreenGate, InputQueueResetLinkDropsTheRestOfAGestureTheNewLinkNeverSaw) {
+    using aa::ipc::InputEvent;
+    using aa::ipc::KeyEvent;
+    using aa::ipc::TouchAction;
+    using aa::ipc::TouchEvent;
+
+    aa::tools::ScreenInputQueue queue;
+    queue.push(TouchEvent{10, 20, TouchAction::down});
+    queue.push(KeyEvent{23, true});
+    ASSERT_TRUE(queue.pop().has_value());
+    ASSERT_TRUE(queue.pop().has_value());
+    queue.reset_link();
+
+    queue.push(TouchEvent{11, 21, TouchAction::move});
+    queue.push(TouchEvent{12, 22, TouchAction::up});
+    queue.push(KeyEvent{23, false});
+    EXPECT_FALSE(queue.pop().has_value());
+    EXPECT_EQ(queue.dropped(), 3u);
+
+    const InputEvent down{TouchEvent{1, 2, TouchAction::down}};
+    const InputEvent key{KeyEvent{23, true}};
+    queue.push(down);
+    queue.push(key);
+    EXPECT_EQ(queue.pop(), std::optional<InputEvent>{down});
+    EXPECT_EQ(queue.pop(), std::optional<InputEvent>{key});
+}
+
 TEST(ScreenGate, HideWithReentrantSendReleasesFingerAndKeyBeforeNativeFocus) {
     using aa::ipc::InputEvent;
     using aa::ipc::KeyEvent;

@@ -443,6 +443,8 @@ class WiredSession final {
     std::uint64_t diagnostics_emitted_{0};
     std::uint64_t input_sends_{0};
     std::uint64_t input_send_failures_{0};
+    bool sent_touch_{false};                // finger down sent on this link, not yet up
+    std::vector<std::int32_t> sent_keys_{}; // keys down sent on this link, not yet up
     std::uint64_t channel_opens_{0};
     core::DeadlineCancellation* active_receive_{};
     std::optional<Error> receive_error_;

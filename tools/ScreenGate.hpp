@@ -67,7 +67,12 @@ class ScreenInputQueue final {
     void reset_link() {
         std::lock_guard lock(mutex_);
         dropped_ += queue_.size();
+        const bool touch_held = touch_held_;
+        auto held_keys = held_keys_;
         clear_queue_and_held_locked();
+        // The new link never got these presses: drop the rest of each gesture.
+        touch_suppressed_ = touch_held;
+        suppressed_keys_ = std::move(held_keys);
     }
     void count_drop() {
         std::lock_guard lock(mutex_);

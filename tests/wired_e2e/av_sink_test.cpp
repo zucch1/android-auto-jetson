@@ -144,6 +144,26 @@ TEST_F(WiredAvSink, VideoFocusGatesInputWithoutChangingServiceOpenControl) {
     expect_ping();
 }
 
+// A release passes without input focus only if this link got the press (#521).
+TEST_F(WiredAvSink, OnlyTheReleaseOfASentPressPassesWithoutInputFocus) {
+    const auto refused = [&](std::int32_t key) {
+        const auto before = transport.sent_count();
+        const auto result = session.submit_input(aa::ipc::KeyEvent{key, false});
+        ASSERT_FALSE(result);
+        EXPECT_EQ(result.error().code(), aa::ErrorCode::channel_unsupported_capability);
+        EXPECT_EQ(transport.sent_count(), before);
+    };
+    expect_no_focus();
+    refused(66);
+    setup_video();
+    ASSERT_TRUE(session.submit_input(aa::ipc::KeyEvent{66, true}));
+    ASSERT_TRUE(service(99, p::encode(p::VideoFocusRequest{p::VideoFocusMode::native}).value()));
+    expect_no_focus();
+    ASSERT_TRUE(session.submit_input(aa::ipc::KeyEvent{66, false}));
+    refused(66);
+    EXPECT_FALSE(session.submit_input(aa::ipc::TouchEvent{10, 20, aa::ipc::TouchAction::up}));
+}
+
 // Every touch is checked as the bytes sent to the phone, against a report
 // encoded straight from the expected stream pixels.
 class WiredTouch : public WiredAvSink {
