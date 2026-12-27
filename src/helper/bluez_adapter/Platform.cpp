@@ -76,9 +76,10 @@ BluezBackend::Impl::Impl(const std::string& address, Now clock, const std::strin
 BluezBackend::Impl::~Impl() {
     clear_adoption();
     close_window();
+    (void)unregister_profiles();
+    // Only now: a phone let go before its listener closes reconnects right into the closing (#535).
     close_all_refused();
     flush_refused_log();
-    (void)unregister_profiles();
     if (!managed_mode && agent_registered) {
         if (auto* reply = call("/org/bluez", "org.bluez.AgentManager1", "UnregisterAgent", g_variant_new("(o)", kAgentPath))) g_variant_unref(reply);
     }
