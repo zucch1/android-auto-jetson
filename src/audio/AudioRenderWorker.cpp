@@ -1753,7 +1753,7 @@ void AudioRenderWorker::run(RouterConfig config, const OpenRouter& open) {
             local_router.close();
             // Joins `lifetime` when a new route replaces this one. If none does,
             // local_router stays the last route, which the final counts add.
-            const auto closed_stats = local_router.report().stats;
+            const auto ended = local_router.report().stats;
             ++sink_reopens;
             auto reopened = open(config);
             lock.lock();
@@ -1761,7 +1761,7 @@ void AudioRenderWorker::run(RouterConfig config, const OpenRouter& open) {
             in_flight_ = false;
             const bool healthy =
                 reopened && reopened.value().state() != RouterState::degraded;
-            if (healthy) { lifetime = accumulate_router_stats(lifetime, closed_stats); }
+            if (healthy) { lifetime = accumulate_router_stats(lifetime, ended); }
             if (healthy && stopping_) {
                 // stop() ran while the lock was released for open(): keep the
                 // new route private so shutdown below flushes and closes it,
