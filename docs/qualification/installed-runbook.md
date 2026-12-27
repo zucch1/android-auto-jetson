@@ -54,7 +54,9 @@ block above. With GPU video on, add `--video-setup gpu-1080p60` to every smoke a
    printf '[Service]\nEnvironment=HU_KEY_PATH=%s\n' "$HU_KEY_PATH" \
      > ~/.config/systemd/user/aa-receiver.service.d/10-hu-key.conf
    systemctl --user daemon-reload
-   sed -i "1i export HU_KEY_PATH=$HU_KEY_PATH" ~/.bashrc     # first line: SSH commands stop reading further down
+   # First line of ~/.bashrc, because SSH commands stop reading further down. Safe to repeat.
+   touch ~/.bashrc && { printf 'export HU_KEY_PATH=%q\n' "$HU_KEY_PATH"; sed '/^export HU_KEY_PATH=/d' ~/.bashrc; } \
+     > "$session/bashrc" && cat "$session/bashrc" > ~/.bashrc
    ```
 3. Let the tools reach this Jetson over SSH. Accept the host key once; then this must print `ready`
    without a question. If it asks for a password, run `ssh-copy-id "$target"` first.

@@ -10,6 +10,8 @@ import fixture
 import test_wireless as wireless
 from fixture import binding, write
 import check_installed as installed
+import aa_drive_smoke
+import aa_video_setup
 import installed_probe as probe
 
 INITIAL, A, B = '0.0.0+git175.gaaaaaaaaaaaa', '0.0.0+git180.gbbbbbbbbbbbb', '0.0.0+git190.gcccccccccccc'
@@ -46,6 +48,26 @@ def observation(package: dict, run: str, *, active: bool = True, back: str = '')
             'infotainment': {'HEAD': '9' * 40, 'main.qml': '8' * 64}, 'projection': None}
 
 
+def smoke(transport: str, finished: str, programs: dict) -> dict:
+    """A drive smoke of the packaged programs that passes the soak gate."""
+    setup = aa_video_setup.SETUPS['gpu-1080p60']
+    result = {
+        'schema': aa_drive_smoke.SCHEMA, 'transport': transport, 'verdict': 'PASS', 'duration_s': 600,
+        'phone_serial': 'TESTPHONE01', 'finished_utc': finished, 'display_exit': 0, 'video_profiles': setup.offer,
+        'configuration': aa_drive_smoke.setup_configuration(setup),
+        'binaries': {'receiver': {'path': '/usr/bin/x', 'sha256': programs[f'usr/bin/aa-{transport}-receiver']},
+                     'display': {'path': '/usr/bin/y', 'sha256': programs['usr/bin/' + installed.DISPLAY]}},
+        'video_setup': {'name': setup.name, 'negotiated_profiles': [setup.profile], 'presented_paths': [setup.video_path]}}
+    if transport == 'wireless':
+        usb = {'readable': True, 'phone_attached': True, 'aoa_attached': False}
+        power = {'usb_powered': True, 'level': 85, 'status': 2, 'temperature_c': 29.5}
+        result.update(phone_id=4, ap_interface='wlan0', ap_channel=36, link={
+            'phone_usb_cabled': True, 'adb_bound': True, 'adb_bound_after': True,
+            'phone_power': {'before': power, 'after': power},
+            'host_usb': {'before': usb, 'during': [{'t_s': float(t), **usb} for t in range(0, 601, 30)], 'after': usb}})
+    return result
+
+
 def session(commit: str = '1' * 40) -> dict[str, dict]:
     """The files of a successful session, by their path in the session folder."""
     made = packages(commit)
@@ -59,14 +81,9 @@ def session(commit: str = '1' * 40) -> dict[str, dict]:
         'upgraded.json': observation(made['B'], '20260110T020000Z-3-deploy', back=A),
         'rolled-back.json': rolled,
         'final.json': observation(made['B'], '20260110T050000Z-6-deploy', active=False, back=A)}
-    installed_files = made['B']['programs']
     for transport, finished in (('wired', '02:30'), ('wireless', '03:00')):
-        files[f'{transport}/result.json'] = {
-            'transport': transport, 'verdict': 'PASS', 'duration_s': 600.0, 'phone_serial': 'TESTONLY_RAW',
-            'finished_utc': f'2026-01-10T{finished}:00+00:00',
-            'binaries': {'receiver': {'path': '/usr/bin/x', 'sha256': installed_files[f'usr/bin/aa-{transport}-receiver']},
-                         'display': {'path': '/usr/bin/y', 'sha256': installed_files['usr/bin/' + installed.DISPLAY]}},
-            'video_setup': {'presented_paths': ['gpu_zero_copy']}}
+        files[f'{transport}/result.json'] = smoke(
+            transport, f'2026-01-10T{finished}:00+00:00', made['B']['programs'])
     return files
 
 

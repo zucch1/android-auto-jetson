@@ -57,7 +57,7 @@ class SessionTests(unittest.TestCase):
             self.assertTrue(installed.session(self.folder, manifest, True))
         self.assertNotIn('--', shown.getvalue())
         self.assertEqual(installed.check(manifest, self.manifests), '1' * 40)
-        self.assertNotIn('TESTONLY_RAW', manifest.read_text())
+        self.assertNotIn('TESTPHONE01', manifest.read_text())
         self.assertNotIn('main.qml', manifest.read_text())
         receipt = json.loads(manifest.read_text())
         receipt['final']['version'] = A
@@ -91,13 +91,24 @@ class SessionTests(unittest.TestCase):
             ('upgraded', 'upgraded.json', 'FIX the receiver service',
              lambda d: d['services'][probe.RECEIVER].update(running_sha256=other)),
             ('upgraded', 'upgraded.json', 'packaged unit', lambda d: d['services'][probe.HELPER].update(LimitCORE='infinity')),
+            ('upgraded', 'upgraded.json', 'is activating, not active',
+             lambda d: d['services'][probe.RECEIVER].update(ActiveState='activating')),
+            ('rolled-back', 'rolled-back.json', 'is deactivating, not active',
+             lambda d: d['services'][probe.RECEIVER].update(ActiveState='deactivating')),
             ('installed', 'installed.json', 'infotainment', lambda d: d['infotainment'].update({'main.qml': other})),
             # Smokes and recovery.
             ('wired-smoke', 'wired/result.json', 'other programs', lambda d: d['binaries']['receiver'].update(sha256=other)),
-            ('wired-smoke', 'wired/result.json', 'other programs', lambda d: d.pop('binaries')),
+            ('wired-smoke', 'wired/result.json', 'drive_smoke_hash_failed', lambda d: d.pop('binaries')),
             ('wired-smoke', 'wired/result.json', 'before the upgrade', lambda d: d.update(finished_utc='2026-01-10T02:09:00+00:00')),
             ('wireless-smoke', 'wireless/result.json', 'after the rollback', lambda d: d.update(finished_utc='2026-01-10T04:09:00+00:00')),
             ('wireless-smoke', 'wireless/result.json', 'not a wireless PASS', lambda d: d.update(verdict='FAIL')),
+            ('wired-smoke', 'wired/result.json', 'no finish time', lambda d: d.pop('finished_utc')),
+            ('wired-smoke', 'wired/result.json', 'drive_smoke_short', lambda d: d.update(duration_s=60)),
+            ('wired-smoke', 'wired/result.json', 'drive_smoke_instrumented',
+             lambda d: d.update(instrumentation={'video_pacing': True})),
+            ('wired-smoke', 'wired/result.json', 'drive_smoke_profile', lambda d: d.update(video_profiles='800x480@30:h264')),
+            ('wired-smoke', 'wired/result.json', 'display_exit 1', lambda d: d.update(display_exit=1)),
+            ('wireless-smoke', 'wireless/result.json', 'link_unproven', lambda d: d['link'].update(adb_bound_after=False)),
             ('recovery', 'recovery.json', 'other programs', lambda d: d.update(display_sha256=other)),
             ('recovery', 'recovery.json', 'MISSING_FIELD:finished_utc', lambda d: d.pop('finished_utc')),
             ('recovery', 'recovery.json', 'before the upgrade', lambda d: d.update(finished_utc='2026-01-10T02:01:00+00:00')),
@@ -161,9 +172,9 @@ class ProveTests(unittest.TestCase):
         self.staged = self.root / 'B'
         self.pending = 'ninja: no work to do.'
 
-    def cache(self, gpu: str, build_type: str = 'Release') -> None:
+    def cache(self, gpu: str, build_type: str = 'Release', source: Path = ROOT) -> None:
         (self.build / 'CMakeCache.txt').write_text(
-            f'CMAKE_BUILD_TYPE:STRING={build_type}\nAA_ENABLE_GPU_V4L2:BOOL={gpu}\n')
+            f'CMAKE_HOME_DIRECTORY:INTERNAL={source}\nCMAKE_BUILD_TYPE:STRING={build_type}\nAA_ENABLE_GPU_V4L2:BOOL={gpu}\n')
 
     def package(self, mark: str, version: str) -> Path:
         tree = self.root / mark
@@ -223,6 +234,9 @@ class ProveTests(unittest.TestCase):
         (self.staged / 'usr/bin/aa-wired-receiver').write_bytes(b'\x7fELF not stripped')
         with self.assertRaisesRegex(EvidenceError, 'does not give the files'):
             self.prove()
+        self.cache('ON', source=self.root)
+        with self.assertRaisesRegex(EvidenceError, 'not from this checkout'):
+            self.prove()
         self.cache('ON', 'Debug')
         with self.assertRaisesRegex(EvidenceError, 'not a Release build'):
             self.prove()
@@ -257,6 +271,18 @@ class ProbeTests(unittest.TestCase):
             seen = json.loads(json.dumps(files['upgraded.json']))
             edit(seen)
             self.assertIn(command, '\n'.join(line for line in probe.describe(seen) if 'FIX' in line))
+
+    def test_a_refused_or_retried_rollback_does_not_restart_the_clock(self) -> None:
+        def runs(*names: str) -> list[str]:
+            """Every run leaves a folder; a name ending in + also changed the package."""
+            return [entry for name in names for entry in
+                    ([name[:-1], name[:-1] + '/dpkg-query-after.txt'] if name.endswith('+') else [name, name + '/before.txt'])]
+        deploy, first, second = '20260110T020000Z-3-deploy+', '20260110T040000Z-5-rollback', '20260110T040130Z-6-rollback'
+        self.assertEqual(probe.last_run(runs(deploy, first + '+', second)), first)
+        self.assertEqual(probe.last_run(runs(deploy, first, second + '+')), first)
+        self.assertEqual(probe.last_run(runs(deploy, first + '+', '20260110T040100Z-7-deploy+', second + '+')), second)
+        self.assertEqual(probe.last_run(runs(deploy, '20260110T030000Z-4-deploy', '20260110T030100Z-9-adopt+')), deploy[:-1])
+        self.assertEqual(probe.last_run(runs(first)), '')
 
     def test_projection_is_back_only_after_several_new_pictures(self) -> None:
         def log(*stamps: int) -> str:

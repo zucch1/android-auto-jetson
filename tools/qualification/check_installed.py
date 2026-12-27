@@ -31,6 +31,10 @@ from common import Document, EvidenceError, load, require
 from results import recovery
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / 'tools/wired-qa'))
+import aa_drive_smoke
+import aa_video_setup
+
 SCHEMA = 'aa-installed-qualification/1'
 SOAKS = {'wired': check_wired.check, 'wireless': check_wireless.check}
 UNITS = {probe.HELPER: '/usr/lib/systemd/system/aa-system-helper.service',
@@ -87,6 +91,8 @@ def prove(a: Path, b: Path, build: Path) -> dict:
             f'this checkout must be a clean checkout of {commit}')
     git('merge-base', '--is-ancestor', commit, 'origin/main')
     cache = dict(re.findall(r'^(\w+):\w+=(.*)$', (build / 'CMakeCache.txt').read_text(), re.MULTILINE))
+    source = Path(cache.get('CMAKE_HOME_DIRECTORY', '/nowhere')).resolve()
+    require(source == ROOT, f'the build tree was configured from {source}, not from this checkout')
     require(cache.get('CMAKE_BUILD_TYPE') == 'Release', 'the build tree is not a Release build')
     pending = output('ninja', '-C', build, '-n', 'receiver-deb-binaries')
     require(not re.search('Building|Linking|Generating|Re-running', pending),
@@ -169,6 +175,7 @@ def judge_installed(receipt: dict, step: str, name: str, after: str, *, running:
                 f'{unit} does not run with the packaged unit')
         require(unit == probe.RECEIVER or not service['DropInPaths'], f'{unit} has a drop-in')
         if running or unit == probe.HELPER:
+            require(service['ActiveState'] == 'active', f"{unit} is {service['ActiveState']}, not active")
             require(service['running_sha256'] == package['programs'][executable[1:]],
                     f"{unit} does not run package {name}'s program")
             require(service['logged'], f'{unit} logged nothing')
@@ -192,9 +199,30 @@ def judge_live(receipt: dict, finished: str, seconds: float) -> None:
         require(end < moment(receipt['rolled-back']['deploy']['run']), 'the run ended after the rollback')
 
 
+def smoke_gate(smoke: dict) -> str:
+    """The drive smoke's own soak gate: a full, plain run with proven links. Hashes and dates are judged here.
+
+    It needs the raw result, which names the phone, so its answer goes into the receipt.
+    """
+    binaries = smoke.get('binaries') or {}
+    setup = (smoke.get('video_setup') or {}).get('name')
+    try:
+        finished = datetime.fromisoformat(smoke['finished_utc'])
+    except (KeyError, TypeError, ValueError):
+        return 'the result has no finish time'
+    reason, detail = aa_drive_smoke.check_record(
+        smoke, receiver_sha256=(binaries.get('receiver') or {}).get('sha256'),
+        display_sha256=(binaries.get('display') or {}).get('sha256'), phone_serial=smoke.get('phone_serial'),
+        now=finished, transport_name=smoke.get('transport'),
+        phone_id=smoke.get('phone_id'), ap_channel=smoke.get('ap_channel'), ap_interface=smoke.get('ap_interface'),
+        setup_name=setup if setup in aa_video_setup.SETUPS else aa_video_setup.DEFAULT)
+    return f'{reason}: {detail}' if reason else 'PASS'
+
+
 def judge_smoke(receipt: dict, transport: str) -> None:
     smoke, installed = receipt[transport + '-smoke'], receipt['packages']['B']['programs']
     require(smoke['transport'] == transport and smoke['verdict'] == 'PASS', f'this is not a {transport} PASS')
+    require(smoke['gate'] == 'PASS', smoke['gate'])
     require(smoke['receiver_sha256'] == installed[f'usr/bin/aa-{transport}-receiver']
             and smoke['display_sha256'] == installed['usr/bin/' + DISPLAY], "the smoke ran other programs than package B's")
     presented(smoke['presented_paths'], receipt['packages'])
@@ -304,7 +332,7 @@ def read_session(folder: Path) -> dict:
             receipt[transport + '-smoke'] = {
                 **{key: smoke.get(key) for key in ('transport', 'verdict', 'finished_utc', 'duration_s')},
                 **{role + '_sha256': (binaries.get(role) or {}).get('sha256') for role in ('receiver', 'display')},
-                'presented_paths': (smoke.get('video_setup') or {}).get('presented_paths')}
+                'gate': smoke_gate(smoke), 'presented_paths': (smoke.get('video_setup') or {}).get('presented_paths')}
     return receipt
 
 

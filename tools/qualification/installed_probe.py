@@ -98,14 +98,30 @@ def journald() -> dict[str, str]:
     return {key: values.get(key, '') for key in JOURNALD}
 
 
+def last_run(entries: list[str]) -> str:
+    """The deploy or rollback that put the installed package there, or ''. Its name starts with its UTC start.
+
+    A refused run leaves a folder too, but only a run that changed the package lists the packages afterwards.
+    A rollback that needed several tries began with the first one.
+    """
+    runs = sorted(name for name in entries if name.endswith(('-deploy', '-rollback')))
+    finished = [index for index, name in enumerate(runs) if f'{name}/dpkg-query-after.txt' in entries]
+    if not finished:
+        return ''
+    index = finished[-1]
+    while runs[index].endswith('-rollback') and index and index - 1 not in finished \
+            and runs[index - 1].endswith('-rollback'):
+        index -= 1
+    return runs[index]
+
+
 def deployment() -> dict[str, str]:
-    """What the deploy tool recorded. A run name starts with the UTC time that run started."""
+    """What the deploy tool recorded."""
     current = properties(sudo('cat', f'{DEPLOY_STATE}/current.env'))
     previous = properties(sudo('cat', f'{DEPLOY_STATE}/previous.env'))
-    runs = [name for name in sudo('ls', f'{DEPLOY_STATE}/runs').split()
-            if name.endswith(('-deploy', '-rollback'))]
+    runs = sudo('find', f'{DEPLOY_STATE}/runs', '-mindepth', '1', '-maxdepth', '2', '-printf', r'%P\n')
     return {'version': current.get('VERSION', ''), 'package_sha256': current.get('DEB_SHA256', ''),
-            'rollback_to': previous.get('VERSION', ''), 'run': max(runs, default='')}
+            'rollback_to': previous.get('VERSION', ''), 'run': last_run(runs.splitlines())}
 
 
 def infotainment(root: Path) -> dict[str, str]:
