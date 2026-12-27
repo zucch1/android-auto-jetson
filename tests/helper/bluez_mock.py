@@ -110,8 +110,11 @@ class MockBluez(ProfileSockets):
             return
         for uuid, sender in list(self.profile_senders.items()):
             if sender == name:
+                # BlueZ drops the profile with its owner.
                 del self.profile_senders[uuid]
-                self.closed_while_connecting += self.connecting
+                if uuid in self.profile:
+                    self.profile.remove(uuid)
+                    self.closed_while_connecting += self.connecting
                 self.drop_daemon(uuid == HFP)
 
     def name(self, method: str, args: GLib.Variant) -> None:
