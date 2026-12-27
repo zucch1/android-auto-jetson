@@ -408,9 +408,8 @@ def row5(row, bench):
     show(bench)
     touches = bench.forwarded()
     touch(bench)
-    if touches is not None:
-        with row.judging("input"):
-            wait_for(lambda: bench.forwarded() > touches, 5, "a forwarded touch while visible", Failed)
+    with row.judging("input"):
+        wait_for(lambda: bench.forwarded() > touches, 5, "a forwarded touch while visible", Failed)
     with contextlib.suppress(Blocked):  # the phone may restart its music some seconds after the session
         wait_for(bench.audio, MUSIC, "phone sound")
     session, faults, live = bench.session(), bench.audio_faults(), moving(bench)
@@ -428,11 +427,8 @@ def row5(row, bench):
         row.expect("hidden", decoded == 0, f"{decoded} frames decoded in {QUIET:g} s hidden")
     else:
         row.blocked("hidden", "the phone's picture stood still before hiding; show a moving map or video")
-    if touches is None:
-        row.blocked("input", "the receiver logs no forwarded input on wireless")
-    else:
-        sent = bench.forwarded() - touches
-        row.expect("input", sent == 0, f"{sent} touches forwarded while hidden, visible ones were")
+    sent = bench.forwarded() - touches
+    row.expect("input", sent == 0, f"{sent} touches forwarded while hidden, visible ones were")
     if not sound:
         row.blocked("sound", "no phone sound was playing; start music on the phone first")
     else:
