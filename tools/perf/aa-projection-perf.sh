@@ -106,6 +106,7 @@ MEDIA_TYPE="${AA_MEDIA_TYPE:-}"
 MEDIA_COMPONENT="${AA_MEDIA_COMPONENT:-}"
 GEO_URI="${AA_GEO_URI:-}"
 VIDEO_PACING=0
+FORWARD_GRAPHICS_ENV=0
 VIDEO_SETUP=default
 video_setup_args=()  # what the reporter must find proven; empty for the default setup
 DIAGNOSTIC_TIMING=0
@@ -178,6 +179,7 @@ while (($# > 0)); do
         --geo-uri) require_value "$@"; GEO_URI="$2"; shift 2 ;;
         --allow-unoptimized-build) ALLOW_UNOPTIMIZED=1; shift ;;
         --video-pacing) VIDEO_PACING=1; shift ;;
+        --forward-graphics-env) FORWARD_GRAPHICS_ENV=1; shift ;;
         --video-setup)
             require_value "$@"
             # Use the same allowlist as the collector before interpolating into ssh.
@@ -325,13 +327,15 @@ REMOTE_ENV+=" export DISPLAY=${DISPLAY_TARGET};"
 if [[ -n "$XAUTHORITY_TARGET" ]]; then
     REMOTE_ENV+=" export XAUTHORITY=${XAUTHORITY_TARGET};"
 fi
-# Forward graphics variables (QT_*, QSG_*, __GL*, LIBGL*) so remote stages
-# inherit the same graphics environment as the local drive smoke.
-while IFS= read -r gfx_var; do
-    [[ "$gfx_var" =~ ^(QT_|QSG_|__GL|LIBGL)[A-Za-z0-9_]*$ ]] || continue
-    printf -v gfx_val '%q' "${!gfx_var}"
-    REMOTE_ENV+=" export ${gfx_var}=${gfx_val};"
-done < <(compgen -e)
+# Forward graphics variables (QT_*, QSG_*, __GL*, LIBGL*) only when explicitly
+# requested (e.g. by aa_live_matrix.py, which records them with the run).
+if ((FORWARD_GRAPHICS_ENV)); then
+    while IFS= read -r gfx_var; do
+        [[ "$gfx_var" =~ ^(QT_|QSG_|__GL|LIBGL)[A-Za-z0-9_]*$ ]] || continue
+        printf -v gfx_val '%q' "${!gfx_var}"
+        REMOTE_ENV+=" export ${gfx_var}=${gfx_val};"
+    done < <(compgen -e)
+fi
 
 remote() { timeout 30 ssh "${SSH_OPTS[@]}" "$HOST" "${REMOTE_ENV} $*"; }
 

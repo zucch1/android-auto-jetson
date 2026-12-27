@@ -32,9 +32,11 @@ DEFAULT_QUIET_SECONDS = 30.0
 IDLE = 30
 CELL_OVERHEAD_S = 180
 CLEANUP_TIMEOUT_S = STOP_GRACE_S + 30.0
-WAIT_READY_LIMIT_S = 1800.0
+WAIT_READY_LIMIT_S = 7200.0
+MIN_PRESENTED_SHARE = 0.95
 MAX_NOT_PRESENTED_PCT = matrix.NOT_PRESENTED_PCT
 MAX_LATE_FRAME_PCT = 1.5
+USB_DEVICES = Path("/sys/bus/usb/devices")
 NS = 10**9
 CELLS = [matrix.Cell(f"{row}-{path}{tail}", row[:-2], int(row[-2:]), path)
          for row in setups.LIVE_PROFILES
@@ -66,6 +68,14 @@ def _screen_blanking_enabled(xset_output: str) -> bool:
     return bool(match and int(match[1]) > 0)
 
 
+def _tool_version(package: str, fallback_cmd: tuple[str, ...]) -> str | None:
+    dpkg = matrix._output("dpkg-query", "-W", "-f=${Version}", package)
+    if dpkg:
+        return dpkg
+    out = matrix._output(*fallback_cmd)
+    return out.splitlines()[0].strip() if out else None
+
+
 def conditions(args):
     terms = matrix.conditions(args, PROGRAMS)
     x_env = {**os.environ, **_display_env_vars(args.display_env)}
@@ -74,6 +84,8 @@ def conditions(args):
     terms["screen"] = [line.strip() for line in xrandr.splitlines() if " connected" in line or "*" in line]
     terms["dpms"] = next((line.strip() for line in xset.splitlines() if "DPMS is" in line), None)
     terms["screen_blanking"] = _screen_blanking_enabled(xset)
+    terms["gstreamer"] = _tool_version("gstreamer1.0-tools", ("gst-launch-1.0", "--version"))
+    terms["pipewire"] = _tool_version("pipewire", ("pipewire", "--version"))
     # Keep phone and media identifiers out of the shareable report.
     terms.update(warmup_s=DRIVE_SECONDS, workload=hashlib.sha256(json.dumps(
         [args.phone_serial, args.port, args.media_uri, args.media_component, args.media_type,
@@ -85,23 +97,36 @@ def _sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
-def _service_definitions() -> list[dict[str, str]]:
-    services = []
-    systemd_dir = matrix.ROOT / "packaging/systemd"
-    for path in sorted(systemd_dir.glob("*.service")):
-        services.append({"name": path.name, "digest": _sha256_bytes(path.read_bytes())})
-    if not services:
+def _source_digest(terms: dict) -> str:
+    hasher = hashlib.sha256()
+    hasher.update(str(terms.get("commit") or "").encode())
+    hasher.update(b"\0")
+    try:
+        diff = subprocess.run(["git", "-C", str(matrix.ROOT), "diff", "HEAD"],
+                              capture_output=True, timeout=15, check=False)
+        if diff.returncode == 0:
+            hasher.update(diff.stdout)
+        else:
+            hasher.update(str(bool(terms.get("tree_modified"))).encode())
+    except (OSError, subprocess.SubprocessError):
+        hasher.update(str(bool(terms.get("tree_modified"))).encode())
+    return hasher.hexdigest()
+
+
+def _launched_definitions(terms: dict) -> list[dict[str, str]]:
+    """Record the actual binaries the harness launches directly (no systemd units)."""
+    binaries = terms.get("binaries") or {}
+    defs = [{"name": name, "digest": digest} for name, digest in sorted(binaries.items()) if digest]
+    if not defs:
         launcher = matrix.ROOT / "tools/perf/aa-projection-perf.sh"
-        services.append({"name": launcher.name, "digest": _sha256_bytes(launcher.read_bytes())})
-    return services
+        defs.append({"name": launcher.name, "digest": _sha256_bytes(launcher.read_bytes())})
+    return defs
 
 
 def provenance(terms: dict, cell: matrix.Cell) -> dict:
     """Build a live provenance document accepted by aa_perf_report.py."""
     setup = setups.SETUPS[f"{cell.row}-{cell.path}"]
-    source_digest = _sha256_bytes(json.dumps(
-        {"commit": terms.get("commit"), "tree_modified": terms.get("tree_modified")},
-        sort_keys=True).encode())
+    source_digest = _source_digest(terms)
     build_artifact_digest = _sha256_bytes(json.dumps(terms.get("binaries") or {}, sort_keys=True).encode())
     configuration_digest = _sha256_bytes(json.dumps({
         "cell": cell.name, "setup": setup.name, "receiver_flags": setup.receiver_flags,
@@ -116,6 +141,10 @@ def provenance(terms: dict, cell: matrix.Cell) -> dict:
     }
     if terms.get("qt"):
         deps["qt6"] = str(terms["qt"])
+    if terms.get("gstreamer"):
+        deps["gstreamer"] = str(terms["gstreamer"])
+    if terms.get("pipewire"):
+        deps["pipewire"] = str(terms["pipewire"])
     if hardware.get("kernel_release"):
         deps["kernel"] = str(hardware["kernel_release"])
     if terms.get("commit"):
@@ -124,7 +153,7 @@ def provenance(terms: dict, cell: matrix.Cell) -> dict:
         "source_digest": source_digest,
         "build_artifact_digest": build_artifact_digest,
         "configuration_digest": configuration_digest,
-        "service_definitions": _service_definitions(),
+        "service_definitions": _launched_definitions(terms),
         "dependency_versions": deps,
         "target_hardware_state": dict(hardware),
         "package_digest": None,
@@ -133,21 +162,34 @@ def provenance(terms: dict, cell: matrix.Cell) -> dict:
 
 
 def check_ssh(host: str) -> None:
+    """Verify SSH reachability plus HU_KEY_PATH and PULSE_SINK without printing secrets."""
+    probe = (
+        'if [ -z "${HU_KEY_PATH:-}" ] || [ ! -r "${HU_KEY_PATH}" ]; then '
+        'echo "HU_KEY_PATH unset or unreadable in remote ssh session" >&2; exit 11; fi; '
+        'if [ -z "${PULSE_SINK:-}" ]; then '
+        'echo "PULSE_SINK unset in remote ssh session (audio would route to desktop output)" >&2; exit 12; fi'
+    )
     try:
         done = subprocess.run(
-            ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", host, "true"],
+            ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", host, probe],
             capture_output=True, text=True, timeout=15, check=False)
     except (OSError, subprocess.SubprocessError) as error:
         raise ValueError(f"ssh to {host} failed: {error}") from None
     if done.returncode != 0:
         detail = (done.stderr or done.stdout or f"exit {done.returncode}").strip()
-        raise ValueError(f"ssh to {host} failed: {detail}")
+        raise ValueError(f"ssh preflight on {host} failed: {detail}")
+
+
+def check_usb_port(port: str, usb_root: Path = USB_DEVICES) -> None:
+    if not (usb_root / port).is_dir():
+        raise ValueError(f"USB port {port} not found under {usb_root}; pass --port (e.g. 1-2.3)")
 
 
 def frames(logs, cell, begin, end):
     """Follow each ingress frame to its final disposition, including the drain."""
-    source = {e["frame"] for e in matrix.records(logs / "receiver.log")
-              if e.get("event") == "video_ingress" and begin <= e["observed_ns"] < end}
+    source_times = {e["frame"]: e["observed_ns"] for e in matrix.records(logs / "receiver.log")
+                    if e.get("event") == "video_ingress" and begin <= e["observed_ns"] < end}
+    source = set(source_times)
     received, decoded, presented, fences = set(), {}, {}, {}
     for e in matrix.records(logs / "display.log"):
         key = e.get("frame")
@@ -169,6 +211,11 @@ def frames(logs, cell, begin, end):
     pictures = list(presented.values())
     times = sorted(e["completed_ns"] for e in pictures)
     buckets = Counter((t - begin) // (60 * NS) for t in times)
+    arrived_buckets = Counter((t - begin) // (60 * NS) for t in source_times.values())
+    presented_by_arrival = Counter((source_times[e["frame"]] - begin) // (60 * NS) for e in pictures)
+    window_shares = [presented_by_arrival[i] / arrived_buckets[i]
+                     for i in range(SECONDS // 60) if arrived_buckets[i] > 0]
+    presented_share_min = min(window_shares) if window_shares else 0.0
     raster = cell.path in matrix.RASTER
     ends = {"paint_end" if raster else "frame_swapped":
             matrix.spread([e["completed_ns"] - e["scheduled_ns"] for e in pictures])}
@@ -181,9 +228,8 @@ def frames(logs, cell, begin, end):
     gap_limit = max_gap_ms(cell)
     if longest_gap > gap_limit:
         flags.append(f"longest_gap_ms={longest_gap:.1f} > {gap_limit:.1f}")
-    fps_limit = matrix.FPS_SHARE * cell.fps
-    if fps_min < fps_limit:
-        flags.append(f"presented_fps_60s_min={fps_min:.2f} < {fps_limit:.2f}")
+    if presented_share_min < MIN_PRESENTED_SHARE:
+        flags.append(f"presented_share_60s_min={presented_share_min * 100:.1f}% < {MIN_PRESENTED_SHARE * 100:.1f}%")
     result = {
         "frames": {"received": len(source), "ipc_received": len(received), "decoded": len(decoded),
                    "presented": len(pictures), "not_presented_pct": not_presented_pct,
@@ -194,6 +240,7 @@ def frames(logs, cell, begin, end):
         "source_fps": len(source) * NS / (end - begin),
         "longest_gap_ms": longest_gap,
         "presented_fps_60s_min": fps_min,
+        "presented_share_60s_min": presented_share_min,
         "decode_ms": matrix.spread(list(decoded.values())), "schedule_to_present_ms": ends,
         "flags": flags}
     if not raster:
@@ -301,7 +348,7 @@ def launch(command, directory, stop, observe):
     return process.returncode, killed
 
 
-def commands(args, cell, directory, provenance_path: Path | None = None):
+def commands(args, cell, directory, provenance_path: Path | None = None, drive_dir: Path | None = None):
     common = ["--video-setup", f"{cell.row}-{cell.path}", "--port", args.port,
               "--build-dir", str(args.build_dir), "--display", str(args.build_dir / PROGRAMS[0]),
               "--receiver", str(args.build_dir / PROGRAMS[1]), "--store", args.store,
@@ -312,16 +359,17 @@ def commands(args, cell, directory, provenance_path: Path | None = None):
     if getattr(args, "geo_uri", None):
         common += ["--geo-uri", args.geo_uri]
     tools = matrix.ROOT / "tools"
+    drive_out = drive_dir or (directory / "drive")
     # aa_drive_smoke.py check rejects an instrumented drive smoke (drive_smoke_instrumented),
     # so --video-pacing belongs only on the 1800 s comparison stage.
     drive = [sys.executable, "-B", str(tools / "wired-qa/aa_drive_smoke.py"), "run",
-             "--serial", args.phone_serial, "--out", str(directory / "drive"), *common]
+             "--serial", args.phone_serial, "--out", str(drive_out), *common]
     prov = provenance_path or (directory / "provenance.json")
     quiet_s = getattr(args, "quiet_seconds", DEFAULT_QUIET_SECONDS)
     soak = [sys.executable, "-B", str(tools / "perf/aa_soak_chain.py"), "--comparison-only",
-            "--phone-serial", args.phone_serial, "--drive-smoke", str(directory / "drive/result.json"),
+            "--phone-serial", args.phone_serial, "--drive-smoke", str(drive_out / "result.json"),
             "--host", getattr(args, "host", "localhost"), "--provenance", str(prov),
-            "--quiet-seconds", str(quiet_s),
+            "--quiet-seconds", str(quiet_s), "--forward-graphics-env",
             "--out", str(directory / "soak"), *common, "--video-pacing"]
     return drive, soak
 
@@ -331,50 +379,70 @@ def disturbed(reason):
 
 
 def _pacing_flags(pacing: object) -> list[str]:
-    if not isinstance(pacing, dict) or not pacing.get("available"):
-        return []
+    """Inspect real aa_video_pacing.summarize_files() fields (available, complete, late, presented)."""
+    if not isinstance(pacing, dict):
+        return ["pacing_missing"]
     flags = []
-    if pacing.get("complete") is False:
-        flags.append("pacing_incomplete")
-    late = pacing.get("late_frames")
-    presented = pacing.get("presented_frames") or pacing.get("frames")
+    if pacing.get("available") is not True or pacing.get("complete") is False:
+        flags.append(f"pacing_incomplete:{pacing.get('reason') or 'incomplete'}")
+    late = pacing.get("late")
+    presented = pacing.get("presented")
     if isinstance(late, int) and isinstance(presented, int) and presented > 0:
         pct = 100.0 * late / presented
         if pct > MAX_LATE_FRAME_PCT:
-            flags.append(f"late_frames={pct:.2f}% > {MAX_LATE_FRAME_PCT}%")
+            flags.append(f"late_frames={pct:.2f}% ({late}/{presented}) > {MAX_LATE_FRAME_PCT}%")
     return flags
+
+
+def _run_drive(args, cell, directory, drive_dir: Path, prov_path: Path, stop):
+    drive, soak = commands(args, cell, directory, prov_path, drive_dir)
+    interference = []
+    code, killed = launch(drive, directory, stop, lambda: interference.extend(builds()))
+    if killed:
+        return None, soak, disturbed("drive killed after cleanup timeout")
+    smoke_path = drive_dir / "result.json"
+    smoke = json.loads(smoke_path.read_text()) if smoke_path.exists() else {}
+    if smoke.get("cleanup_failures"):
+        return None, soak, disturbed("phone cleanup failed")
+    if stop or interference:
+        return None, soak, disturbed("drive interrupted or concurrent build")
+    if not smoke_path.exists():
+        return None, soak, disturbed(f"drive exited {code} without result.json")
+    setup_name = f"{cell.row}-{cell.path}"
+    if code == 0 and smoke.get("verdict") == "PASS":
+        return smoke, soak, None
+    failed = [c for c in smoke.get("criteria", []) if c.get("passed") is False]
+    why = smoke.get("blocked_on") or smoke.get("failure") or json.dumps(failed)
+    verdict = smoke.get("verdict")
+    smoke_gap = setups.gap(smoke.get("video_setup"), setup_name)
+    display_exit = smoke.get("display_exit")
+    display_exited_nonzero = isinstance(display_exit, int) and display_exit != 0
+    setup_rec = setups.normalized(smoke.get("video_setup"))
+    profile_proven = (setup_rec["name"] == setup_name
+                      and setup_rec["negotiated_profiles"] == [setups.SETUPS[setup_name].profile])
+    if (verdict, code) == ("FAIL", 1):
+        if smoke_gap is None or (profile_proven and display_exited_nonzero and not setup_rec["presented_paths"]):
+            return smoke, soak, matrix.outcome("FAIL", [f"drive FAIL: {why}. No 1800 s stage"], True)
+        return smoke, soak, matrix.outcome("BLOCKED", [f"drive FAIL (unproven setup {smoke_gap}): {why}. No 1800 s stage"], False)
+    if verdict == "BLOCKED" and code == 3:
+        return smoke, soak, matrix.outcome("BLOCKED", [f"drive BLOCKED: {why}. No 1800 s stage"], False)
+    return smoke, soak, disturbed(f"drive exit status ({code}) and verdict ({verdict}) disagree: {why}")
 
 
 def measure(args, cell, directory, stop, terms=None):
     prov_path = directory / "provenance.json"
     if terms is not None:
         matrix.write_json(prov_path, provenance(terms, cell))
-    drive, soak = commands(args, cell, directory, prov_path)
-    interference = []
-    code, killed = launch(drive, directory, stop, lambda: interference.extend(builds()))
-    if killed:
-        return disturbed("drive killed after cleanup timeout")
-    smoke_path = directory / "drive/result.json"
-    smoke = json.loads(smoke_path.read_text()) if smoke_path.exists() else {}
-    if smoke.get("cleanup_failures"):
-        return disturbed("phone cleanup failed")
-    if stop or interference:
-        return disturbed("drive interrupted or concurrent build")
-    if not smoke_path.exists():
-        return disturbed(f"drive exited {code} without result.json")
-    setup_name = f"{cell.row}-{cell.path}"
-    if code or smoke.get("verdict") != "PASS":
-        failed = [c for c in smoke.get("criteria", []) if c.get("passed") is False]
-        why = smoke.get("blocked_on") or smoke.get("failure") or json.dumps(failed)
-        verdict = smoke.get("verdict")
-        smoke_gap = setups.gap(smoke.get("video_setup"), setup_name)
-        if (verdict, code) == ("FAIL", 1):
-            if smoke_gap is None:
-                return matrix.outcome("FAIL", [f"drive FAIL: {why}. No 1800 s stage"], True)
-            return matrix.outcome("BLOCKED", [f"drive FAIL (unproven setup {smoke_gap}): {why}. No 1800 s stage"], False)
-        if verdict == "BLOCKED" and code == 3:
-            return matrix.outcome("BLOCKED", [f"drive BLOCKED: {why}. No 1800 s stage"], False)
-        return disturbed(f"drive exit status ({code}) and verdict ({verdict}) disagree: {why}")
+    _, soak, drive_outcome = _run_drive(args, cell, directory, directory / "drive", prov_path, stop)
+    # Real opening drives occasionally fail once (e.g. waiting_idr_max) and pass on immediate retry.
+    if (drive_outcome is not None and matrix.is_opening(cell) and not stop
+            and not any(k in r for r in drive_outcome["reasons"] for k in ("cleanup", "killed", "interrupted", "concurrent build"))):
+        first_reasons = list(drive_outcome["reasons"])
+        _, soak, drive_outcome = _run_drive(args, cell, directory, directory / "drive-retry", prov_path, stop)
+        if drive_outcome is not None:
+            drive_outcome["reasons"] = [f"first drive attempt: {'; '.join(first_reasons)}", *drive_outcome["reasons"]]
+    if drive_outcome is not None:
+        return drive_outcome
     samples = []
 
     def observe():
@@ -407,7 +475,9 @@ def measure(args, cell, directory, stop, terms=None):
         return disturbed("launcher and result disagree")
     reasons = [f"{v['metric']}={v['value']} ({v.get('detail', '')})" for v in report["violations"]]
     result = matrix.outcome(verdict, reasons, gates=report["metrics"], crashes=report["crashes"],
-                            pacing=report.get("video_pacing"))
+                            pacing=report.get("video_pacing"),
+                            graphics_env=dict((terms or {}).get("graphics_env") or {}))
+    setup_name = f"{cell.row}-{cell.path}"
     gap = setups.gap(report.get("video_setup"), setup_name)
     display_failed = (status.get("display_survived") is False
                       or (isinstance(status.get("display_exit_code"), int)
@@ -428,6 +498,8 @@ def measure(args, cell, directory, stop, terms=None):
         if flags:
             result["flags"] = flags
             result["reasons"].extend(f"flag: {flag}" for flag in flags)
+        if cell.path == "gpu_zero_copy" and any(f.startswith("zero_copy_violation") for f in flags):
+            result["outcome"] = "FAIL"
         result["metrics"] = metrics
     except (OSError, KeyError, ValueError, TypeError) as error:
         result["final"] = False
@@ -453,6 +525,7 @@ def report(out, terms, results):
             not_comparable.append(row)
     if not_comparable:
         summary["not_comparable_rows"] = not_comparable
+    summary["graphics_env"] = dict(terms.get("graphics_env") or {})
     summary["schema"] = SCHEMA
     matrix.write_json(out / "summary.json", summary)
     lines = [matrix.table(CELLS, results, terms, summary),
@@ -479,10 +552,15 @@ def report(out, terms, results):
         lines += ["", "## Comparability", ""]
         for row in not_comparable:
             lines.append(f"- **{row}: not comparable** (opening `{row}-software` baseline has no 1800 s metrics).")
-    lines += ["", "Display suites, cold start, stale burst replay and 7200 s qualification are separate.",
+    gfx = terms.get("graphics_env") or {}
+    gfx_text = ", ".join(f"{k}={v}" for k, v in sorted(gfx.items())) if gfx else "none"
+    lines += ["", f"Forwarded graphics env: {gfx_text}.",
+              "Display suites, cold start, stale burst replay and 7200 s qualification are separate.",
               "Power is measured at VDD_IN. The 7.5 W target remains unchanged.",
-              f"Comparison flags: not_presented > {MAX_NOT_PRESENTED_PCT}%, late_frames > {MAX_LATE_FRAME_PCT}%, "
-              "longest gap > max(250 ms, 5 frame periods), zero-copy copies/uploads > 0, missing fences.",
+              f"Comparison flags: presented < {MIN_PRESENTED_SHARE * 100:.0f}% of arrived frames per 60 s window, "
+              f"not_presented > {MAX_NOT_PRESENTED_PCT}%, late_frames > {MAX_LATE_FRAME_PCT}%, "
+              "longest gap > max(250 ms, 5 frame periods), missing fences, pacing incomplete; "
+              "zero-copy copies/uploads > 0 is FAIL.",
               "Raster copy counters are unavailable. Frame counts follow unique receiver ingress through drain."]
     (out / "table.md").write_text("\n".join(lines) + "\n")
     return summary
@@ -513,10 +591,11 @@ def run(args, stop):
             if saved["schema"] != SCHEMA or saved["cell"] != cell.name:
                 raise ValueError("invalid cell result")
             results[cell.name] = saved
-    ssh_checked = False
+    preflight_checked = False
     deadline = (time.monotonic() + args.time_limit_minutes * 60.0
                 if getattr(args, "time_limit_minutes", None) is not None else None)
     budget_s = cell_budget_seconds(args)
+    max_wait_s = getattr(args, "max_wait", WAIT_READY_LIMIT_S)
     selected_row = getattr(args, "row", None)
     for cell in CELLS:
         if stop or cell.path == "gpu_blit":
@@ -527,8 +606,11 @@ def run(args, stop):
             continue
         if not args.cell and results.get(cell.name, {}).get("final") and not matrix.out_of_order(cell, RUNNABLE, results):
             continue
-        if not args.cell and not matrix.is_opening(cell) and not results.get(cell.row + "-software", {}).get("final"):
-            continue
+        if not args.cell and not matrix.is_opening(cell):
+            opening = results.get(cell.row + "-software", {})
+            if not opening.get("final") or not opening.get("metrics"):
+                print(f"{cell.name} skipped: opening {cell.row}-software has no 1800 s metrics", flush=True)
+                continue
         if not args.cell and cell.name.endswith("-again"):
             peers = [p for p in RUNNABLE if p.row == cell.row and p.name != cell.name]
             missing_peers = [p.name for p in peers if not results.get(p.name, {}).get("final")]
@@ -540,14 +622,24 @@ def run(args, stop):
             if remaining < budget_s:
                 print(f"{cell.name} deferred: {remaining / 60:.1f} min left < {budget_s / 60:.1f} min needed", flush=True)
                 break
-        if not ssh_checked:
+        if not preflight_checked:
+            check_usb_port(args.port)
             check_ssh(getattr(args, "host", "localhost"))
-            ssh_checked = True
+            preflight_checked = True
         if terms != conditions(args):
             raise ValueError("conditions changed during run")
-        ready_reasons = matrix.wait_ready(budget_s, WAIT_READY_LIMIT_S, stop)
+        wait_cap = max_wait_s
+        if deadline is not None:
+            wait_cap = max(0.0, min(wait_cap, deadline - time.monotonic() - budget_s))
+        ready_reasons = matrix.wait_ready(budget_s, wait_cap, stop)
         if stop:
             break
+        if deadline is not None:
+            remaining = deadline - time.monotonic()
+            if remaining < budget_s:
+                print(f"{cell.name} deferred after wait: {remaining / 60:.1f} min left < {budget_s / 60:.1f} min needed",
+                      flush=True)
+                break
         if ready_reasons:
             path = out / "cells" / (cell.name + ".json")
             record = dict(disturbed("preflight: " + "; ".join(ready_reasons)),
@@ -608,6 +700,8 @@ def main(argv):
     parser.add_argument("--display-env", required=True)
     parser.add_argument("--quiet-seconds", type=float, default=DEFAULT_QUIET_SECONDS,
                         help="pre-soak quiet wait forwarded to aa_soak_chain.py (default: 30)")
+    parser.add_argument("--max-wait", type=float, default=WAIT_READY_LIMIT_S,
+                        help="seconds to wait for apt timers / package maintenance before a cell (default: 7200)")
     parser.add_argument("--row", choices=list(setups.LIVE_PROFILES), help="run only this row's cells")
     parser.add_argument("--cell", choices=[c.name for c in RUNNABLE], help="rerun just this cell")
     parser.add_argument("--time-limit-minutes", type=float,

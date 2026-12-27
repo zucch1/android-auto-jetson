@@ -250,10 +250,20 @@ total):
 
 ```sh
 python3 -B tools/perf/aa_live_matrix.py --out "$OUT" --build-dir "$BUILD_DIR" \
-    --phone-serial "$SERIAL" --media-uri "$MEDIA" --media-component "$PKG/$ACT" \
-    --display-env ":0" --row 720p30 --time-limit-minutes 240
+    --phone-serial "$SERIAL" --port 1-2.3 --media-uri "$MEDIA" \
+    --media-component "$PKG/$ACT" --display-env ":0" --row 720p30 \
+    --time-limit-minutes 240
 # Repeat with --row 1080p30, then --row 1080p60 (same --out resumes cleanly).
 ```
+
+Before the first cell, `aa_live_matrix.py` verifies `--port` under
+`/sys/bus/usb/devices` and checks the `--host` (default `localhost`) SSH
+session. Because `aa-projection-perf.sh` launches the 1800 s stage over batch
+SSH without forwarding `HU_KEY_PATH` or `PULSE_SINK`, earlier on-Jetson soaks
+used a local SSH adapter (e.g. a `~/.ssh/config` `Host localhost` / `SendEnv`
+or remote shell/environment setup on the target) so non-interactive SSH
+sessions see both a readable `HU_KEY_PATH` and the intended `PULSE_SINK`
+(instead of routing audio to the desktop output).
 
 Use `--cell NAME` to rerun a single disturbed cell; the closing
 `*-software-again` baseline is held until the row's other runnable cells are

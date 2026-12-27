@@ -315,6 +315,8 @@ def stage_command(args: argparse.Namespace, seconds: int) -> list[str]:
         command += ["--video-setup", setup]
     if getattr(args, "video_pacing", False):
         command.append("--video-pacing")
+    if getattr(args, "forward_graphics_env", False):
+        command.append("--forward-graphics-env")
     return command
 
 
@@ -530,6 +532,8 @@ def main(argv: list[str]) -> int:
                         help="refuse a stage if an apt timer elapses within its duration plus this")
     parser.add_argument("--video-pacing", action="store_true",
                         help="opt-in: forward --video-pacing to each stage (off by default)")
+    parser.add_argument("--forward-graphics-env", action="store_true",
+                        help="opt-in: forward QT_*/QSG_*/__GL*/LIBGL* to remote stages (off by default)")
     parser.add_argument("--video-setup", choices=video_setup.SETUPS, default=video_setup.DEFAULT,
                         help="named video setup of every stage; the drive smoke must be of the same one")
     parser.add_argument("--launcher", type=Path, default=LAUNCHER, help=argparse.SUPPRESS)
