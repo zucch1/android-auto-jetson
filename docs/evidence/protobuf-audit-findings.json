@@ -524,12 +524,12 @@
     "citations": [
      {
       "contains": "case protocol::ControlMessageId::service_discovery_request: {",
-      "lines": "766",
+      "lines": "770",
       "path": "src/app/WiredSession.cpp"
      },
      {
       "contains": "if (auto sent = announce_services(); !sent) {",
-      "lines": "773",
+      "lines": "777",
       "path": "src/app/WiredSession.cpp"
      }
     ],
@@ -996,7 +996,7 @@
      "evidence": [
       {
        "contains": "if (auto sent = announce_services(); !sent) {",
-       "lines": "773",
+       "lines": "777",
        "path": "src/app/WiredSession.cpp"
       }
      ],
@@ -1015,7 +1015,7 @@
     "citations": [
      {
       "contains": "case protocol::ControlMessageId::service_discovery_request: {",
-      "lines": "766",
+      "lines": "770",
       "path": "src/app/WiredSession.cpp"
      }
     ],
@@ -1654,7 +1654,7 @@
      "evidence": [
       {
        "contains": "protocol::encode_input_report(outgoing, static_cast<std::uint64_t>(deps_.clock.now().count));",
-       "lines": "1096",
+       "lines": "1100",
        "path": "src/app/WiredSession.cpp"
       }
      ],
@@ -1684,7 +1684,7 @@
     "citations": [
      {
       "contains": "protocol::encode_input_report(outgoing, static_cast<std::uint64_t>(deps_.clock.now().count));",
-      "lines": "1096",
+      "lines": "1100",
       "path": "src/app/WiredSession.cpp"
      },
      {
