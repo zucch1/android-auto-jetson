@@ -1025,7 +1025,9 @@ int display_main(int argc, char** argv) {
         contract_phones_list = false;
         contract_pairing_outcomes = false;
         contract_projection_mode = false;
-        if (const auto caps = client->get_capabilities(); caps.has_value()) {
+        // A screen beside another consumer uses none of the consumer-only calls:
+        // the receiver refuses each one and reports access_denied.
+        if (const auto caps = client->get_capabilities(); caps.has_value() && !config.screen_only) {
             const auto has_cap = [&caps](const char* key) {
                 const auto it = caps.value().find(key);
                 return it != caps.value().end() && it->second == "true";

@@ -418,7 +418,12 @@ int run_managed(const Options& options, trust::ApprovedPhoneStore& store, helper
     policy.apply = &live_apply;
     ManagedWifi wifi{helper};
     ManagedBluetooth bluetooth{helper};
+#ifdef AA_MANAGED_QA
+    // Nothing polls the helper in a USB run, so a revoke must not wait for its proof.
+    ManagedResourceHooks resource_hooks{qa::radio ? &wifi : nullptr, qa::radio ? &bluetooth : nullptr};
+#else
     ManagedResourceHooks resource_hooks{&wifi, &bluetooth};
+#endif
     // Managed wired approval (#455): in managed mode the directory also holds
     // the wired candidate the enrolment probe refused. It shares `phones` (and
     // with it the store binding); standalone keeps `phones` alone.

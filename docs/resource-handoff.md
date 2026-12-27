@@ -504,10 +504,13 @@ They have no install rule, a package build refuses the option, and the shipped p
 They run only while their launcher holds the exclusive lock on `/etc/android-auto-receiver`. Every installed program
 holds that lock shared, so the two never run together, and `mode.conf` is not changed. The bench receiver differs from
 a row 10 receiver in two ways: it opens the media listeners at startup, because managed mode has no call that does so
-yet, and it reports its own screen and audio baselines clean, plus the radio ones in a USB run, which has no radio.
+yet, and it reports its own screen and audio baselines clean, plus the radio ones in a USB run, which has no radio. There a
+`wifi` or `bluetooth` grant touches nothing and its release needs no proof.
 
 **Reference tools.** Standalone, the default, keeps every tool and runbook as it is. In managed mode the reference
-display runs only together with the test grantor, as `aa-qa-display`, which attaches only its screen. `aa-wired-enrol` is for standalone `aa-wired-receiver --wired-enrolment`
+display runs only together with the test grantor, as `aa-qa-display`, which attaches only its screen and makes no
+consumer-only call. So it cannot ask for a keyframe when a picture breaks mid-session, as only the consumer may call
+`RequestIdrRecovery`. The receiver still asks at every screen open, and the grantor has an `idr` command. `aa-wired-enrol` is for standalone `aa-wired-receiver --wired-enrolment`
 only: in managed mode the receiver opens the wired request itself (#455), and `RequestAddPhone` is refused. The qualification checks get
 managed-mode inputs in row 8.
 

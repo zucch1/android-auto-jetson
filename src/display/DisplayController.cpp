@@ -137,6 +137,8 @@ struct DisplayController::Impl final {
                 emit_diagnostic(ipc::idr_wait_started_json("consumer", reason));
             }
             idr_recovery.begin_wait(current_time);
+            // Beside another consumer only that consumer may ask the receiver.
+            if (config.screen_only) return;
             if (idr_recovery.try_request(current_time, state == DisplayState::projecting)) {
                 const auto requested = control.request_idr_recovery();
                 if (!requested.has_value()) {
@@ -470,6 +472,7 @@ core::Result<void> DisplayController::reopen_at_next_idr() {
         impl_->observe_idr_recovery();
         return {};
     }
+    if (impl_->config.screen_only) return {};
     return impl_->control.request_idr_recovery();
 }
 

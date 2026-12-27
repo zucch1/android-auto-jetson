@@ -105,6 +105,7 @@ constexpr const char* kUsage =
     "    video-support <path> <cause|->\n"
     "    report-path <projection> <path|-> <cause|->\n"
     "    apply | apply-status\n"
+    "    idr (ask the phone for a keyframe)\n"
     "    send-input-token (to the screen process, needs --input-token-fd)\n"
     "    quit\n";
 
@@ -252,6 +253,10 @@ int main(int argc, char** argv) {
             const auto outcome = client.apply_settings_now();
             if (!outcome) print_error(cmd, outcome.error());
             else std::cout << "ok apply outcome=" << outcome.value() << std::endl;
+            continue;
+        }
+        if (tokens.size() == 1 && cmd == "idr") {
+            answer(client.request_idr_recovery());
             continue;
         }
         if (tokens.size() == 2 && cmd == "video-path") {
@@ -507,7 +512,9 @@ int main(int argc, char** argv) {
                           << " state=" << sig.value().resource_state
                           << " reason=" << sig.value().reason << '\n' << std::flush;
             } else {
-                std::cout << "ok signal member=" << sig.value().member << '\n' << std::flush;
+                std::cout << "ok signal member=" << sig.value().member;
+                if (sig.value().member == "DiagnosticEvent") std::cout << " name=" << sig.value().event;
+                std::cout << '\n' << std::flush;
             }
             continue;
         }

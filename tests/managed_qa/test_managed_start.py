@@ -7,6 +7,7 @@ private bus, with an empty phone store and private sockets.
 """
 import contextlib
 import fcntl
+import json
 import os
 from pathlib import Path
 import shutil
@@ -225,13 +226,17 @@ class ManagedRun(unittest.TestCase):
                         PIPEWIRE_REMOTE="/nonexistent", HU_KEY_PATH=str(self.dir / "hu.pem"))
         self.video, self.input = self.dir / "v", self.dir / "i"
 
-    def receiver(self):
+    def receiver(self, approved=None):
         key, cert = self.dir / "key", self.dir / "cert"
         run("openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", key, "-out", cert,
             "-days", "2", "-subj", "/CN=test").check_returncode()
         (self.dir / "hu.pem").write_text(cert.read_text() + key.read_text())
         (self.dir / "hu.pem").chmod(0o600)
         (self.dir / "store").mkdir(mode=0o700)
+        if approved:
+            (self.dir / "store/approved-phones.json").write_text(json.dumps(
+                {"schema_version": 2, "next_phone_id": 2, "phones": [{"phone_id": 1, "identity": approved}]}))
+            (self.dir / "store/approved-phones.json").chmod(0o600)
         # Without a worker beside it the receiver never opens a USB device. With
         # one, the approval probe (#455) could switch a phone plugged into this
         # host to accessory mode.
@@ -259,8 +264,43 @@ class ManagedRun(unittest.TestCase):
         self.assertIn("err start", grantor.send("start wireless 1"))  # no radio in a USB run
         self.assertIn("outcome=released", grantor.send("release-all 1000 sleep"))
         self.assertIn("err grant", grantor.send("grant screen"))
+
+        # A USB run has no radio, so those grants wait for no helper's proof.
+        self.assertIn("ok resume", grantor.send("resume"))
+        for resource in ("wifi", "bluetooth"):
+            self.assertIn("grant=1", grantor.send(f"grant {resource}"))
+        self.assertIn("state=released", grantor.send("revoke wifi 1 1000 user"))
+        self.assertIn("outcome=released", grantor.send("release-all 1000 sleep"))
+        self.assertIn("ok resume", grantor.send("resume"))
+        self.assertIn("ok grant", grantor.send("grant wifi"))
         receiver.process.send_signal(signal.SIGTERM)
         self.assertEqual(receiver.process.wait(10), 0)
+
+    def test_the_display_makes_no_call_reserved_for_the_consumer(self):
+        # The approved phone never comes, so the screen waits for video for as long as it likes.
+        self.receiver({"kind": "wired", "usb_vendor_id": "18d1", "usb_product_id": "4ee1", "usb_serial": "TEST0001",
+                       "aoa_manufacturer": "Android", "aoa_model": "Android Auto", "aoa_serial": "TEST0001",
+                       "port_context": "1-1"})
+        ours, theirs = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+        self.addCleanup(ours.close)
+        self.addCleanup(theirs.close)
+        grantor = Child(self, [BIN / "aa-test-grantor", "--input-token-fd", ours.fileno()], self.env,
+                        pass_fds=(ours.fileno(),))
+        grantor.wait("ok registered")
+        for command in ("resume", "grant screen", "start wired 1"):
+            self.assertIn("ok", grantor.send(command))
+        display = Child(self, [BIN / "aa-qa-display", "--test-managed-usb=0",
+                               f"--test-input-token-fd={theirs.fileno()}", "--test-only-autostart",
+                               "--test-only-control-stdin", "--video-path=software", "--video-socket", self.video,
+                               "--input-socket", self.input], self.env, pass_fds=(theirs.fileno(),))
+        display.ask("status", '"state":"projecting"')
+        time.sleep(4)  # longer than the wait before the display would ask for a keyframe
+        self.assertIn('"state":"projecting"', display.send("status"))
+        seen = []
+        while "ok signal" in (signal_line := grantor.send("wait-signal 1")):
+            seen.append(signal_line.strip())
+        self.assertTrue([line for line in seen if "DiagnosticEvent name=" in line], seen)  # it does see them
+        self.assertFalse([line for line in seen if "access_denied" in line], seen)
 
     def test_only_the_test_grantor_may_register(self):
         self.receiver()
