@@ -1,13 +1,13 @@
 <!-- SPDX-License-Identifier: GPL-3.0-or-later -->
 # Android Auto Infotainment Integration Contract
 
-- **Contract version:** `1.23.0`
-- **Receiver D-Bus contract:** `org.custom.AndroidAutoReceiver1` (`1.28.0`)
+- **Contract version:** `1.24.0`
+- **Receiver D-Bus contract:** `org.custom.AndroidAutoReceiver1` (`1.29.0`)
 - **System helper D-Bus contract:** `org.custom.AndroidAutoSystemHelper1` (`1.9.0`)
 - **Video socket ABI:** `AF_UNIX` `SOCK_SEQPACKET`, protocol version `1` (data header v1 / v2 profile-bearing)
 - **Input socket ABI:** `AF_UNIX` `SOCK_SEQPACKET`, protocol version `1`
 
-Document version `1.23.0` covers receiver `1.28.0` and helper `1.9.0`, including [saving on a slow disk](#saving-on-a-slow-disk) (#392), the [controlled restart in managed mode](#controlled-restart-in-managed-mode) (#495), [automatic GPU video](#automatic-video) (#186), the 1080p60 offer for [`nvdec_cpu`](#1080p60-with-nvdec_cpu) (#483), [touch scaling in the receiver](#display-geometry-and-input-mapping) (#486), [managed wired approval](#managed-wired-approval) (#455), [managed sleep](#managed-sleep), [token-bound managed input admission](#managed-screen-gate-and-two-consumers) (#441) and [managed Bluetooth](#managed-bluetooth) (#269).
+Document version `1.24.0` covers receiver `1.29.0` and helper `1.9.0`, including [driving limits](#driving-limits) (#431), [saving on a slow disk](#saving-on-a-slow-disk) (#392), the [controlled restart in managed mode](#controlled-restart-in-managed-mode) (#495), [automatic GPU video](#automatic-video) (#186), the 1080p60 offer for [`nvdec_cpu`](#1080p60-with-nvdec_cpu) (#483), [touch scaling in the receiver](#display-geometry-and-input-mapping) (#486), [managed wired approval](#managed-wired-approval) (#455), [managed sleep](#managed-sleep), [token-bound managed input admission](#managed-screen-gate-and-two-consumers) (#441) and [managed Bluetooth](#managed-bluetooth) (#269).
 
 This document is the versioned integration boundary between `zucch1/android-auto-jetson` (Android Auto receiver, AA) and `zucch1/infotainment` (Mazda6 head unit, on the Jetson at `~/Desktop/infotainment`). `tools/contract/check_integration.py` enforces agreement between this document and the in-tree source for the contract SemVer and section structure, receiver and system-helper D-Bus XML and C++ identity constants (`Contract.hpp`, `BusService.hpp`), custom receiver error names and max D-Bus message size, AF_UNIX video/input framing constants, the documented field offsets in the video-frame, input and limits encoders plus the video-frame decoder's timestamp read, and socket paths; for the helper's `aa-system-helper.service` it enforces the single-valued `[Service]`/`[Unit]`/`[Install]` directives it names (service user/group, `ExecStart`, `StateDirectory`, `LimitCORE`, `NoNewPrivileges`, `Requires=`/`After=dbus.service`, `WantedBy=multi-user.target`) and the **effective** `UnsetEnvironment=` list (a later empty assignment resets it); for `aa-receiver.service` it checks the documented session and restart directives in Section 5; for `org.custom.AndroidAutoSystemHelper.conf` it enforces the **effective** policy — evaluated in document order, last matching rule wins — as default-deny for reference plus a root-only `own` allow, and fails closed on any policy shape it does not model; and it requires every in-tree backticked file path to exist. It does not verify every decoder field offset or the ordering of decoder reads (the encode/decode round trip is covered by the video codec and input socket unit tests under tests/, not by this checker), wildcard D-Bus rules or top-level directives other than `<policy>` such as `<include>`/`<includedir>` (both rejected as unsupported), the unit hardening directives outside the checks above, D-Bus policy rules outside that modelled shape or bus-name scope, or any behavioural prose, runtime sequence, or external `zucch1/infotainment` checklist item — those are reviewed manually.
 
@@ -47,7 +47,7 @@ Control and status only. Audio, video, and every other high-rate stream stay off
 | Service name | `org.custom.AndroidAutoReceiver` |
 | Object path | `/org/custom/AndroidAutoReceiver` |
 | Interface | `org.custom.AndroidAutoReceiver1` |
-| Contract SemVer | `1.28.0` |
+| Contract SemVer | `1.29.0` |
 | Authority XML | `docs/dbus/org.custom.AndroidAutoReceiver1.xml` |
 | Schema validator | `tools/ipc/dbus_contract.py` (`tools/ipc/dbus_contract_schema.py`) |
 | Max message bytes | `65536` (`64 KiB`, `kMaxMessageBytes` in `src/ipc/dbus_adapter/BusWire.hpp`) |
@@ -78,6 +78,8 @@ Receiver `1.26.0` (#483) lets `ReportVideoSupport` take `nvdec_cpu`, under the e
 Receiver `1.27.0` (#495) carries out the [controlled restart in managed mode](#controlled-restart-in-managed-mode). Earlier versions accepted it there and kept the old phone session running. No method, signal, error or capability key is added, and standalone is unchanged.
 
 Receiver `1.28.0` (#392) answers a settings setter within about 250 ms when the disk stalls, instead of holding the call and every other call until the disk recovers. The getters gain a `save` key, and `settings_save_failed` reports a save that fails after the reply. See [Saving on a slow disk](#saving-on-a-slow-disk). Release note for `1.28.0`: a successful reply no longer always means the change is on disk. Read `save` when that matters. Method signatures are unchanged.
+
+Receiver `1.29.0` (#431) keeps Android Auto's typing and screens unlocked while the car moves, and adds the runtime setting `driving_limits` to turn the phone's own limits back on. See [Driving limits](#driving-limits). Release note for `1.29.0`: `speed_mm_s` in `PushLocation` no longer reaches the phone unless `driving_limits` is `on`, and `GetRuntimeSettings` has a row whose `transport` is `both`. No D-Bus member is added.
 - The **patch** version fixes behavior or wording without changing wire shape.
 
 ### Receiver Methods
@@ -716,7 +718,7 @@ Each nonempty map replaces the whole fix. Values are base-10 integer strings.
 | `latitude_e7`, `longitude_e7` | WGS84 degrees × 10⁷, inclusive ±90 and ±180 degrees respectively |
 | `accuracy_mm` | Positive uint32 horizontal accuracy in millimetres |
 | `monotonic_ms` | Fix acquisition time in milliseconds on the receiver host's Linux CLOCK_BOOTTIME clock, including suspend |
-| `speed_mm_s` | Optional nonnegative int32 millimetres per second |
+| `speed_mm_s` | Optional nonnegative int32 millimetres per second. Since `1.29.0` it is sent to the phone only with [driving limits](#driving-limits) on |
 | `bearing_e6` | Optional degrees clockwise from true north × 10⁶, from 0 to 359999999 |
 | `altitude_cm` | Optional signed int32 centimetres above the WGS84 ellipsoid |
 
@@ -738,9 +740,10 @@ link that advertised location, declare the provider again and send a new fix.
 Phone behaviour while the advertised sensor is silent is unverified.
 
 **Bench only, never for normal use.** Run the reference display with
-`--test-only-fixed-location` before connecting the test phone. It declares
+`--test-only-fixed-location` (standing still) or `--test-only-moving-location`
+(54 km/h north, reporting that speed) before connecting the test phone. It declares
 the provider and submits the first synthetic fix after registration, before
-`--test-only-autostart` starts projection. It refreshes that stationary fix
+`--test-only-autostart` starts projection. It sends a new fix
 once per second over D-Bus. Omit
 the flag for the control run. Reconnect between runs. The receiver emits
 `location_first_batch` once per link after sending the first fix. This
@@ -759,6 +762,27 @@ There is no `auto` mode: the receiver has no light sensor, clock policy or vehic
 The packaged supervisor saves the mode in `day-night` in its state directory, with the same write and `Error.NotDurable` rules as video preferences (`Error.NotDurable`: the mode is applied, but saving it may not survive a power loss). A malformed file is ignored and the mode is day. Its wired worker receives the mode at launch and each later change over its handoff channel. The standalone wired receiver with the bus keeps the mode for the process only; its `--night-mode` flag sets the default that `GetDayNight` reports (`source` `default`) until a consumer chooses. There is no change signal.
 
 The receiver never sends `ui_theme` in a live `UpdateUiConfig` (0x8009): on the A26 it stopped video (#343). The reference display's Alt+D and Alt+N call `SetDayNight` when `display.day_night` is advertised, and `--test-only-control-stdin` accepts `daynight day|night`. The receiver logs a `day_night` event (with `mode` and `mono_ns`) for each session start and for each value it hands on, not for each call: `session_start`, `forwarded` (the supervisor handed the latest value to its wired worker), `sent` (a report went to the phone) or `stored` (the latest value is kept because the phone has not asked yet, or the send failed, then with `error`). Wired and wireless sessions log the same events.
+
+### Driving limits
+
+Since `1.29.0` (#431) the receiver tells the phone by default that nothing is restricted while driving, over USB and Wi-Fi, in standalone and managed mode:
+
+- Service discovery declares a touchscreen in the pixels of the first offered video profile, with driving status (sensor type 13) beside it. When the phone subscribes, the receiver answers once with status `0`, unrestricted. It never sends another status.
+- The fixes from `PushLocation` go to the phone without `speed_mm_s`, also when it is `0`. The receiver never sends a zero in its place. Position, bearing, altitude and accuracy are unchanged.
+
+The runtime setting `driving_limits` (`on` or `off`, default `off`) covers both transports. `on` restores the phone's own limits: driving status is not advertised, and the client's speed is sent. The touchscreen stays. Offer it as a user setting, from its row in `GetRuntimeSettings`, and apply it with [`ApplySettingsNow`](#apply-now). The operator default is `--driving-limits` on either receiver.
+
+Driving status is never advertised without the touchscreen, because Android Auto then crashes on the phone when it opens a keyboard. The receiver refuses to encode such a service list.
+
+Measured on a Samsung A26 over USB on 2026-12-26 with a bench build (Android Auto 18.2, Maps 26.50, synthetic position at 54 km/h):
+
+| | No driving status, with a touchscreen | Driving status `0`, with a touchscreen |
+| --- | --- | --- |
+| Maps search keyboard | Locked ("Voice only while driving"), even standing still | Usable |
+| Long lists, speed sent | "Safety pause" at the 7th swipe | "Safety pause" at the 7th swipe |
+| Long lists, moving without speed | "Safety pause" at the 7th swipe | No pause in 24 swipes |
+
+Not measured: Wi-Fi, a real drive, other phones, and touch when the phone picks an offered profile other than the first.
 
 ### Apply now
 
@@ -802,7 +826,7 @@ Values carry no identifiers. Rules:
 
 ### Runtime settings
 
-Since `1.11.0` the active registered consumer of the packaged supervisor can change the operator flags that are safe at run time (#221). Feature-detect `settings.runtime` with `GetExtendedCapabilities`. The operator's flags stay the defaults; a consumer value replaces one until `ResetRuntimeSetting`. Every setting belongs to one transport:
+Since `1.11.0` the active registered consumer of the packaged supervisor can change the operator flags that are safe at run time (#221). Feature-detect `settings.runtime` with `GetExtendedCapabilities`. The operator's flags stay the defaults; a consumer value replaces one until `ResetRuntimeSetting`. Every setting belongs to one transport, except `driving_limits`, which covers both:
 
 | Name | Type and bounds | Default | `takes_effect` | `apply_class` |
 | --- | --- | --- | --- | --- |
@@ -814,8 +838,9 @@ Since `1.11.0` the active registered consumer of the packaged supervisor can cha
 | `wired.idr_recovery` | `auto`, `nudge` or `transition` | `auto` | `live`: forwarded to the running wired worker | `live` |
 | `wired.video_pacing` | `on` or `off` | `off` | `next_session` | `reconnect` |
 | `wired.video_delay_ms` | `match` or `0`..`180` | `match` | `next_session` | `reconnect` |
+| `driving_limits` | `on` or `off` | `--driving-limits` (`off`) | `next_projection`; over USB already the next phone session | `reconnect` |
 
-`next_session` means the wired worker reads the value when it is launched, once per wired phone session. `next_projection` means the wireless media pipeline reads it when the wireless transport starts projecting (`StartProjection`, a switch from wired, or a controlled restart): a phone that reconnects over Wi-Fi inside the same projection keeps the old value. [`ApplySettingsNow`](#apply-now) applies either kind now with one controlled session restart. This also holds while the wireless transport projects without a phone (waiting, or between reconnects): the run has already read its values, so `ApplySettingsNow` restarts the run, and `restart` reads `applied` once the new run has read them. A restart is `applied` only when the running transport uses every saved runtime value: if a value changed after the replacement run or session read them, the receiver restarts again at once instead of settling. These automatic restarts keep the first restart's 30 s deadline and stop after 3: if a value is still pending then, `restart` reads `failed` with reason `runtime_settings_pending`. Call `ApplySettingsNow` again once the values are settled. The supervisor passes the wired worker none of its own media flags, so the wired defaults are the worker's built-in ones, and the wired worker only gets an argument for a value the consumer chose.
+`next_session` means the wired worker reads the value when it is launched, once per wired phone session. `next_projection` means the wireless media pipeline reads it when the wireless transport starts projecting (`StartProjection`, a switch from wired, or a controlled restart): a phone that reconnects over Wi-Fi inside the same projection keeps the old value. [`ApplySettingsNow`](#apply-now) applies either kind now with one controlled session restart. This also holds while the wireless transport projects without a phone (waiting, or between reconnects): the run has already read its values, so `ApplySettingsNow` restarts the run, and `restart` reads `applied` once the new run has read them. A restart is `applied` only when the running transport uses every saved runtime value: if a value changed after the replacement run or session read them, the receiver restarts again at once instead of settling. These automatic restarts keep the first restart's 30 s deadline and stop after 3: if a value is still pending then, `restart` reads `failed` with reason `runtime_settings_pending`. Call `ApplySettingsNow` again once the values are settled. The supervisor passes the wired worker none of its own media flags, so the wired defaults are the worker's built-in ones, and the wired worker only gets an argument for a value the consumer chose. `driving_limits` is the exception: the supervisor's `--driving-limits` is the default for both transports.
 
 A fixed video hold above 0 needs an audio playout buffer: `SetRuntimeSetting("wireless.video_delay_ms", N)` with `N` > 0 is refused while the operator runs `--audio-playout-ms 0`. Wired playout is always on. A saved value that the operator's current flags no longer allow stays saved, reads `source` `not_applicable` with the value in `saved`, and the default applies.
 
@@ -824,7 +849,7 @@ A fixed video hold above 0 needs an audio playout buffer: `SetRuntimeSetting("wi
 | Key | Values |
 | --- | --- |
 | `name` | The setting's name. Ignore rows with unknown names. |
-| `transport` | `wired` or `wireless`. |
+| `transport` | `wired`, `wireless` or, since `1.29.0`, `both`. |
 | `type` | `choice` (one of `choices`), `integer` (`min`..`max`) or `match_or_integer` (`match`, or `min`..`max`). |
 | `choices`, `min`, `max` | The allowed values. |
 | `value` | The value in effect for the next read: the consumer's applicable value, otherwise the default. |
@@ -834,7 +859,7 @@ A fixed video hold above 0 needs an audio playout buffer: `SetRuntimeSetting("wi
 | `takes_effect` | `live`, `next_session` or `next_projection`. |
 | `apply_class` | `live` or `reconnect`: what `ApplySettingsNow` does for it. |
 | `save` | Since `1.28.0`: whether the choices are on disk, see [Saving on a slow disk](#saving-on-a-slow-disk). One file holds them all, so every row reads the same. |
-| `pending` | Only for a non-live setting of the transport that is running a session: `true` when the session runs with another value (`ApplySettingsNow` would restart it). |
+| `pending` | Only for a non-live setting of the transport that is running a session, or of both: `true` when the session runs with another value (`ApplySettingsNow` would restart it). |
 
 `SetRuntimeSetting(name, value)` returns `org.freedesktop.DBus.Error.InvalidArgs` for an unknown name or a value outside the setting's type and bounds, and changes nothing. A choice is matched exactly (lower case, no spaces). Integers are canonical unsigned decimal: no sign, no leading zero except `0` itself. A saved file with any other spelling is ignored as malformed. The supervisor saves the choices in `runtime-settings` in its state directory with the same write and `Error.NotDurable` rules as video preferences, and keeps them across restarts. A malformed file is ignored. There is no change signal: re-read `GetRuntimeSettings` after a change. The receiver logs a `runtime_settings` line with every value after each accepted change, and `idr_recovery_strategy` / `idr_recovery_forwarded` when a live strategy reaches a session.
 
@@ -915,7 +940,7 @@ never preempted.
 
 | Property | Type | Access | Value |
 | --- | --- | --- | --- |
-| `ContractSemVer` | `s` | `read` | `1.28.0` |
+| `ContractSemVer` | `s` | `read` | `1.29.0` |
 
 ### Receiver Errors
 
@@ -1056,7 +1081,7 @@ On the packaged supervisor, a single consumer video connection remains open acro
 - **Stream profiles:** The receiver offers an ordered list of `VideoProfile` entries (`include/aa/config/VideoProfiles.hpp`, `docs/video-pipeline.md`), defaulting to `1280x720@30:h264, 800x480@30:h264` with `1280x720@30:h264` as the universal fallback unless `--exact-video-profiles` is requested. The packaged supervisor puts `1920x1080@60:h264` first for [automatic video](#automatic-video) on a display that reports support for its path. H.264 entries at 2560x1440 and above are dropped with a `video_profile_dropped` log line, because phones refuse them (#405); see `docs/video-pipeline.md`. Supported wire resolutions (`include/aa/protocol/Protocol.hpp`): five landscape sizes (`800x480`, `1280x720`, `1920x1080`, `2560x1440`, `3840x2160`) and four portrait sizes (`720x1280`, `1080x1920`, `1440x2560`, `2160x3840`); `480x800` is excluded.
 - **Screen insets and scaling:** `aa::config::Screen` (`include/aa/config/Screen.hpp`, default `density = 160`) defines pixel margins and content insets in primary-profile pixels and scales them per axis (`scale_screen`) to every offered profile.
 - **Touch limits and coordinate mapping:**
-  - Both shipped receiver entry points advertise only `ButtonConfiguration` on the AAP input channel (`tools/wired-receiver/main.cpp`, `tools/wireless-receiver/ServiceDescription.hpp`), not a touchscreen descriptor.
+  - Since `1.29.0` service discovery declares one touchscreen beside the keycodes, with the width and height of the first offered profile (`src/app/WiredSession.cpp`). The phone picks a profile only after discovery and one display has one touchscreen, so the size does not follow a phone that picks a later profile. The phone reads touches in the pixels of the running stream, not of the declared touchscreen, so the receiver sends those, as below. Measured on an A26 (Android 16, Android Auto 18.2, USB, 2026-12-26) with the phone on the second profile: 1280x720 declared beside a 1920x1080 stream, and the reverse. Taps in stream pixels hit the corners in both, also beyond the declared size. Content margins changed nothing either.
   - `aa::input::InputService` (`src/input/InputService.cpp`) clamps incoming `TouchEvent` coordinates against a separate `aa::input::CapabilityDescriptor::touch_viewport()` defaulting to `1280x720` (`src/input/Capability.cpp`) — not `SetDisplayViewport` and not automatically the negotiated video stream dimensions.
   - **The receiver scales, once (`1.24.0`, #486).** The phone reads touch in the pixels of the picture it is sending, so `aa::app::WiredSession` multiplies each axis by `stream_extent / input_extent` and rounds down before it sends any down, move or up, on USB and Wi-Fi. A 1280x720 stream changes nothing. The centre maps to the centre, and the last input pixel stays inside the stream: `(1279, 719)` becomes `(1918, 1078)` at 1920x1080. At 1080p on an A26 (USB, 2026-12-23), a tap in stream pixels opened the icon it was aimed at, while the same tap in 1280x720 pixels did nothing.
   - The size is the one the phone selected for the stream that is running, never an earlier one. While no stream is running (before the phone starts one, and between a stop and the next start) the receiver refuses touches and sends nothing. It does not hold them back or replay them. If the phone changes size during a drag, the rest of the drag uses the new size.
@@ -1201,7 +1226,7 @@ Only the uninstalled host fixture in `tests/managed_audio/main.cpp` implements t
 experiment. The production gate in [resource handoff §7](resource-handoff.md#7-migration-in-small-prs-p)
 still requires rows 8 and 10 (rows 2–7 and 9 have landed). The packaged receivers,
 their local focus policy, mixed Pulse output, frozen base capability map and
-production receiver `1.28.0` XML remain unchanged by this fixture.
+production receiver `1.29.0` XML remain unchanged by this fixture.
 The replay target has no audio router or output backend. It never falls back
 to Pulse, including on denial, socket failure or registration loss.
 
@@ -1492,6 +1517,7 @@ Items marked **Standalone** or **Managed** apply to that `resources.mode` only. 
 - [ ] Feature-detect `display.day_night` with `GetExtendedCapabilities` (when `contract.semver` is `1.9.0` or later). Drive `SetDayNight("day"|"night")` from the head unit's own day/night policy (time of day, light sensor or vehicle lights, #86 phase 5, #269) or a user override, and show `GetDayNight` in Settings. It applies live; do not stop or restart projection for it. Never send a theme any other way.
 - [ ] Feature-detect `settings.apply_now` with `GetExtendedCapabilities` (`contract.semver` `1.10.0` or later). Offer one "Apply now" action after the user saves video or display settings, labelled with the cost from `apply_class`: `live` applies without interruption, `live_gap` (video path) briefly blanks the picture, `reconnect` restarts the phone session for about 4 s. Subscribe to `DiagnosticEvent` first, then call `ApplySettingsNow` once for all saved changes. On `applying` with `path` `switching` in `GetApplyStatus`, reopen the decoder at the next keyframe with the plan from `GetVideoSettings`, call `RequestIdrRecovery` and report the route with `ReportVideoPath`. Show the result from `settings_applied` / `settings_apply_partial` / `settings_apply_failed` or `GetApplyStatus`, including `partial` and `next_projection` for a path that waits for the next start.
 - [ ] Feature-detect `settings.runtime` with `GetExtendedCapabilities` (`contract.semver` `1.11.0` or later). Show `GetRuntimeSettings` in an advanced or service settings page, built from each row's `type`, `choices`, `min` and `max`, with `default` and `source`. Send `SetRuntimeSetting` only on user action, offer `ResetRuntimeSetting` per row, and label each change with `takes_effect`: `live` applies at once; for `next_session` or `next_projection`, offer the same "Apply now" action (a `reconnect` restart). Never expect audio settings here.
+- [ ] Offer `driving_limits` (`contract.semver` `1.29.0` or later) as a user setting, off by default: ["Limit Android Auto while driving"](#driving-limits). Never turn it on without the user. Keep sending `speed_mm_s`: the receiver drops it while the setting is off.
 - [ ] Feature-detect `video.settings`. Read `ListVideoOptions` and `GetVideoSettings`. Show the saved choice, the effective value, the timing and the recommendation reason. Send choices only on user action. The registered display applies the planned path at the next start and reports its actual path or failure. Keep video on the Unix socket.
 - [ ] Feature-detect `video.support` with `GetExtendedCapabilities` (`contract.semver` `1.25.0` or later). After each registration, and before `StartProjection`, call `ReportVideoSupport` with the result of the zero-copy probe for 1080p60, 720p30 and 480p30 H.264. Send the pane size with `SetDisplayViewport`. Implement the [automatic video](#automatic-video) fallback, and show `automatic.cause` in Settings. Until this is done `automatic` stays on software.
 - [ ] If the display uses `nvdec_cpu`, feature-detect `video.support.nvdec_cpu` (`contract.semver` `1.26.0` or later) and report that path as well, only when it was measured to keep up at 1080p60. Implement the failure steps in [1080p60 with `nvdec_cpu`](#1080p60-with-nvdec_cpu): never open software on the 1080p60 stream.

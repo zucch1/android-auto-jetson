@@ -21,8 +21,8 @@ namespace aa::ipc {
 // Runtime settings (#221, contract 1.11.0, extended capability
 // `settings.runtime`): the operator flags of the packaged supervisor that are
 // safe for the active registered consumer to change. Each setting is typed,
-// validated and bounded, belongs to one transport, and says when a change
-// takes effect:
+// validated and bounded, belongs to one transport or to both, and says when a
+// change takes effect:
 //
 //   wireless.diagnostics       on|off              live
 //   wireless.idr_recovery      auto|nudge|transition live (next recovery step)
@@ -32,6 +32,7 @@ namespace aa::ipc {
 //   wired.idr_recovery         auto|nudge|transition live (forwarded to the worker)
 //   wired.video_pacing         on|off              next_session
 //   wired.video_delay_ms       match|0..180        next_session
+//   driving_limits             on|off              next_projection (both, 1.29.0, #431)
 //
 // `next_projection`: the wireless media pipeline reads the value when it
 // starts (StartProjection, a transport switch, or ApplySettingsNow's
@@ -63,6 +64,7 @@ public:
         bool wired_video_pacing{false};
         std::optional<std::int64_t> wired_video_delay_ms{};
         std::int64_t wired_audio_playout_ms{60};
+        bool driving_limits{};  // both transports
     };
 
     static constexpr std::int64_t kMaxVideoDelayMs = 180;
@@ -93,8 +95,11 @@ public:
     [[nodiscard]] bool video_pacing(Transport) const;
     [[nodiscard]] std::optional<std::int64_t> video_delay_ms(Transport) const;
     [[nodiscard]] std::uint32_t video_max_unacked() const;
-    // The wired worker's launch arguments for the consumer's applicable wired
-    // choices (none while every wired setting is at its default).
+    // Android Auto's own limits on typing and scrolling while driving (#431).
+    [[nodiscard]] bool driving_limits() const;
+    // The wired worker's launch arguments: the consumer's applicable wired
+    // choices, and driving_limits when it is on, whoever chose it (none while
+    // every one of those is at the worker's default).
     [[nodiscard]] std::vector<std::string> wired_worker_arguments() const;
 
     // Bumped by every accepted set() or reset() and by load().
@@ -114,7 +119,7 @@ public:
 
 private:
     struct Spec;
-    static constexpr std::size_t kCount = 8;
+    static constexpr std::size_t kCount = 9;
     [[nodiscard]] static const Spec* table() noexcept;
     [[nodiscard]] static const Spec* find(std::string_view name) noexcept;
     [[nodiscard]] bool applicable(const Spec&, std::string_view value) const;

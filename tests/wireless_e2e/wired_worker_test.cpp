@@ -510,6 +510,32 @@ TEST(ManagedWiredWorker, LaunchCarriesTheWiredRuntimeSettings) {
     EXPECT_NE(text.find("--reconnect-ms\n5000\n"), std::string::npos) << text;
 }
 
+// #431: the supervisor's saved driving_limits reaches the wired worker's command line.
+TEST(ManagedWiredWorker, LaunchCarriesTheSavedDrivingLimits) {
+    Scratch scratch;
+    ASSERT_FALSE(scratch.path.empty());
+    auto input = aa::ipc::InputServer::listen({(scratch.path / "input.sock").string()}, {aa::ipc::current_uid()});
+    ASSERT_TRUE(input);
+    const auto worker_script = scratch.path / "fake-receiver";
+    {
+        std::ofstream fixture{worker_script};
+        fixture << "#!/bin/bash\nprintf '%s\\n' \"$@\" > \"${0%/*}/args\"\n";
+    }
+    ASSERT_EQ(::chmod(worker_script.c_str(), 0700), 0);
+    for (const bool limits : {true, false}) {
+        aa::ipc::RuntimeSettings settings{{}};
+        ASSERT_TRUE(settings.set("driving_limits", limits ? "on" : "off"));
+        wr::WiredWorker worker;
+        ASSERT_TRUE(worker.start(worker_script, {{17}, "1-2.3"}, scratch.path / "store",
+                                 input.value().native_handle(), aa::config::default_video_profiles(), {}, false,
+                                 settings.wired_worker_arguments()));
+        ASSERT_TRUE(worker.wait_exit());
+        std::ifstream args{scratch.path / "args"};
+        const std::string text{std::istreambuf_iterator<char>{args}, std::istreambuf_iterator<char>{}};
+        EXPECT_EQ(text.find("--driving-limits\non\n") != std::string::npos, limits) << text;
+    }
+}
+
 // #186: over USB the worker offers exactly what `automatic` planned.
 TEST(ManagedWiredWorker, LaunchCarriesTheAutomaticOffer) {
     Scratch scratch;

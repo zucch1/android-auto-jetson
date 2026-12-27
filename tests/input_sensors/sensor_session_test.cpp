@@ -3,6 +3,7 @@
 #include "../../tools/wired-receiver/main.cpp" // NOLINT(bugprone-suspicious-include)
 #undef main
 
+#include "../../tools/wireless-receiver/ServiceDescription.hpp"
 #include "../wired_e2e/harness.hpp"
 
 #include <aap_protobuf/service/control/message/ServiceDiscoveryResponse.pb.h>
@@ -242,6 +243,119 @@ TEST(InputSensorsWireSession, ToggleAfterAuthBeforeTheSensorOpenSendsNothingAndT
     EXPECT_TRUE(batch.night_mode_data(0).night_mode());
     EXPECT_TRUE(sink.night_mode_requested());
 }
+
+// #431: what the phone is told in service discovery, through the real session.
+struct Discovery final {
+    std::vector<proto::TouchscreenSize> touchscreens;
+    std::vector<int> sensors;
+    unsigned status_offers{};
+};
+
+Discovery discover(const std::vector<proto::ServiceDescriptor>& services, bool limits, bool location = false,
+                   bool input = true) {
+    SensorTrust trust;
+    aa::session::SteadyClock clock;
+    wiredtest::CaptureSink capture;
+    aa::diagnostics::Diagnostics diagnostics{capture};
+    wiredtest::ScriptedTransport transport;
+    aa::app::WiredSession session{{trust, clock, diagnostics}};
+    aa::channels::InputSink input_sink;
+    aa::channels::InputSink video_sink; // discovery lists a role once any sink is registered
+    aa::channels::SensorSink sensor_sink{aa::input::CapabilityDescriptor::bench_defaults(),
+        [](std::vector<std::byte>) -> aa::core::Result<void> { return {}; }};
+    Discovery out;
+    EXPECT_TRUE(session.configure(services));
+    EXPECT_TRUE(session.register_sink(proto::ChannelRole::video, video_sink));
+    EXPECT_TRUE(session.register_sink(proto::ChannelRole::sensors, sensor_sink));
+    if (input) { EXPECT_TRUE(session.register_sink(proto::ChannelRole::input, input_sink)); }
+    sensor_sink.set_driving_limits(limits);
+    session.set_location_offer([&] { return sensor_sink.offer_location(location); });
+    session.set_driving_status_offer([&] {
+        ++out.status_offers;
+        return sensor_sink.offer_driving_status();
+    });
+    session.attach_transport(&transport);
+    auto cipher = std::make_unique<wiredtest::FakeHandshakeCipher>();
+    auto* peer_cipher = cipher.get();
+    session.attach_cipher(std::move(cipher));
+    wiredtest::walk_auth(session, transport);
+    transport.push_inbound(wiredtest::discovery_request_frame());
+    EXPECT_TRUE(session.poll_transport());
+    aa::transport::FrameStreamParser parser;
+    aa::transport::MessageReassembler reassembler{peer_cipher};
+    const auto frames = parser.feed(transport.last_sent());
+    if (!frames || frames.value().size() != 1) { ADD_FAILURE() << "no discovery response"; return out; }
+    const auto message = reassembler.push(frames.value().front());
+    aap_protobuf::service::control::message::ServiceDiscoveryResponse wire;
+    if (!message || !message.value() ||
+        !wire.ParseFromArray(message.value()->payload.data() + 2,
+                             static_cast<int>(message.value()->payload.size() - 2))) {
+        ADD_FAILURE() << "bad discovery response";
+        return out;
+    }
+    for (const auto& service : wire.channels()) {
+        for (const auto& touch : service.input_source_service().touchscreen()) {
+            out.touchscreens.push_back({touch.width(), touch.height()});
+        }
+        for (const auto& item : service.sensor_source_service().sensors()) { out.sensors.push_back(item.sensor_type()); }
+    }
+    return out;
+}
+
+TEST(InputSensorsWireSession, TouchscreenHasTheFirstOfferedProfilesSizeForEveryProfile) {
+    const auto bench = aa::input::CapabilityDescriptor::bench_defaults();
+    const std::vector<std::pair<std::uint16_t, std::uint16_t>> sizes{
+        {800, 480}, {1280, 720}, {1920, 1080}, {2560, 1440}, {3840, 2160},
+        {720, 1280}, {1080, 1920}, {1440, 2560}, {2160, 3840}};
+    for (const auto& [width, height] : sizes) {
+        SCOPED_TRACE(std::to_string(width) + "x" + std::to_string(height));
+        const std::vector<proto::VideoProfile> profiles{{width, height, 60, proto::VideoCodec::h265},
+                                                        {1280, 720, 30}};
+        for (const auto& services : {service_descriptors(bench, {}, profiles),
+                                     aa::wireless_receiver::service_descriptors(bench, profiles)}) {
+            const auto told = discover(services, false);
+            EXPECT_EQ(told.touchscreens, (std::vector<proto::TouchscreenSize>{{width, height}}));
+            EXPECT_EQ(told.sensors, (std::vector<int>{sensor::SENSOR_NIGHT_MODE, sensor::SENSOR_DRIVING_STATUS_DATA}));
+        }
+    }
+}
+
+TEST(InputSensorsWireSession, DrivingStatusIsNeverListedWithoutATouchscreen) {
+    const auto services = service_descriptors(aa::input::CapabilityDescriptor::bench_defaults());
+    for (const bool limits : {false, true}) {
+        for (const bool location : {false, true}) {
+            for (const bool input : {false, true}) {
+                const auto told = discover(services, limits, location, input);
+                std::vector<int> sensors{sensor::SENSOR_NIGHT_MODE};
+                if (input && !limits) { sensors.push_back(sensor::SENSOR_DRIVING_STATUS_DATA); }
+                if (location) { sensors.push_back(sensor::SENSOR_LOCATION); }
+                EXPECT_EQ(told.sensors, sensors) << limits << location << input;
+                // The touchscreen stays with driving limits on: only the status goes.
+                EXPECT_EQ(told.touchscreens.size(), input ? 1U : 0U);
+                EXPECT_EQ(told.status_offers, input ? 1U : 0U);
+            }
+        }
+    }
+}
+
+TEST(InputSensorsWireSession, DrivingStatusTheCallerConfiguredIsListedOnce) {
+    auto services = service_descriptors(aa::input::CapabilityDescriptor::bench_defaults());
+    const auto part = [&services]<typename T>(std::type_identity<T>) -> T* {
+        for (auto& service : services) {
+            if (auto* found = std::get_if<T>(&service.configuration)) { return found; }
+        }
+        return nullptr;
+    };
+    const auto* video = part(std::type_identity<proto::VideoConfiguration>{});
+    auto* input = part(std::type_identity<proto::ButtonConfiguration>{});
+    auto* sensors = part(std::type_identity<proto::SensorConfiguration>{});
+    ASSERT_TRUE(video && input && sensors);
+    input->touchscreen = proto::TouchscreenSize{video->profiles.front().width, video->profiles.front().height};
+    sensors->kinds.push_back(proto::SensorKind::driving_status);
+    EXPECT_EQ(discover(services, false).sensors,
+              (std::vector<int>{sensor::SENSOR_NIGHT_MODE, sensor::SENSOR_DRIVING_STATUS_DATA}));
+}
+
 class InBandSession : public ::testing::Test {
 protected:
     aa::wired_receiver::StdoutLogScope logging{g_running};

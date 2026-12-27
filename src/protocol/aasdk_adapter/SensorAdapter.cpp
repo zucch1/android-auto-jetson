@@ -4,6 +4,7 @@
 #include <aa/protocol/Sensors.hpp>
 
 #include <aap_protobuf/service/sensorsource/SensorMessageId.pb.h>
+#include <aap_protobuf/service/sensorsource/message/DrivingStatus.pb.h>
 #include <aap_protobuf/service/sensorsource/message/SensorBatch.pb.h>
 #include <aap_protobuf/service/sensorsource/message/SensorRequest.pb.h>
 #include <aap_protobuf/service/sensorsource/message/SensorResponse.pb.h>
@@ -21,6 +22,8 @@ static_assert(source::SENSOR_MESSAGE_RESPONSE == 32770);
 static_assert(source::SENSOR_MESSAGE_BATCH == 32771);
 static_assert(source::SENSOR_MESSAGE_ERROR == 32772);
 static_assert(sensor::SENSOR_NIGHT_MODE == 10);
+static_assert(sensor::SENSOR_DRIVING_STATUS_DATA == 13);
+static_assert(sensor::DRIVE_STATUS_UNRESTRICTED == 0);
 static_assert(shared::STATUS_SUCCESS == 0);
 static_assert(shared::STATUS_INVALID_SENSOR == -9);
 
@@ -64,6 +67,12 @@ core::Result<std::vector<std::byte>> encode_sensor_response(bool accepted) {
 core::Result<std::vector<std::byte>> encode_night_mode_batch(bool night) {
     sensor::SensorBatch wire;
     wire.add_night_mode_data()->set_night_mode(night);
+    return aasdk_adapter::framed_id(source::SENSOR_MESSAGE_BATCH, wire);
+}
+
+core::Result<std::vector<std::byte>> encode_unrestricted_driving_status_batch() {
+    sensor::SensorBatch wire;
+    wire.add_driving_status_data()->set_status(sensor::DRIVE_STATUS_UNRESTRICTED);
     return aasdk_adapter::framed_id(source::SENSOR_MESSAGE_BATCH, wire);
 }
 

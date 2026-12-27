@@ -168,12 +168,21 @@ struct AudioConfiguration final {
     [[nodiscard]] friend bool operator==(const AudioConfiguration &,
                                          const AudioConfiguration &) = default;
 };
+// The one touchscreen of the main display, in the pixels of the first offered
+// video profile (#431).
+struct TouchscreenSize final {
+    std::int32_t width{};
+    std::int32_t height{};
+    [[nodiscard]] friend bool operator==(const TouchscreenSize &,
+                                         const TouchscreenSize &) = default;
+};
 struct ButtonConfiguration final {
     std::vector<std::int32_t> keycodes{}; // actual non-touch buttons, no defaults
+    std::optional<TouchscreenSize> touchscreen{};
     [[nodiscard]] friend bool operator==(const ButtonConfiguration &,
                                          const ButtonConfiguration &) = default;
 };
-enum class SensorKind : std::int32_t { location = 1, night_mode = 10 };
+enum class SensorKind : std::int32_t { location = 1, night_mode = 10, driving_status = 13 };
 struct SensorConfiguration final {
     std::vector<SensorKind> kinds{};
     [[nodiscard]] friend bool operator==(const SensorConfiguration &,
@@ -203,6 +212,11 @@ inline constexpr std::size_t kMaxMediaProfiles = 8;
 inline constexpr std::size_t kMaxVideoProfiles = 72;
 inline constexpr std::size_t kMaxButtonKeycodes = 64;
 [[nodiscard]] core::Result<void> validate_service(const ServiceDescriptor &service);
+// Rules across services: driving status needs a touchscreen of the first
+// offered video profile's size. Android Auto crashes on the phone when it opens
+// a keyboard with driving status but no touchscreen (#431), so every encoder
+// and decoder of a service list checks this.
+[[nodiscard]] core::Result<void> validate_service_set(std::span<const ServiceDescriptor> services);
 [[nodiscard]] bool valid_video_profile(VideoProfile profile) noexcept;
 [[nodiscard]] bool valid_audio_profile(AudioProfile profile) noexcept;
 

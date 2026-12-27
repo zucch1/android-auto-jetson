@@ -3268,6 +3268,20 @@ TEST(DummyDisplayContractIdle, IdleOwnerCleanupTearsDownAbandonedConsumer) {
     EXPECT_TRUE(again.has_value());
 }
 
+TEST(DummyDisplayTestLocation, MovesOnlyWhenAsked) {
+    aa::display::testcontrol::TestLocation still;
+    (void)still.next(1000);
+    EXPECT_EQ(still.next(6000), (std::map<std::string, std::string>{
+        {"monotonic_ms", "6000"}, {"latitude_e7", "400000000"}, {"longitude_e7", "-750000000"},
+        {"accuracy_mm", "5000"}, {"speed_mm_s", "0"}}));
+    aa::display::testcontrol::TestLocation moving{.moving = true};
+    EXPECT_EQ(moving.next(1000).at("latitude_e7"), "400000000");
+    const auto fix = moving.next(11000);
+    EXPECT_EQ(fix.at("latitude_e7"), "400013470"); // 150 m north
+    EXPECT_EQ(fix.at("speed_mm_s"), "15000");
+    EXPECT_EQ(fix.at("bearing_e6"), "0");
+}
+
 TEST(DummyDisplayContractAutostart, TestOnlyGateRunsAndRefusesWithoutMarker) {
     // Given: the TEST-ONLY autostart gate (never a production autostart).
     EXPECT_FALSE(is_test_only(TestOnlyAutostart{}));
@@ -3312,7 +3326,7 @@ TEST(DummyDisplayContractAutostart, TestOnlyGateRunsAndRefusesWithoutMarker) {
     bool seeded_before_start = false;
     TestOnlyAutostart gate{TestOnlyAutostart::kMarker, socket};
     gate.before_start = [&](ControlBusClient& registered) -> aa::core::Result<void> {
-        auto seeded = aa::display::testcontrol::start_fixed_location(registered);
+        auto seeded = aa::display::testcontrol::TestLocation{}.start(registered);
         const auto state = registered.get_state();
         auto& source = service->service->service().location();
         seeded_before_start = seeded && state && state.value().projection == ProjectionState::stopped &&

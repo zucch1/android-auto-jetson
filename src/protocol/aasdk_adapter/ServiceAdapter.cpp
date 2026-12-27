@@ -142,6 +142,7 @@ decode_service_discovery_response(std::span<const std::byte> payload) {
         if (const auto valid = validate_service(descriptor); !valid) { return valid.error(); }
         message.services.push_back(std::move(descriptor));
     }
+    if (const auto valid = validate_service_set(message.services); !valid) { return valid.error(); }
     return message;
 }
 
@@ -149,6 +150,7 @@ core::Result<std::vector<std::byte>> encode(const ServiceDiscoveryResponse& mess
     if (message.services.size() > kMaxDiscoveredServices) {
         return aasdk_adapter::malformed();
     }
+    if (const auto valid = validate_service_set(message.services); !valid) { return valid.error(); }
     ctl::ServiceDiscoveryResponse wire;
     std::set<std::int32_t> ids;
     std::set<ChannelRole> roles;

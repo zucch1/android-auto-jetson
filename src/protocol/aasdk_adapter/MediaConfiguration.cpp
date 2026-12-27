@@ -60,29 +60,33 @@ read_configuration(const aap_protobuf::service::Service& entry, ChannelRole role
         const auto& wire = entry.sensor_source_service();
         constexpr int service_tags[] = {1, 2, 3, 4};
         constexpr int sensor_tags[] = {1};
-        if (rejects_unknown(wire, service_tags) || wire.sensors_size() < 1 || wire.sensors_size() > 2
+        if (rejects_unknown(wire, service_tags) || wire.sensors_size() < 1 || wire.sensors_size() > 3
             || wire.has_location_characterization() || wire.supported_fuel_types_size() != 0
             || wire.supported_ev_connector_types_size() != 0) {
             return malformed();
         }
         SensorConfiguration config;
         for (const auto& item : wire.sensors()) {
-            const auto expected = config.kinds.empty() ? sensor::SENSOR_NIGHT_MODE : sensor::SENSOR_LOCATION;
-            if (rejects_unknown(item, sensor_tags) || !item.has_sensor_type()
-                || item.sensor_type() != expected) { return malformed(); }
-            config.kinds.push_back(static_cast<SensorKind>(expected));
+            // The caller's validate_service() decides which kinds may be listed, and in what order.
+            if (rejects_unknown(item, sensor_tags) || !item.has_sensor_type()) { return malformed(); }
+            config.kinds.push_back(static_cast<SensorKind>(item.sensor_type()));
         }
         return ServiceConfiguration{std::move(config)};
     }
     case ChannelRole::input: {
         const auto& input = entry.input_source_service();
         if (rejects_unknown(input, kInputSourceServiceTags)
-            || input.touchscreen_size() != 0 || input.touchpad_size() != 0
+            || input.touchscreen_size() > 1 || input.touchpad_size() != 0
             || input.keycodes_supported_size() > static_cast<int>(kMaxButtonKeycodes)) {
             return malformed();
         }
         ButtonConfiguration config;
         for (const auto keycode : input.keycodes_supported()) { config.keycodes.push_back(keycode); }
+        for (const auto& touch : input.touchscreen()) {
+            constexpr int touch_tags[] = {1, 2};
+            if (rejects_unknown(touch, touch_tags) || !touch.has_width() || !touch.has_height()) { return malformed(); }
+            config.touchscreen = TouchscreenSize{touch.width(), touch.height()};
+        }
         return ServiceConfiguration{std::move(config)};
     }
     case ChannelRole::video: {
@@ -204,7 +208,6 @@ core::Result<void> put_configuration(aap_protobuf::service::Service& entry,
     switch (descriptor.role) {
     case ChannelRole::sensors:
         for (const auto kind : std::get<SensorConfiguration>(descriptor.configuration).kinds) {
-            if (kind != SensorKind::night_mode && kind != SensorKind::location) { return malformed(); }
             entry.mutable_sensor_source_service()->add_sensors()->set_sensor_type(
                 static_cast<sensor::SensorType>(kind));
         }
@@ -259,11 +262,17 @@ core::Result<void> put_configuration(aap_protobuf::service::Service& entry,
         }
         return {};
     }
-    case ChannelRole::input:
-        for (const auto keycode : std::get<ButtonConfiguration>(descriptor.configuration).keycodes) {
-            entry.mutable_input_source_service()->add_keycodes_supported(keycode);
+    case ChannelRole::input: {
+        const auto& input = std::get<ButtonConfiguration>(descriptor.configuration);
+        auto* wire = entry.mutable_input_source_service();
+        for (const auto keycode : input.keycodes) { wire->add_keycodes_supported(keycode); }
+        if (input.touchscreen) {
+            auto* touch = wire->add_touchscreen();
+            touch->set_width(input.touchscreen->width);
+            touch->set_height(input.touchscreen->height);
         }
         return {};
+    }
     case ChannelRole::microphone: {
         auto* source = entry.mutable_media_source_service();
         source->set_available_type(shared::MEDIA_CODEC_AUDIO_PCM);

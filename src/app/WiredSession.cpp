@@ -438,6 +438,32 @@ void WiredSession::reset_owned_av() noexcept {
     for (auto &[role, sink] : av_sinks_) { sink->reset(); }
 }
 
+namespace {
+
+// Lists the touchscreen (#431), in the pixels of the first offered profile:
+// the phone picks a profile only after discovery, and one display has one
+// touchscreen. Then, if `offer` agrees, driving status beside it.
+void list_touchscreen(protocol::ServiceDiscoveryResponse& discovery, const std::function<bool()>& offer) {
+    const auto find = [&discovery]<typename T>(std::type_identity<T>) -> T* {
+        for (auto& service : discovery.services) {
+            if (auto* found = std::get_if<T>(&service.configuration)) { return found; }
+        }
+        return nullptr;
+    };
+    const auto* video = find(std::type_identity<protocol::VideoConfiguration>{});
+    auto* input = find(std::type_identity<protocol::ButtonConfiguration>{});
+    if (video == nullptr || video->profiles.empty() || input == nullptr) { return; }
+    input->touchscreen = protocol::TouchscreenSize{video->profiles.front().width, video->profiles.front().height};
+    auto* sensors = find(std::type_identity<protocol::SensorConfiguration>{});
+    if (sensors == nullptr || sensors->kinds.empty() || !offer || !offer()) { return; }
+    auto& kinds = sensors->kinds;
+    constexpr auto status = protocol::SensorKind::driving_status;
+    // The caller's own list may already have it.
+    if (std::ranges::find(kinds, status) == kinds.end()) { kinds.insert(kinds.begin() + 1, status); }
+}
+
+} // namespace
+
 core::Result<std::size_t> WiredSession::announce_services() {
     if (!negotiator_.has_value()) {
         return not_configured();
@@ -445,6 +471,7 @@ core::Result<std::size_t> WiredSession::announce_services() {
     reset_owned_av();
     if (!config_.content_margins && !link_advertised_ && before_discovery_) before_discovery_();
     auto discovery = negotiator_->start();
+    list_touchscreen(discovery, driving_status_offer_);
     for (auto& service : discovery.services) {
         if (auto* sensors = std::get_if<protocol::SensorConfiguration>(&service.configuration);
             sensors && location_offer_ && location_offer_()) {

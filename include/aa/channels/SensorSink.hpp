@@ -22,7 +22,7 @@ public:
     [[nodiscard]] core::Result<void> on_message(const protocol::MessageView& message) override;
     // Ends active subscriptions when the phone closes the sensor channel on
     // the current link, while keeping the saved manual day/night choice and
-    // this link's location offer so reopening and re-subscribing works.
+    // this link's location and driving status offers so reopening and re-subscribing works.
     void on_channel_close() noexcept override;
     // Live day/night (#221). Once the phone has requested night mode on this
     // link, sends one night-mode batch (true). Before that request - before
@@ -38,8 +38,17 @@ public:
     // but re-evaluate GNSS availability on the next discovery.
     void link_reset() noexcept {
         on_channel_close();
+        driving_status_offered_ = false;
         location_offered_.reset();
     }
+    // The phone's own driving limits (#431), off by default. Off: driving
+    // status is offered and always answers "unrestricted", and a fix loses its
+    // speed. On: driving status is not offered and the client's speed is sent.
+    // Set before the link's service discovery.
+    void set_driving_limits(bool on) noexcept { driving_limits_ = on; }
+    // Service discovery asks once it has a touchscreen to list with driving
+    // status. A request for driving status is only accepted after a yes.
+    [[nodiscard]] bool offer_driving_status() noexcept { return driving_status_offered_ = !driving_limits_; }
     [[nodiscard]] bool offer_location(bool available) noexcept {
         if (!location_offered_) location_offered_ = available;
         return *location_offered_;
@@ -57,6 +66,8 @@ private:
     input::SensorService service_;
     std::optional<Error> event_error_;
     std::uint64_t unhandled_{0};
+    bool driving_limits_{false};
+    bool driving_status_offered_{false};
     std::optional<bool> location_offered_;
     std::optional<std::uint64_t> location_period_;
     std::int64_t last_fix_{};

@@ -24,6 +24,15 @@ core::Result<void> SensorSink::on_message(const protocol::MessageView& message) 
         if (accepted) location_period_ = request.value().min_update_period_ms;
         return {};
     }
+    if (driving_status_offered_ &&
+        request.value().type == static_cast<std::int32_t>(protocol::SensorKind::driving_status)) {
+        auto reply = protocol::encode_sensor_response(true);
+        if (!reply) return reply.error();
+        if (auto sent = send_(std::move(reply).value()); !sent) return sent.error();
+        auto batch = protocol::encode_unrestricted_driving_status_batch();
+        if (!batch) return batch.error();
+        return send_(std::move(batch).value());
+    }
     // Remaining non-night types have no provider.
     const auto channel = request.value().type == static_cast<std::int32_t>(protocol::SensorKind::night_mode)
         ? input::SensorChannel::night_mode : input::SensorChannel::location;
@@ -43,7 +52,10 @@ core::Result<void> SensorSink::on_message(const protocol::MessageView& message) 
 core::Result<bool> SensorSink::poll_location(const std::optional<core::Location>& fix, std::int64_t now) {
     if (!location_period_ || !fix || !fix->valid(now) || fix->monotonic_ms <= last_fix_ ||
         (last_send_ && static_cast<std::uint64_t>(now - last_send_) < *location_period_)) return false;
-    auto batch = protocol::encode_location_batch(*fix);
+    auto wire_fix = *fix;
+    // Reported speed makes Android Auto pause scrolling (#431). Leave it out: a zero would be false.
+    if (!driving_limits_) wire_fix.speed_mm_s.reset();
+    auto batch = protocol::encode_location_batch(wire_fix);
     if (!batch) return batch.error();
     last_fix_ = fix->monotonic_ms;
     if (auto sent = send_(std::move(batch).value()); !sent) return sent.error();

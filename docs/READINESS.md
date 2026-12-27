@@ -120,7 +120,7 @@ recorded Jetson and phone evidence under `docs/qualification/` or
 | `managed-mode` | Managed mode (infotainment lends hardware) | `PENDING` | Rows 2–7 and 9 merged with host tests only; live phone checks (including [#455](https://github.com/zucch1/android-auto-jetson/issues/455)), row 8 (audio), and row 10 (production enablement) remain open in [#269](https://github.com/zucch1/android-auto-jetson/issues/269) and [docs/resource-handoff.md](resource-handoff.md) |
 | `audio-handoff` | Audio handoff to infotainment | `PENDING` | Test-only prototypes merged; production audio wiring and bench capture remain open in [#235](https://github.com/zucch1/android-auto-jetson/issues/235) and [docs/installation-modes.md](installation-modes.md) |
 | `navigation-focus` | Navigation focus dual-route guidance | `PENDING` | D-Bus and protocol landed; dual-route guidance muting depends on `#235` in [#430](https://github.com/zucch1/android-auto-jetson/issues/430) |
-| `car-sensors` | Car sensors to Android Auto | `PENDING` | In v1.0 ([owner, 2026-12-14](https://github.com/zucch1/android-auto-jetson/issues/431#issuecomment-7695942243)); typing must stay unlocked by default. Only research is done, tracked in [#431](https://github.com/zucch1/android-auto-jetson/issues/431) |
+| `car-sensors` | Car sensors to Android Auto | `PENDING` | In v1.0 ([owner, 2026-12-14](https://github.com/zucch1/android-auto-jetson/issues/431#issuecomment-7695942243)); typing must stay unlocked by default. The default lockout fix (driving status unrestricted with a touchscreen, no speed) passed a manual A26 check over USB and Wi-Fi on 2026-12-26 with a synthetic moving position; a real drive is not tested. The other sensors are only researched. Tracked in [#431](https://github.com/zucch1/android-auto-jetson/issues/431) |
 
 ## Security review
 
@@ -216,8 +216,10 @@ Every out-of-scope boundary from the original plan and
 - **No fabricated vehicle sensor values, production display ownership,
   vehicle/power/telemetry/map authority, Binder dependency, or high-rate
   audio/video over D-Bus.**
-  The packaged test display has one bench-only exception: `--test-only-fixed-location`,
-  off by default, sends a synthetic position.
+  The packaged test display has one bench-only exception: `--test-only-fixed-location`
+  and `--test-only-moving-location`, off by default, send a synthetic position.
+  Driving status is not a vehicle value either: the receiver always reports
+  "unrestricted", or does not offer it.
 - **No BSP, kernel, or device-tree update inside the Debian application
   package.** The RTL8822CE Wi-Fi driver rebuild stays an explicit operator step
   ([docs/jetson-wifi-driver.md](jetson-wifi-driver.md)).

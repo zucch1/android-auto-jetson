@@ -72,6 +72,69 @@ TEST(ControlMessages, LocationFollowsNightModeOnTheSameSensorService) {
     EXPECT_EQ(decoded.value(), offer);
 }
 
+namespace {
+using Kinds = std::vector<proto::SensorKind>;
+// A service list with video, input and sensors; the touchscreen is optional.
+proto::ServiceDiscoveryResponse car(Kinds kinds, std::optional<proto::TouchscreenSize> touchscreen) {
+    return {{{proto::ServiceKey{99}, proto::ChannelRole::video,
+              proto::VideoConfiguration{{{1920, 1080, 60}, {1280, 720, 30}}}},
+             {proto::ServiceKey{104}, proto::ChannelRole::input, proto::ButtonConfiguration{{85}, touchscreen}},
+             {proto::ServiceKey{105}, proto::ChannelRole::sensors, proto::SensorConfiguration{std::move(kinds)}}}};
+}
+} // namespace
+
+TEST(ControlMessages, DrivingStatusSitsBetweenNightModeAndLocationBesideATouchscreen) {
+    using K = proto::SensorKind;
+    const proto::TouchscreenSize size{1920, 1080};
+    for (const auto& kinds : {Kinds{K::night_mode, K::driving_status},
+                              Kinds{K::night_mode, K::driving_status, K::location}}) {
+        const auto offer = car(kinds, size);
+        const auto encoded = proto::encode(offer);
+        ASSERT_TRUE(encoded);
+        aap_protobuf::service::control::message::ServiceDiscoveryResponse wire;
+        ASSERT_TRUE(wire.ParseFromArray(encoded.value().data() + 2, static_cast<int>(encoded.value().size() - 2)));
+        ASSERT_EQ(wire.channels(1).input_source_service().touchscreen_size(), 1);
+        EXPECT_EQ(wire.channels(1).input_source_service().touchscreen(0).width(), 1920);
+        EXPECT_EQ(wire.channels(1).input_source_service().touchscreen(0).height(), 1080);
+        EXPECT_EQ(wire.channels(2).sensor_source_service().sensors(1).sensor_type(),
+                  sensor::SENSOR_DRIVING_STATUS_DATA);
+        const auto decoded = proto::decode_service_discovery_response(encoded.value());
+        ASSERT_TRUE(decoded);
+        EXPECT_EQ(decoded.value(), offer);
+    }
+    for (const auto& kinds : {Kinds{K::driving_status}, Kinds{K::driving_status, K::night_mode},
+                              Kinds{K::night_mode, K::location, K::driving_status},
+                              Kinds{K::night_mode, K::driving_status, K::driving_status}}) {
+        EXPECT_FALSE(proto::encode(car(kinds, size)));
+    }
+}
+
+// #431: Android Auto crashes when it opens a keyboard with driving status but
+// no touchscreen. No list like that can be encoded or decoded.
+TEST(MessageReject, DrivingStatusWithoutATouchscreenOfTheFirstProfileIsRefused) {
+    using K = proto::SensorKind;
+    const Kinds with_status{K::night_mode, K::driving_status};
+    std::vector<proto::ServiceDiscoveryResponse> bad{
+        car(with_status, std::nullopt),
+        car(with_status, proto::TouchscreenSize{1280, 720}), // the second profile
+        car(with_status, proto::TouchscreenSize{0, 0}),
+        car({K::night_mode}, proto::TouchscreenSize{1920, 1200})};
+    auto no_input = car(with_status, std::nullopt);
+    no_input.services.erase(no_input.services.begin() + 1);
+    bad.push_back(std::move(no_input));
+    for (const auto& list : bad) { EXPECT_FALSE(proto::encode(list)); }
+    ASSERT_TRUE(proto::encode(car({K::night_mode}, std::nullopt)));
+
+    const auto good = proto::encode(car(with_status, proto::TouchscreenSize{1920, 1080}));
+    ASSERT_TRUE(good);
+    aap_protobuf::service::control::message::ServiceDiscoveryResponse wire;
+    ASSERT_TRUE(wire.ParseFromArray(good.value().data() + 2, static_cast<int>(good.value().size() - 2)));
+    wire.mutable_channels(1)->mutable_input_source_service()->clear_touchscreen();
+    std::vector<std::byte> payload{std::byte{0}, std::byte{6}};
+    for (const char byte : wire.SerializeAsString()) { payload.push_back(static_cast<std::byte>(byte)); }
+    EXPECT_FALSE(proto::decode_service_discovery_response(payload));
+}
+
 TEST(MessageReject, SensorConfigurationRejectsEmptyUnknownDuplicateAndWrongAlternative) {
     for (const proto::ServiceConfiguration& configuration : {
         proto::ServiceConfiguration{proto::SensorConfiguration{}},
@@ -92,8 +155,10 @@ TEST(MessageReject, SensorConfigurationRejectsUnqualifiedPinnedSensorAndUnknownW
     auto* source = wire.mutable_sensor_source_service();
     EXPECT_FALSE(adapter::read_configuration(wire, proto::ChannelRole::sensors));
     auto* item = source->add_sensors();
-    item->set_sensor_type(sensor::SENSOR_DRIVING_STATUS_DATA);
-    EXPECT_FALSE(adapter::read_configuration(wire, proto::ChannelRole::sensors));
+    item->set_sensor_type(sensor::SENSOR_SPEED);
+    const auto unqualified = adapter::read_configuration(wire, proto::ChannelRole::sensors);
+    EXPECT_FALSE(unqualified && proto::validate_service({proto::ServiceKey{105}, proto::ChannelRole::sensors,
+                                                         unqualified.value()}));
     ASSERT_TRUE(item->ParsePartialFromString(std::string{"\x08\x7f", 2}));
     EXPECT_FALSE(adapter::read_configuration(wire, proto::ChannelRole::sensors));
 }

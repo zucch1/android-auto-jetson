@@ -265,7 +265,8 @@ public:
         // over the handoff channel.
         if (night) arguments.insert(arguments.end(), {"--night-mode", "night"});
         // The consumer's wired runtime settings (#221, 1.11.0), validated by
-        // RuntimeSettings: --idr-recovery, --video-pacing, --video-delay-ms.
+        // RuntimeSettings: --idr-recovery, --video-pacing, --video-delay-ms,
+        // --driving-limits.
         arguments.insert(arguments.end(), runtime_arguments.begin(), runtime_arguments.end());
         std::vector<char*> argv;
         for (auto& argument : arguments) argv.push_back(argument.data());

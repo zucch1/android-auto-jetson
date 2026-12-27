@@ -69,13 +69,25 @@ core::Result<void> validate_service(const ServiceDescriptor& service) {
                 return malformed;
             }
         }
+        if (config->touchscreen && (config->touchscreen->width <= 0 || config->touchscreen->height <= 0)) {
+            return malformed;
+        }
         return {};
     }
     case ChannelRole::sensors: {
         const auto* config = std::get_if<SensorConfiguration>(&service.configuration);
-        if (config == nullptr || config->kinds.empty() || config->kinds.size() > 2
-            || (config->kinds.size() == 2 && config->kinds.back() != SensorKind::location)
-            || config->kinds.front() != SensorKind::night_mode) { return malformed; }
+        if (config == nullptr) { return malformed; }
+        // Night mode, then optionally driving status, then optionally location.
+        std::span<const SensorKind> rest{config->kinds};
+        const auto take = [&rest](SensorKind kind) {
+            const bool found = !rest.empty() && rest.front() == kind;
+            if (found) { rest = rest.subspan(1); }
+            return found;
+        };
+        if (!take(SensorKind::night_mode)) { return malformed; }
+        (void)take(SensorKind::driving_status);
+        (void)take(SensorKind::location);
+        if (!rest.empty()) { return malformed; }
         return {};
     }
     case ChannelRole::microphone: {
@@ -99,6 +111,28 @@ core::Result<void> validate_service(const ServiceDescriptor& service) {
         return Error{ErrorCode::protocol_unsupported_channel};
     }
     return malformed;
+}
+
+core::Result<void> validate_service_set(std::span<const ServiceDescriptor> services) {
+    bool driving_status = false;
+    std::optional<TouchscreenSize> touchscreen;
+    std::optional<TouchscreenSize> stream;
+    for (const auto& service : services) {
+        if (const auto* sensors = std::get_if<SensorConfiguration>(&service.configuration)) {
+            driving_status = driving_status
+                || std::find(sensors->kinds.begin(), sensors->kinds.end(), SensorKind::driving_status)
+                    != sensors->kinds.end();
+        } else if (const auto* input = std::get_if<ButtonConfiguration>(&service.configuration)) {
+            touchscreen = input->touchscreen;
+        } else if (const auto* video = std::get_if<VideoConfiguration>(&service.configuration);
+                   video != nullptr && !video->profiles.empty()) {
+            stream = TouchscreenSize{video->profiles.front().width, video->profiles.front().height};
+        }
+    }
+    if ((driving_status && !touchscreen) || (touchscreen && touchscreen != stream)) {
+        return Error{ErrorCode::protocol_malformed_message};
+    }
+    return {};
 }
 
 } // namespace aa::protocol

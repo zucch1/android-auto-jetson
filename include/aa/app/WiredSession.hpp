@@ -251,6 +251,9 @@ class WiredSession final {
     // Resolve the optional sensor at discovery, after the consumer has
     // had a chance to opt in. The sensor sink freezes the decision per link.
     void set_location_offer(std::function<bool()> offer) { location_offer_ = std::move(offer); }
+    // Asked in each service discovery that lists a touchscreen, and only then:
+    // true lists driving status beside it (#431, SensorSink::offer_driving_status).
+    void set_driving_status_offer(std::function<bool()> offer) { driving_status_offer_ = std::move(offer); }
     // Called just before each service discovery response is built (sessions
     // without content margins), so the owner can hand over the latest
     // request it received: a relink then carries it (#367).
@@ -392,6 +395,7 @@ class WiredSession final {
     };
     std::optional<DiscoveryInsets> discovery_insets_{};  // the latest accepted
     std::function<bool()> location_offer_{};
+    std::function<bool()> driving_status_offer_{};
     std::function<void()> before_discovery_{};
     std::optional<AdvertisedInsets> link_advertised_{};
     void reset_owned_av() noexcept;
