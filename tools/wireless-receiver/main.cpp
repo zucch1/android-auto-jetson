@@ -464,7 +464,7 @@ int run_managed(const Options& options, trust::ApprovedPhoneStore& store, helper
         if (service.resource_grants()) {
             sync_managed_video_broker(sockets->video_broker, service, wired.running());
             if (!wired.running()) {
-                if (service.screen_retiring_attachment() != 0) {
+                if (service.screen_retiring_attachment() != 0 && !wired.exiting()) {
                     service.report_screen_receiver_retired();
                 }
                 return;
@@ -505,6 +505,13 @@ int run_managed(const Options& options, trust::ApprovedPhoneStore& store, helper
             sockets->wired_video_generation = gen;
         }
     };
+    const auto held_ports = [&] {
+        std::vector<WiredCandidate> held;
+        for (auto* worker : {&wired, &probe}) {
+            if (const auto candidate = worker->held()) held.push_back(*candidate);
+        }
+        return held;
+    };
     Supervisor supervisor{SupervisorPorts{
         [&](core::Milliseconds wait) -> core::Result<void> {
             if (auto step = bus.value().cycle(wait); !step) return step.error();
@@ -514,7 +521,7 @@ int run_managed(const Options& options, trust::ApprovedPhoneStore& store, helper
         policy,
         [&]() -> const std::vector<trust::ApprovedPhone>& { return store.phones(); },
         [&](const std::optional<WiredCandidate>& last) {
-            return wired_available ? find_wired_candidates(store.phones(), last)
+            return wired_available ? find_wired_candidates(store.phones(), last, kUsbDevices, held_ports())
                                    : std::vector<WiredCandidate>{};
         },
         [&](const WiredCandidate& candidate) {
@@ -638,7 +645,7 @@ int run_managed(const Options& options, trust::ApprovedPhoneStore& store, helper
                                        }}, Supervisor::Clock::now());
         },
         [&] {
-            return wired_available && managed_mode ? find_unknown_wired(store.phones())
+            return wired_available && managed_mode ? find_unknown_wired(store.phones(), kUsbDevices, held_ports())
                                                    : std::vector<UnknownWired>{};
         },
         [&](const std::string& port) { return probe.start_probe(wired_executable, port, store_path); },
@@ -646,6 +653,11 @@ int run_managed(const Options& options, trust::ApprovedPhoneStore& store, helper
         [&] { (void)probe.stop(); },
         [&](const trust::WiredIdentity& identity) {
             return managed_mode && managed_enrolment.note_refused(identity).has_value();
+        },
+        [&] {
+            // Poll both, so each is reaped as soon as it can be.
+            const bool wired_exiting = wired.exiting();
+            return probe.exiting() || wired_exiting;
         },
     }};
     supervisor_ptr = &supervisor;

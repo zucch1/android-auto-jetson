@@ -80,6 +80,11 @@ struct Harness final {
     unsigned worker_stops{};
     unsigned idr_requests{};
     unsigned keyframes{};
+    // A stopped worker stays unreaped until the test clears worker_exiting (#520).
+    bool worker_lingers{};
+    bool worker_exiting{};
+    unsigned usb_scans{};
+    unsigned cycles{};
     bool spawn_fails{};
     unsigned wireless_runs{};
     unsigned releases{};
@@ -110,14 +115,19 @@ struct Harness final {
           use_fake_clock(fake_clock),
           supervisor(wr::SupervisorPorts{
               [this](aa::core::Milliseconds) -> aa::core::Result<void> {
+                  ++cycles;
                   if (on_cycle) on_cycle();
                   return {};
               },
               [this]() -> ipc::ControlService& { return service; },
               policy,
               [this]() -> const std::vector<aa::trust::ApprovedPhone>& { return approved; },
-              [this](const std::optional<wr::WiredCandidate>&) { return attached; },
+              [this](const std::optional<wr::WiredCandidate>&) {
+                  ++usb_scans;
+                  return attached;
+              },
               [this](const wr::WiredCandidate&) {
+                  EXPECT_FALSE(worker_exiting) << "second USB worker before the first is gone";
                   if (spawn_fails) return false;
                   if (on_worker_start) on_worker_start();
                   ++worker_starts;
@@ -126,7 +136,10 @@ struct Harness final {
               },
               [this] { return worker_running; },
               [this] {
-                  if (worker_running) ++worker_stops;
+                  if (worker_running) {
+                      ++worker_stops;
+                      worker_exiting = worker_lingers;
+                  }
                   worker_running = false;
               },
               [this] { ++idr_requests; },
@@ -152,6 +165,8 @@ struct Harness final {
               },
               [this] { ++keyframes; },
               [this] { return on_worker_status ? on_worker_status() : true; },
+              {}, {}, {}, {}, {},
+              [this] { return worker_exiting; },
           }, arbitration) {
         credentials.add_connection(owner, kUid);
         credentials.set_owner(name, owner);
@@ -356,6 +371,104 @@ TEST(ManagedSupervisor, SleepWaitsForWiredWorkerAndAbortNeverRestartsIt) {
     h.step(3);
     EXPECT_EQ(h.worker_starts, 1U);
     ASSERT_TRUE(h.service.start_session(h.owner, 42, "wired", {7}));
+    h.step();
+    EXPECT_EQ(h.worker_starts, 2U);
+}
+
+// #520: a killed worker the kernel still holds. The loop keeps dispatching bus
+// calls, reports the transport as held, and starts nothing until it is gone.
+TEST(ManagedSupervisor, SlowWorkerExitKeepsDispatchingAndStaysReportedUntilItIsGone) {
+    Harness h{fast_policy(), true, {ipc::ResourceMode::managed, "org.custom.Consumer"}};
+    prepare_managed(h);
+    h.attach();
+    h.worker_lingers = true;
+    ASSERT_TRUE(h.service.start_session(h.owner, 42, "wired", {7}));
+    h.step();
+    ASSERT_TRUE(h.worker_running);
+    const auto grant = h.service.grant_resource(h.owner, 42, "screen", 0, 0, {});
+    ASSERT_TRUE(grant);
+    const auto attachment = h.service.on_screen_attached();
+    ASSERT_TRUE(h.service.try_activate_screen());
+
+    ASSERT_TRUE(h.service.release_all(h.owner, 42, 60000, "sleep"));
+    h.step();
+    ASSERT_TRUE(h.worker_exiting);
+    EXPECT_FALSE(h.service.screen_gate_open());
+    ASSERT_TRUE(h.service.confirm_screen_retired(h.owner, 42, grant.value(), attachment));
+    const auto scans = h.usb_scans;
+    const auto cycles = h.cycles;
+    h.step(5);
+    EXPECT_EQ(h.cycles, cycles + 5);
+    EXPECT_EQ(h.usb_scans, scans);
+    auto status = h.service.get_resources(h.owner).value();
+    EXPECT_EQ(status.at("barrier.outcome"), "revoking");
+    EXPECT_NE(status.at("barrier.revoking").find("transport"), std::string::npos);
+    EXPECT_EQ(status.at("screen.state"), "revoking");
+    EXPECT_EQ(h.reports, std::vector<std::string>{"USB worker still exiting after SIGKILL"});
+
+    h.worker_exiting = false;
+    h.step();
+    status = h.service.get_resources(h.owner).value();
+    EXPECT_EQ(status.at("barrier.outcome"), "released");
+    EXPECT_NE(status.at("screen.state"), "revoking");
+    EXPECT_EQ(h.worker_stops, 1U);
+}
+
+TEST(ManagedSupervisor, NewSelectionsWaitForASlowWorkerExit) {
+    for (const bool wired : {true, false}) {
+        SCOPED_TRACE(wired);
+        Harness h{fast_policy(), true, {ipc::ResourceMode::managed, "org.custom.Consumer"}};
+        prepare_managed(h);
+        h.attach();
+        h.worker_lingers = true;
+        ASSERT_TRUE(h.service.start_session(h.owner, 42, "wired", {7}));
+        h.step();
+        if (wired) {
+            ASSERT_TRUE(h.supervisor.request_restart());
+        } else {
+            ASSERT_TRUE(h.service.start_session(h.owner, 42, "wireless", {8}));
+        }
+        const auto selection = h.service.selected_session();
+        h.step(5);
+        ASSERT_TRUE(h.worker_exiting);
+        EXPECT_EQ(h.worker_starts, 1U);
+        EXPECT_EQ(h.wireless_runs, 0U);
+        EXPECT_FALSE(h.policy.active_transport);
+        EXPECT_EQ(h.service.selected_session(), selection);
+
+        h.worker_exiting = false;
+        h.step(2);
+        EXPECT_EQ(h.worker_starts, wired ? 2U : 1U);
+        EXPECT_EQ(h.wireless_runs, wired ? 0U : 1U);
+    }
+}
+
+TEST(ManagedSupervisor, StandaloneRunsWirelessButNoWiredWorkerDuringASlowExit) {
+    Harness h{fast_policy(), true};
+    h.approve_wired();
+    h.attach();
+    h.start();
+    h.step();
+    ASSERT_EQ(h.worker_starts, 1U);
+    h.worker_lingers = true;
+    ASSERT_TRUE(h.service.stop_projection(h.owner));
+    h.step();
+    ASSERT_TRUE(h.worker_exiting);
+
+    h.approve_wireless(9, kWirelessA);
+    ASSERT_TRUE(h.service.start_projection(h.owner));
+    const auto scans = h.usb_scans;
+    h.wireless = [&](const wr::WirelessKeep& keep) {
+        // The attached wired phone does not take over from a waiting run yet.
+        EXPECT_TRUE(keep(h.service.state(), std::nullopt));
+        return 0;
+    };
+    h.step(3);
+    EXPECT_EQ(h.wireless_runs, 3U);
+    EXPECT_EQ(h.worker_starts, 1U);
+    EXPECT_EQ(h.usb_scans, scans);
+
+    h.worker_exiting = false;
     h.step();
     EXPECT_EQ(h.worker_starts, 2U);
 }

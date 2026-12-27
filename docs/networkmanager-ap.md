@@ -165,6 +165,15 @@ Recovery first successfully enumerates `nft list tables inet`; failure is not
 treated as absence. An existing reserved table must then be readable and tagged.
 Installation uses **create table**, not idempotent add, so a concurrently created
 foreign table cannot be adopted by the install transaction.
+The tag must be the table's own comment; the same text on a rule does not count.
+
+An install or removal that reports failure or times out may still have taken
+effect (#519). The helper then lists the table again: it removes a tagged one,
+leaves a foreign one alone, and accepts absence. While that listing or removal
+fails, the AP stays unavailable and the worker retries on each sweep. No AP of
+its own is up at that point, so this cleanup does not wait for the device to be
+inactive. One last attempt is made at service stop; a table left behind after
+that is reconciled by the next acquire, once the device is inactive.
 
 Production subprocesses use `posix_spawn` with absolute `/usr/sbin/iw` or
 `/usr/sbin/nft`, explicit argument vectors, bounded output and a minimal fixed

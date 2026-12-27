@@ -28,6 +28,13 @@ Negotiator::open(const protocol::ChannelOpenRequest& request) {
     return protocol::ChannelOpenResponse{protocol::ChannelOpenStatus::success};
 }
 
+void Negotiator::close(protocol::ServiceKey service) noexcept {
+    if (!service) { return; }
+    if (const auto found = routes_.find(service.value); found != routes_.end()) {
+        found->second.opened = false;
+    }
+}
+
 const Negotiator::Route* Negotiator::opened_route(protocol::ServiceKey service) const {
     const auto found = routes_.find(service.value);
     if (!service || found == routes_.end() || !found->second.opened

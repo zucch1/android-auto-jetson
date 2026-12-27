@@ -20,6 +20,10 @@ public:
         : send_(std::move(send)), service_(std::move(descriptor), *this) {}
 
     [[nodiscard]] core::Result<void> on_message(const protocol::MessageView& message) override;
+    // Ends active subscriptions when the phone closes the sensor channel on
+    // the current link, while keeping the saved manual day/night choice and
+    // this link's location offer so reopening and re-subscribing works.
+    void on_channel_close() noexcept override;
     // Live day/night (#221). Once the phone has requested night mode on this
     // link, sends one night-mode batch (true). Before that request - before
     // the sensor channel is open, or after link_reset() - it only stores the
@@ -33,10 +37,8 @@ public:
     // A new link must request each sensor again. Keep the manual theme,
     // but re-evaluate GNSS availability on the next discovery.
     void link_reset() noexcept {
-        night_mode_requested_ = false;
+        on_channel_close();
         location_offered_.reset();
-        location_period_.reset();
-        last_fix_ = last_send_ = 0;
     }
     [[nodiscard]] bool offer_location(bool available) noexcept {
         if (!location_offered_) location_offered_ = available;

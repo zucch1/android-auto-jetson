@@ -217,8 +217,20 @@ struct SupervisorPorts final {
     std::function<void()> stop_probe{};
     // Makes `identity` the directory's wired candidate (WiredEnrolment::note_refused).
     std::function<bool(const trust::WiredIdentity&)> note_candidate{};
+    // True while a stopped USB worker (wired or probe) is not confirmed gone
+    // (#520): SIGKILL cannot end one the kernel holds in a USB reset. Never
+    // blocks, and reaps it once it can. Empty: stopping always reaps.
+    std::function<bool()> usb_worker_exiting{};
 };
 
+// A stopped USB worker that is still exiting (#520). The supervisor keeps
+// dispatching and polls it once a turn. Until it is gone:
+// - no wired worker or probe starts, and USB is not scanned (the worker still
+//   holds the device, and reading its descriptors would block on it);
+// - standalone may run wireless, which needs nothing the worker holds;
+// - managed starts nothing: the worker counts as `transport` in the release
+//   summary and the receiver half of the screen's retirement is withheld,
+//   because the process that had the picture is not confirmed gone.
 class Supervisor final {
 public:
     using Clock = TransportArbiter::Clock;
@@ -237,6 +249,7 @@ public:
             ports_.report("session bus dispatch", cycled.error().code());
             return 1;
         }
+        refresh_usb_exiting();
         // Both modes read the answers this turn's bus calls produced and
         // settle live settings before dispatching (review of #439 round 2).
         if (ports_.worker_status) (void)ports_.worker_status();
@@ -347,11 +360,36 @@ public:
         return found->second.phase;
     }
 
-    // Ends a running probe (the supervisor is stopping). stop_probe reaps it.
+    // Ends a running probe (the supervisor is stopping).
     void stop_approval() { end_probe(); }
 
 private:
+    // The one place that asks the port, so every decision in a turn agrees.
+    void refresh_usb_exiting() {
+        const bool exiting = ports_.usb_worker_exiting && ports_.usb_worker_exiting();
+        if (exiting && !usb_exiting_) ports_.report("USB worker still exiting after SIGKILL", ErrorCode::timeout);
+        if (exiting != usb_exiting_) next_scan_ = {};  // the last scan is old by now
+        usb_exiting_ = exiting;
+        if (!exiting && worker_retiring_) {
+            worker_retiring_ = false;
+            ports_.service().report_screen_receiver_retired();
+        }
+        // Counts as transport in the release summary until it is reaped.
+        ports_.service().set_usb_worker_active(probing_.has_value() || usb_exiting_);
+    }
+
+    [[nodiscard]] bool approval_fenced() {
+        auto& service = ports_.service();
+        const auto* grants = service.resource_grants();
+        return !grants || grants->barrier_raised() || !service.registered_consumer().value;
+    }
+
     void scan_managed_usb() {
+        refresh_usb_exiting();
+        if (usb_exiting_) {
+            if (approval_fenced()) end_probe();
+            return;
+        }
         const auto time = now();
         if (time < next_scan_) return;
         next_scan_ = time + arbiter_.policy().scan_interval;
@@ -391,8 +429,8 @@ private:
     //   4. A request closed because the consumer went away is not an answer:
     //      the next registered consumer is asked again.
     //   5. Nothing probes between ReleaseAll (or registration loss, which raises
-    //      the barrier too) and ResumeGrants. A running probe is stopped and
-    //      reaped at once and its attachment forgotten, so it is probed again
+    //      the barrier too) and ResumeGrants. A running probe is stopped at
+    //      once and its attachment forgotten, so it is probed again
     //      after ResumeGrants; until it has been reaped it counts as transport
     //      in the release summary. A prompt already open stays open: it holds
     //      no device, and a yes only writes the approval, which StartSession
@@ -403,7 +441,7 @@ private:
         if (ports_.poll_probe) (void)ports_.poll_probe();
         watched_.erase(*probing_);
         probing_.reset();
-        ports_.service().set_usb_probe_active(false);
+        refresh_usb_exiting();
     }
 
     void tick_approval(Clock::time_point time) {
@@ -412,9 +450,9 @@ private:
             return;
         }
         auto& service = ports_.service();
-        const auto* grants = service.resource_grants();
-        const bool fenced = !grants || grants->barrier_raised() || !service.registered_consumer().value;
+        const bool fenced = approval_fenced();
         if (fenced) end_probe();
+        if (usb_exiting_) return;
         const auto unknown = ports_.scan_unknown_wired();
         if (probing_) {
             auto& entry = watched_[*probing_];
@@ -441,7 +479,7 @@ private:
                 }
                 entry.absent_since.reset();
                 probing_.reset();
-                service.set_usb_probe_active(false);
+                refresh_usb_exiting();
             }
         }
         // Presence: an attachment ends once its port has held none of its
@@ -484,19 +522,19 @@ private:
                 }
             }
         }
-        if (probing_ || fenced) return;
+        if (probing_ || usb_exiting_ || fenced) return;
         for (const auto& device : unknown) {
             if (watched_.contains(device.port)) continue;
             Watched entry{};
             entry.fingerprints.push_back(device.fingerprint);
             entry.started = time;
             // Counted before the spawn, so no release in between misses it.
-            service.set_usb_probe_active(true);
+            service.set_usb_worker_active(true);
             if (ports_.start_probe(device.port)) {
                 probing_ = device.port;
             } else {
                 entry.phase = ApprovalPhase::no_candidate;
-                service.set_usb_probe_active(false);
+                service.set_usb_worker_active(false);
                 ports_.report("wired enrolment probe", ErrorCode::transport_unavailable);
             }
             watched_.emplace(device.port, std::move(entry));
@@ -534,8 +572,10 @@ private:
                 ports_.stop_wired();
                 next_scan_ = {};  // the phone may have re-enumerated
             }
+            refresh_usb_exiting();
+            worker_retiring_ = usb_exiting_;
             service.on_screen_session_ended();
-            service.report_screen_receiver_retired();
+            if (!worker_retiring_) service.report_screen_receiver_retired();
             // Close the old video connection before the next bus call: a
             // ConfirmScreenRetired there would finish the retirement and leave
             // nothing that tells the video owner to close it.
@@ -547,7 +587,7 @@ private:
             return std::nullopt;
         }
         if (!selected) {
-            if (service.screen_retiring_attachment() != 0) {
+            if (service.screen_retiring_attachment() != 0 && !worker_retiring_) {
                 service.report_screen_receiver_retired();
             }
             return std::nullopt;
@@ -559,7 +599,10 @@ private:
             service.end_session(*selected);
             return std::nullopt;
         }
+        // The selection stays queued until the old worker is confirmed gone.
+        if (worker_retiring_) return std::nullopt;
         if (selected->transport == ipc::ProjectionTransport::wired) {
+            if (usb_exiting_) return std::nullopt;
             const auto candidate = std::find_if(attached_.begin(), attached_.end(), [&](const auto& row) {
                 return row.phone == selected->phone;
             });
@@ -645,6 +688,8 @@ private:
 
     // Scans at most every scan_interval. Returns the allowed candidate, if any.
     std::optional<WiredCandidate> allowed_candidate(const std::vector<trust::ApprovedPhone>& approved) {
+        refresh_usb_exiting();
+        if (usb_exiting_) return std::nullopt;
         const auto current_time = now();
         if (!ports_.policy.wired || current_time < next_scan_) return std::nullopt;
         next_scan_ = current_time + arbiter_.policy().scan_interval;
@@ -706,6 +751,10 @@ private:
     bool restart_requested_{};
     std::map<std::string, Watched> watched_{};
     std::optional<std::string> probing_{};
+    // As of the last refresh_usb_exiting().
+    bool usb_exiting_{};
+    // Managed: the worker that had the picture is the one still exiting.
+    bool worker_retiring_{};
 };
 
 } // namespace aa::wireless_receiver
