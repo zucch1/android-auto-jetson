@@ -204,14 +204,18 @@ def streams_closed():
 @contextmanager
 def acting_as(user):
     """With the file rights of this user, who controls every folder on the way to these files."""
-    before = os.geteuid(), os.getegid()
+    before, groups = (os.geteuid(), os.getegid()), os.getgroups()
     try:
+        if before[0] == 0:  # else it may not, and need not
+            os.setgroups([])
         os.setegid(user.pw_gid)
         os.seteuid(user.pw_uid)
         yield
     finally:
         os.seteuid(before[0])
         os.setegid(before[1])
+        if before[0] == 0:
+            os.setgroups(groups)
 
 
 def written(path, user):
