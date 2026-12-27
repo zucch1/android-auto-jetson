@@ -14,6 +14,7 @@
 #include <condition_variable>
 #include <limits>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -604,6 +605,72 @@ make_libusb_link_factory_with_clock(LibusbClock clock) {
     return std::unique_ptr<AoaLinkFactory>(std::move(factory));
 }
 
+core::Result<void>
+leave_accessory_mode_with_clock(const UsbDeviceSelector &selector, const core::Deadline &deadline,
+                                const std::function<void(std::string_view)> &reset_status,
+                                const LibusbClock &clock) {
+    using Time = core::Deadline::Clock::time_point;
+    if (auto validated = validate_selector(selector); !validated) {
+        return validated.error();
+    }
+    LibusbSession session;
+    if (auto started = session.start(); !started) {
+        return started.error();
+    }
+    const auto now = [&] { return clock.now ? clock.now() : core::Deadline::Clock::now(); };
+    AoaRecovery recovery;
+    recovery.reset_status = reset_status;
+    std::optional<Time> absent_since;
+    for (;;) {
+        if (auto checked = deadline.check(); !checked) {
+            return checked.error();
+        }
+        Enumeration enumeration;
+        if (auto enumerated = enumeration.run(session.api(), session.context()); !enumerated) {
+            return enumerated.error();
+        }
+        const auto &candidates = enumeration.candidates();
+        const auto found =
+            std::find_if(candidates.begin(), candidates.end(),
+                         [&](const auto &candidate) { return matches(selector, candidate); });
+        if (found == candidates.end()) {
+            if (!absent_since) {
+                absent_since = now();
+            } else if (now() - *absent_since >= std::chrono::milliseconds{kLeftAccessoryMs.count}) {
+                return {};
+            }
+        } else if (!is_aoa_device(found->snapshot)) {
+            return {};
+        } else if (!is_supported_accessory(found->snapshot)) {
+            return Error{ErrorCode::transport_unavailable};
+        } else {
+            absent_since.reset();
+            const auto since = now() - recovery.last_reset;
+            if (recovery.resets == 0 ||
+                (recovery.resets < kMaxResets &&
+                 since >= std::chrono::milliseconds{kResetRetryMs.count})) {
+                ++recovery.resets;
+                const auto reset = reset_device(session.api(), found->device, &recovery);
+                recovery.last_reset = now();
+                // Gone during the reset is what leaving looks like.
+                if (!reset && reset.error().code() != ErrorCode::transport_closed &&
+                    reset.error().code() != ErrorCode::transport_unavailable) {
+                    return reset.error();
+                }
+                continue;
+            }
+            if (since >= std::chrono::milliseconds{kResetReenumWaitMs.count}) {
+                return Error{ErrorCode::timeout};
+            }
+        }
+        if (clock.wait_until) {
+            clock.wait_until(now() + kReenumPollInterval, deadline.cancellation);
+        } else {
+            wait_for_reenumeration(deadline);
+        }
+    }
+}
+
 core::Result<void> validate_selector(const UsbDeviceSelector &selector) {
     const std::string &port = selector.port_context;
     if (port.empty() || port.size() > 64) {
@@ -693,6 +760,12 @@ core::Result<void> reset_port_device(const UsbDeviceSelector &selector) {
         return Error{ErrorCode::transport_unavailable};
     }
     return reset_device(session.api(), found->device);
+}
+
+core::Result<void> leave_accessory_mode(const UsbDeviceSelector &selector,
+                                        const core::Deadline &deadline,
+                                        const std::function<void(std::string_view)> &reset_status) {
+    return usb_adapter::leave_accessory_mode_with_clock(selector, deadline, reset_status, {});
 }
 
 } // namespace aa::transport

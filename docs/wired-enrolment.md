@@ -76,6 +76,11 @@ outstanding request without writing anything.
   configure that window (1–120000 ms).
 - With no approval inside the window (or `--duration-ms`), it logs
   `wired_enrolment_closed` and exits 3, as without the flag.
+- While the request is open it takes the refused phone out of accessory mode and
+  logs `enrol_phone_released`. Otherwise the phone keeps a USB car session open and
+  drops the next Wi-Fi session with it (#539). This takes up to 17 s, and the
+  receiver serves the bus and does not exit until it has ended. A stop signal
+  skips it.
 - If admission succeeds, enrolment closes before the session starts. Pairing
   requests are then refused again, and `ForgetPhone` goes through the session
   path.
@@ -112,7 +117,8 @@ The packaged supervisor in managed mode does not use `--wired-enrolment` or
 cannot serve the contract. Instead, the supervisor gives each attached USB
 device that matches no approved phone one probe (`aa-wired-receiver
 --managed-enrol-probe`, internal). The probe switches the device to accessory
-mode, lets the store decide and exits, with no session, audio or video. When
+mode, lets the store decide, returns the phone to phone mode and exits, with no
+session, audio or video. When
 admission refuses the phone, the probe hands the captured identity to the
 supervisor over the private fd 3 channel; it is never logged. The supervisor's
 directory is this same `app::WiredEnrolment`, sharing the supervisor's

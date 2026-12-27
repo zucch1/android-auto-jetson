@@ -316,9 +316,9 @@ public:
     }
 
     // Managed wired approval (#455): the enrolment probe. The worker switches
-    // the phone on `port` to accessory mode, lets the store decide and exits;
-    // it never starts a session, opens audio or video, or uses the bus. A
-    // refused identity arrives on fd 3 (receive_candidate).
+    // the phone on `port` to accessory mode, lets the store decide, returns the
+    // phone to phone mode (#539) and exits; it never starts a session, opens
+    // audio or video, or uses the bus. A refused identity arrives on fd 3.
     [[nodiscard]] bool start_probe(const std::filesystem::path& executable, const std::string& port,
                                    const std::filesystem::path& store) {
         if (alive()) return false;
@@ -364,6 +364,12 @@ public:
         if (video_handoff_fd_ >= 0) candidate = tools::receive_enrol_candidate(video_handoff_fd_);
         close_handoff();
         return candidate;
+    }
+
+    // The same identity while the probe still returns the phone to phone mode
+    // (#539). Never blocks. An identity read here is not reported again.
+    [[nodiscard]] std::optional<trust::WiredIdentity> probe_candidate() const {
+        return video_handoff_fd_ >= 0 ? tools::receive_enrol_candidate(video_handoff_fd_) : std::nullopt;
     }
 
     [[nodiscard]] bool send_video_client(int client_fd, int state_fd,

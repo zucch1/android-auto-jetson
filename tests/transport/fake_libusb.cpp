@@ -371,8 +371,9 @@ int libusb_get_port_numbers(ua::LibusbDevice *dev, std::uint8_t *ports, int port
     if (ports_length < 2) {
         return ua::kLibusbErrorIo;
     }
+    const char *port = ::getenv("AA_FAKE_LIBUSB_PORT"); // 1-2.<port>, 1 by default
     ports[0] = 2;
-    ports[1] = 1;
+    ports[1] = static_cast<std::uint8_t>(port == nullptr ? 1 : std::atoi(port));
     return 2;
 }
 

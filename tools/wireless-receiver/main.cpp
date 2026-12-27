@@ -691,6 +691,7 @@ int run_managed(const Options& options, trust::ApprovedPhoneStore& store, helper
             const bool wired_exiting = wired.exiting();
             return probe.exiting() || wired_exiting;
         },
+        [&] { return probe.probe_candidate(); },
     }};
     supervisor_ptr = &supervisor;
     log_line("{\"event\":\"ready\",\"state\":\"pairing_only\"}");

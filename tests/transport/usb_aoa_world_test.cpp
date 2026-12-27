@@ -378,6 +378,74 @@ TEST(UsbAoaWorld, PhoneUnpluggedAfterAResetTimesOutWithoutMoreResets) {
     EXPECT_EQ(run.resets, (Times{0ms}));
 }
 
+// #539: a phone left in accessory mode keeps a car session open.
+struct LeaveRun final {
+    using TimePoint = aa::core::Deadline::Clock::time_point;
+
+    aa::core::Result<void> leave(std::chrono::milliseconds stop_at = std::chrono::hours{1}) {
+        aa::core::CancellationSource stop;
+        return ua::leave_accessory_mode_with_clock(
+            tr::UsbDeviceSelector{"1-2.1"}, {TimePoint::max(), stop.get_token()},
+            [this](std::string_view status) {
+                if (status == "issued") resets.push_back(elapsed());
+            },
+            {[this] { return now; },
+             [&](TimePoint until, const aa::core::CancellationToken &) {
+                 now = until;
+                 if (elapsed() >= stop_at) stop.request_stop();
+             }});
+    }
+    [[nodiscard]] std::chrono::milliseconds elapsed() const {
+        return std::chrono::duration_cast<std::chrono::milliseconds>(now - start);
+    }
+
+    const TimePoint start{std::chrono::seconds{100}};
+    TimePoint now{start};
+    Times resets;
+};
+
+TEST(UsbAoaWorld, LeavingAccessoryModeResetsUntilThePhoneIsBackAndNeverSwitches) {
+    set_scenario("debounced-accessory-4");
+    LeaveRun run;
+    EXPECT_TRUE(run.leave());
+    EXPECT_EQ(run.resets, (Times{0ms, 3s, 6s, 9s, 12s}));
+    EXPECT_LT(run.elapsed(), 13s);
+    const auto log = read_log();
+    EXPECT_FALSE(contains(log, "libusb_control_transfer"));
+    EXPECT_FALSE(contains(log, "libusb_claim_interface"));
+}
+
+TEST(UsbAoaWorld, LeavingAccessoryModeLeavesOtherDevicesAloneAndIsBounded) {
+    for (const auto *scenario : {"happy", "absent", "unsupported-accessory"}) {
+        SCOPED_TRACE(scenario);
+        set_scenario(scenario);
+        LeaveRun run;
+        EXPECT_EQ(run.leave().has_value(), std::string{scenario} != "unsupported-accessory");
+        EXPECT_TRUE(run.resets.empty());
+        EXPECT_LE(run.elapsed(), 2s);
+    }
+    set_scenario("vanishes-on-reset");
+    LeaveRun gone;
+    EXPECT_TRUE(gone.leave());
+    EXPECT_EQ(gone.resets, (Times{0ms}));
+    EXPECT_EQ(gone.elapsed(), 2s);
+
+    set_scenario("persistent-accessory");
+    LeaveRun stuck;
+    const auto left = stuck.leave();
+    ASSERT_FALSE(left);
+    EXPECT_EQ(left.error().code(), ErrorCode::timeout);
+    EXPECT_EQ(stuck.resets, (Times{0ms, 3s, 6s, 9s, 12s}));
+    EXPECT_EQ(stuck.elapsed(), 17s);
+
+    set_scenario("persistent-accessory");
+    LeaveRun cancelled;
+    const auto stopped = cancelled.leave(4s);
+    ASSERT_FALSE(stopped);
+    EXPECT_EQ(stopped.error().code(), ErrorCode::cancelled);
+    EXPECT_EQ(cancelled.elapsed(), 4s);
+}
+
 TEST(UsbAoaWorld, FailedStartupResetReturnsTypedError) {
     set_scenario("reset-fails");
     const auto link = tr::connect_usb_aoa(tr::UsbDeviceSelector{"1-2.1"}, {}, admit_all());

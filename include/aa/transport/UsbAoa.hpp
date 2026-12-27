@@ -186,4 +186,14 @@ create_usb_aoa_endpoint(const UsbDeviceSelector &selector, const AoaAccessoryInf
 // re-enumerates afterwards: callers must re-discover, never reuse handles.
 [[nodiscard]] core::Result<void> reset_port_device(const UsbDeviceSelector &selector);
 
+// Takes a phone out of accessory mode, which ends the car session it opened
+// for the switch (#539). Closing our handle does not: the phone keeps that
+// session, and drops the next Wi-Fi session together with it. Resets the
+// device like a reconnect does (#505), because Android ignores a reset for
+// about 10 s after the switch. Succeeds once the port shows phone mode or stays
+// empty, at once when nothing there is in accessory mode. Never switches.
+[[nodiscard]] core::Result<void> leave_accessory_mode(
+    const UsbDeviceSelector &selector, const core::Deadline &deadline = {},
+    const std::function<void(std::string_view)> &reset_status = {});
+
 } // namespace aa::transport
