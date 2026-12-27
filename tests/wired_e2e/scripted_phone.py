@@ -59,6 +59,10 @@ def touch(phone, token=0):
         sender.sendall(struct.pack('!4sHHIIII', b'AAI1', 1, 24, 2, 815, 312, 0))
         assert select.select([phone.stdout], [], [], 2)[0]
         assert json.loads(phone.stdout.readline()) == dict(event='touch', action='down', x=815, y=312)
+    if token:
+        # The sender left mid-press, so the phone gets the finger-up (#521).
+        assert select.select([phone.stdout], [], [], 2)[0]
+        assert json.loads(phone.stdout.readline()) == dict(event='touch', action='up', x=815, y=312)
 
 
 def sound(*, silent=False):
