@@ -234,6 +234,31 @@ only the fallback (it is the display of a manually started second session, not
 the owner's session). The same environment is used by `--readiness-only`, so the
 `xrandr` evidence and the measured display are the same one.
 
+### Live video comparison windows (`aa_live_matrix.py`)
+
+`tools/perf/aa_live_matrix.py` runs #85's wired live comparison on the Jetson
+across `software`, `nvdec_cpu`, `gpu_upload`, and `gpu_zero_copy` (`gpu_blit`
+is recorded as `BLOCKED`, and `1440p60` is omitted by default as out of v1.0).
+Each passing cell runs 30 s idle power, a 600 s uninstrumented drive smoke, a
+30 s pre-soak quiet wait (allowed unchanged by `aa_soak_chain.py`), the 1800 s
+comparison stage with `--video-pacing`, and 30 s idle power (~42.5–43.5 min per
+passing cell).
+
+Run one row per ~3.5–4 h window against the same `--out` directory (720p30,
+1080p30, then 1080p60 — 5 runnable cells each, ~3.5 h per row, ~10.5–11 h
+total):
+
+```sh
+python3 -B tools/perf/aa_live_matrix.py --out "$OUT" --build-dir "$BUILD_DIR" \
+    --phone-serial "$SERIAL" --media-uri "$MEDIA" --media-component "$PKG/$ACT" \
+    --display-env ":0" --row 720p30 --time-limit-minutes 240
+# Repeat with --row 1080p30, then --row 1080p60 (same --out resumes cleanly).
+```
+
+Use `--cell NAME` to rerun a single disturbed cell; the closing
+`*-software-again` baseline is held until the row's other runnable cells are
+final.
+
 ## Measurement sources
 
 The collector runs on the target and reads only procfs/sysfs plus the receiver's

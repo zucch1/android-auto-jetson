@@ -21,14 +21,18 @@ class VideoSetup:
     profile: str  # WIDTHxHEIGHT@FPS:CODEC, what the phone must negotiate
     offer: str | None = None  # --video-profiles of both programs
     video_path: str | None = None  # --video-path of the display
+    exact: bool = False  # receiver --exact-video-profiles (no fallback profile appended)
 
     @property
     def receiver_flags(self) -> list[str]:
-        return ["--video-profiles", self.offer] if self.offer else []
+        if not self.offer:
+            return []
+        return ["--video-profiles", self.offer, *(["--exact-video-profiles"] if self.exact else [])]
 
     @property
     def display_flags(self) -> list[str]:
-        return ([f"--video-path={self.video_path}"] if self.video_path else []) + self.receiver_flags
+        offer = ["--video-profiles", self.offer] if self.offer else []
+        return ([f"--video-path={self.video_path}"] if self.video_path else []) + offer
 
 
 DEFAULT = "default"
@@ -47,7 +51,7 @@ LIVE_PROFILES = {"720p30": "1280x720@30:h264", "1080p30": "1920x1080@30:h264",
 for row, profile in LIVE_PROFILES.items():
     for path in ("software", "nvdec_cpu", "gpu_upload", "gpu_zero_copy"):
         name = f"{row}-{path}"
-        SETUPS[name] = VideoSetup(name, profile, offer=profile, video_path=path)
+        SETUPS[name] = VideoSetup(name, profile, offer=profile, video_path=path, exact=True)
 
 
 def profile_name(event: dict) -> str:

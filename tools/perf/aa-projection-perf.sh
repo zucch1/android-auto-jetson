@@ -325,6 +325,13 @@ REMOTE_ENV+=" export DISPLAY=${DISPLAY_TARGET};"
 if [[ -n "$XAUTHORITY_TARGET" ]]; then
     REMOTE_ENV+=" export XAUTHORITY=${XAUTHORITY_TARGET};"
 fi
+# Forward graphics variables (QT_*, QSG_*, __GL*, LIBGL*) so remote stages
+# inherit the same graphics environment as the local drive smoke.
+while IFS= read -r gfx_var; do
+    [[ "$gfx_var" =~ ^(QT_|QSG_|__GL|LIBGL)[A-Za-z0-9_]*$ ]] || continue
+    printf -v gfx_val '%q' "${!gfx_var}"
+    REMOTE_ENV+=" export ${gfx_var}=${gfx_val};"
+done < <(compgen -e)
 
 remote() { timeout 30 ssh "${SSH_OPTS[@]}" "$HOST" "${REMOTE_ENV} $*"; }
 

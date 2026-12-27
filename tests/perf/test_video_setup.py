@@ -141,6 +141,10 @@ def test_the_chain_passes_the_setup_to_each_stage() -> None:
 def test_the_launcher_gates_on_the_setup_and_forwards_it() -> None:
     for name in video_setup.SETUPS:
         subprocess.run([sys.executable, "-B", str(ROOT / "tools/perf/aa_video_setup.py"), name], check=True)
+    for row, profile in video_setup.LIVE_PROFILES.items():
+        setup = video_setup.SETUPS[f"{row}-gpu_zero_copy"]
+        assert setup.receiver_flags == ["--video-profiles", profile, "--exact-video-profiles"], setup
+        assert setup.display_flags == ["--video-path=gpu_zero_copy", "--video-profiles", profile], setup
     with tempfile.TemporaryDirectory(prefix="video-setup-") as directory:
         root = Path(directory)
         stub_dir, log = launcher_fixture.stub_ssh(root)
