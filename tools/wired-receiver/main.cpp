@@ -1369,7 +1369,14 @@ int receiver_session(int argc, char **argv, ResumableControl &resumable) {
             open_token = managed_screen_open_token;
         }
         const auto set_input = [&](bool visible) {
-            const auto dropped = input_queue.set_gate(visible, open_token);
+            std::vector<aa::ipc::InputEvent> releases;
+            const auto dropped =
+                input_queue.set_gate(visible, open_token, !visible ? &releases : nullptr);
+            if (!visible && !session.outbound_in_progress()) {
+                for (const auto &release : releases) {
+                    (void)session.submit_input(release);
+                }
+            }
             if (!visible) {
                 g_managed_idr.store(false);
                 g_forced_keyframe.store(false);
@@ -1923,6 +1930,7 @@ int receiver_session(int argc, char **argv, ResumableControl &resumable) {
                     if (event.error().code() == aa::ErrorCode::timeout) {
                         continue;
                     }
+                    input_queue.release_held();
                     break;
                 }
                 input_queue.push(event.value());
@@ -2049,6 +2057,7 @@ int receiver_session(int argc, char **argv, ResumableControl &resumable) {
              ",\"channel_opens\":" + std::to_string(session.channel_opens()) +
              ",\"version_responses\":" + std::to_string(session.version_responses()) +
              ",\"unhandled_controls\":" + std::to_string(session.unhandled_controls()) +
+             ",\"input_dropped\":" + std::to_string(input_queue.dropped()) +
              // Compare with the silence limit; -1 means no ping was answered (#504).
              ",\"slowest_ping_ms\":" + std::to_string(session.slowest_ping().value_or(std::chrono::milliseconds{-1}).count()) + "}");
     if (const auto *writer = aa::wired_receiver::active_stdout_log.load();

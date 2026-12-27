@@ -112,8 +112,14 @@ struct Runtime final {
             if (visible && on_before_screen_gate_open_for_test) {
                 on_before_screen_gate_open_for_test();
             }
-            const auto input_dropped =
-                queued_input.set_gate(visible, bus.service().screen_open_token());
+            std::vector<ipc::InputEvent> releases;
+            const auto input_dropped = queued_input.set_gate(
+                visible, bus.service().screen_open_token(), !visible ? &releases : nullptr);
+            if (!visible && recovery_session && !recovery_session->outbound_in_progress()) {
+                for (const auto& release : releases) {
+                    (void)recovery_session->submit_input(release);
+                }
+            }
             log_line_nonblocking(std::string{"{\"event\":\"screen_gate\",\"input_dropped\":"} +
                                  std::to_string(input_dropped) + "}");
         };
@@ -317,7 +323,14 @@ struct Runtime final {
             service_managed_screen_gate(recovery_session);
         } else if (recovery_session) {
             const auto set_input = [&](bool visible) {
-                const auto input_dropped = queued_input.set_visible(visible);
+                std::vector<ipc::InputEvent> releases;
+                const auto input_dropped =
+                    queued_input.set_visible(visible, !visible ? &releases : nullptr);
+                if (!visible && !recovery_session->outbound_in_progress()) {
+                    for (const auto& release : releases) {
+                        (void)recovery_session->submit_input(release);
+                    }
+                }
                 log_line_nonblocking(std::string{"{\"event\":\"screen_gate\",\"input_dropped\":"} +
                                      std::to_string(input_dropped) + "}");
             };
@@ -486,7 +499,14 @@ struct Runtime final {
             for (unsigned i = 0; input && (!managed_input || input_admitted) && i < 8; ++i) {
                 auto event = input->receive(core::Milliseconds{0});
                 if (!event) {
-                    if (event.error().code() != ErrorCode::timeout) close_input_endpoint();
+                    if (event.error().code() != ErrorCode::timeout) {
+                        if (managed_input) {
+                            queued_input.release_held_for_epoch(input_epoch);
+                        } else {
+                            queued_input.release_held();
+                        }
+                        close_input_endpoint();
+                    }
                     break;
                 }
                 if (receiver.active() &&
@@ -769,7 +789,8 @@ struct Runtime final {
             }
             failed = true;
         }
-        log_line("{\"event\":\"stopping\"}");
+        log_line("{\"event\":\"stopping\",\"input_dropped\":" +
+                 std::to_string(queued_input.dropped()) + "}");
         if (const auto* writer = diagnostics::active_stdout_log.load();
             writer && writer->latched_error()) {
             failed = true;

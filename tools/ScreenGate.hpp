@@ -36,7 +36,8 @@ struct ScreenInputGate final {
 // operation relative to concurrent snapshots/pushes.
 class ScreenInputQueue final {
   public:
-    std::uint64_t set_gate(bool visible, std::uint64_t open_token) {
+    std::uint64_t set_gate(bool visible, std::uint64_t open_token,
+                           std::vector<ipc::InputEvent> *delivered_releases = nullptr) {
         std::lock_guard lock(mutex_);
         const std::uint64_t next_token = visible ? open_token : 0ULL;
         if (!visible || next_token != gate_.open_token) {
@@ -44,17 +45,34 @@ class ScreenInputQueue final {
         }
         gate_.visible = visible;
         gate_.open_token = next_token;
+        if (delivered_releases != nullptr) {
+            if (delivered_touch_held_) {
+                delivered_releases->push_back(
+                    ipc::TouchEvent{delivered_touch_x_, delivered_touch_y_, ipc::TouchAction::up});
+            }
+            for (const auto keycode : delivered_keys_) {
+                delivered_releases->push_back(ipc::KeyEvent{keycode, false});
+            }
+        }
         dropped_ += queue_.size();
         queue_.clear();
         non_move_queued_ = 0;
-        active_touches_ = 0;
-        active_keys_.clear();
-        pending_releases_ = 0;
-        suppressed_touches_ = 0;
+        touch_held_ = false;
+        last_touch_x_ = 0;
+        last_touch_y_ = 0;
+        held_keys_.clear();
+        touch_suppressed_ = false;
         suppressed_keys_.clear();
+        delivered_touch_held_ = false;
+        delivered_touch_x_ = 0;
+        delivered_touch_y_ = 0;
+        delivered_keys_.clear();
         return dropped_;
     }
-    std::uint64_t set_visible(bool visible) { return set_gate(visible, 0); }
+    std::uint64_t set_visible(bool visible,
+                              std::vector<ipc::InputEvent> *delivered_releases = nullptr) {
+        return set_gate(visible, 0, delivered_releases);
+    }
     [[nodiscard]] std::uint64_t dropped() const {
         std::lock_guard lock(mutex_);
         return dropped_;
@@ -72,6 +90,16 @@ class ScreenInputQueue final {
         std::lock_guard lock(mutex_);
         push_locked(event, gate_.admits_bound_input() && gate_.epoch == expected_epoch);
     }
+    // Queue synthetic releases for anything still held when the input sender
+    // disconnects while the gate is open.
+    void release_held() {
+        std::lock_guard lock(mutex_);
+        release_held_locked(gate_.visible);
+    }
+    void release_held_for_epoch(std::uint64_t expected_epoch) {
+        std::lock_guard lock(mutex_);
+        release_held_locked(gate_.admits_bound_input() && gate_.epoch == expected_epoch);
+    }
     std::optional<ipc::InputEvent> pop() {
         std::lock_guard lock(mutex_);
         if (queue_.empty()) {
@@ -82,15 +110,45 @@ class ScreenInputQueue final {
         if (!is_move(event) && non_move_queued_ > 0) {
             --non_move_queued_;
         }
+        note_delivered_locked(event);
         return event;
     }
 
   private:
     static constexpr std::size_t kMaxQueued = 64;
+    static constexpr std::size_t kMaxHeldKeys = 16;
+    // Always reserve 2 non-move slots for single-pointer touch (down + up when
+    // idle, or up + headroom when held) so unreleased keys cannot block touch.
+    static constexpr std::size_t kTouchReserve = 2;
 
     [[nodiscard]] static bool is_move(const ipc::InputEvent &event) noexcept {
         const auto *touch = std::get_if<ipc::TouchEvent>(&event);
         return touch != nullptr && touch->action == ipc::TouchAction::move;
+    }
+
+    [[nodiscard]] static bool contains_key(const std::vector<std::int32_t> &keys,
+                                           std::int32_t keycode) noexcept {
+        return std::find(keys.begin(), keys.end(), keycode) != keys.end();
+    }
+
+    static bool erase_key(std::vector<std::int32_t> &keys, std::int32_t keycode) {
+        const auto it = std::find(keys.begin(), keys.end(), keycode);
+        if (it == keys.end()) {
+            return false;
+        }
+        keys.erase(it);
+        return true;
+    }
+
+    static void insert_key_bounded(std::vector<std::int32_t> &keys, std::int32_t keycode,
+                                   std::size_t cap) {
+        if (contains_key(keys, keycode)) {
+            return;
+        }
+        if (keys.size() >= cap) {
+            keys.erase(keys.begin());
+        }
+        keys.push_back(keycode);
     }
 
     [[nodiscard]] bool evict_oldest_move_locked() {
@@ -103,29 +161,43 @@ class ScreenInputQueue final {
         return true;
     }
 
-    static bool decrement_key(std::vector<std::pair<std::int32_t, std::size_t>> &counts,
-                              std::int32_t keycode) {
-        for (auto it = counts.begin(); it != counts.end(); ++it) {
-            if (it->first == keycode) {
-                if (--it->second == 0) {
-                    counts.erase(it);
+    void note_delivered_locked(const ipc::InputEvent &event) {
+        if (const auto *touch = std::get_if<ipc::TouchEvent>(&event)) {
+            if (touch->action == ipc::TouchAction::down) {
+                delivered_touch_held_ = true;
+                delivered_touch_x_ = touch->x;
+                delivered_touch_y_ = touch->y;
+            } else if (touch->action == ipc::TouchAction::move) {
+                if (delivered_touch_held_) {
+                    delivered_touch_x_ = touch->x;
+                    delivered_touch_y_ = touch->y;
                 }
-                return true;
+            } else if (touch->action == ipc::TouchAction::up) {
+                delivered_touch_held_ = false;
+            }
+            return;
+        }
+        if (const auto *key = std::get_if<ipc::KeyEvent>(&event)) {
+            if (key->pressed) {
+                insert_key_bounded(delivered_keys_, key->keycode, kMaxHeldKeys);
+            } else {
+                erase_key(delivered_keys_, key->keycode);
             }
         }
-        return false;
     }
 
-    static void increment_key(std::vector<std::pair<std::int32_t, std::size_t>> &counts,
-                              std::int32_t keycode, std::size_t max_entries) {
-        for (auto &[code, count] : counts) {
-            if (code == keycode) {
-                ++count;
-                return;
-            }
+    void release_held_locked(bool admitted) {
+        if (!admitted) {
+            return;
         }
-        if (counts.size() < max_entries) {
-            counts.emplace_back(keycode, 1u);
+        touch_suppressed_ = false;
+        suppressed_keys_.clear();
+        if (touch_held_) {
+            push_locked(ipc::TouchEvent{last_touch_x_, last_touch_y_, ipc::TouchAction::up}, true);
+        }
+        while (!held_keys_.empty()) {
+            const auto keycode = held_keys_.front();
+            push_locked(ipc::KeyEvent{keycode, false}, true);
         }
     }
 
@@ -134,77 +206,122 @@ class ScreenInputQueue final {
             ++dropped_;
             return;
         }
-        if (is_move(event)) {
-            if (queue_.size() < kMaxQueued) {
-                queue_.push_back(event);
-                return;
-            }
-            if (!queue_.empty() && is_move(queue_.back())) {
-                queue_.back() = event;
+        if (const auto *touch = std::get_if<ipc::TouchEvent>(&event)) {
+            if (touch->action == ipc::TouchAction::move) {
+                if (touch_suppressed_) {
+                    ++dropped_;
+                    return;
+                }
+                if (touch_held_) {
+                    last_touch_x_ = touch->x;
+                    last_touch_y_ = touch->y;
+                }
+                if (queue_.size() < kMaxQueued) {
+                    queue_.push_back(event);
+                    return;
+                }
+                if (!queue_.empty() && is_move(queue_.back())) {
+                    queue_.back() = event;
+                    ++dropped_;
+                    return;
+                }
+                if (evict_oldest_move_locked()) {
+                    queue_.push_back(event);
+                    return;
+                }
                 ++dropped_;
                 return;
             }
-            if (evict_oldest_move_locked()) {
+
+            if (touch->action == ipc::TouchAction::down) {
+                touch_suppressed_ = false;
+                if (non_move_queued_ + held_keys_.size() + kTouchReserve > kMaxQueued) {
+                    ++dropped_;
+                    if (!touch_held_) {
+                        touch_suppressed_ = true;
+                    }
+                    return;
+                }
+                if (queue_.size() >= kMaxQueued && !evict_oldest_move_locked()) {
+                    ++dropped_;
+                    if (!touch_held_) {
+                        touch_suppressed_ = true;
+                    }
+                    return;
+                }
                 queue_.push_back(event);
+                ++non_move_queued_;
+                touch_held_ = true;
+                last_touch_x_ = touch->x;
+                last_touch_y_ = touch->y;
                 return;
             }
-            ++dropped_;
+
+            // TouchAction::up
+            if (touch_held_) {
+                touch_held_ = false;
+                touch_suppressed_ = false;
+                if (queue_.size() >= kMaxQueued && !evict_oldest_move_locked()) {
+                    ++dropped_;
+                    return;
+                }
+                queue_.push_back(event);
+                ++non_move_queued_;
+                return;
+            }
+            if (touch_suppressed_) {
+                touch_suppressed_ = false;
+                ++dropped_;
+                return;
+            }
+            if (non_move_queued_ + held_keys_.size() + 1u > kMaxQueued) {
+                ++dropped_;
+                return;
+            }
+            if (queue_.size() >= kMaxQueued && !evict_oldest_move_locked()) {
+                ++dropped_;
+                return;
+            }
+            queue_.push_back(event);
+            ++non_move_queued_;
             return;
         }
 
-        // Non-move event: touch down/up or key down/up.
-        // Maintain non_move_queued_ + pending_releases_ <= kMaxQueued so every
-        // accepted press reserves a slot for its eventual release.
-        const auto *touch = std::get_if<ipc::TouchEvent>(&event);
         const auto *key = std::get_if<ipc::KeyEvent>(&event);
-        const bool is_press = (touch != nullptr && touch->action == ipc::TouchAction::down) ||
-                              (key != nullptr && key->pressed);
-        if (is_press) {
-            if (non_move_queued_ + pending_releases_ + 2 > kMaxQueued) {
+        if (key == nullptr) {
+            ++dropped_;
+            return;
+        }
+        if (key->pressed) {
+            erase_key(suppressed_keys_, key->keycode);
+            const bool already_held = contains_key(held_keys_, key->keycode);
+            const std::size_t new_reserve =
+                (already_held || held_keys_.size() >= kMaxHeldKeys) ? 0u : 1u;
+            if (non_move_queued_ + held_keys_.size() + new_reserve + kTouchReserve + 1u >
+                kMaxQueued) {
                 ++dropped_;
-                if (touch != nullptr) {
-                    ++suppressed_touches_;
-                } else if (key != nullptr) {
-                    increment_key(suppressed_keys_, key->keycode, kMaxQueued);
+                if (!already_held) {
+                    insert_key_bounded(suppressed_keys_, key->keycode, kMaxQueued);
                 }
                 return;
             }
             if (queue_.size() >= kMaxQueued && !evict_oldest_move_locked()) {
                 ++dropped_;
+                if (!already_held) {
+                    insert_key_bounded(suppressed_keys_, key->keycode, kMaxQueued);
+                }
                 return;
+            }
+            if (!already_held) {
+                insert_key_bounded(held_keys_, key->keycode, kMaxHeldKeys);
             }
             queue_.push_back(event);
             ++non_move_queued_;
-            ++pending_releases_;
-            if (touch != nullptr) {
-                ++active_touches_;
-            } else if (key != nullptr) {
-                increment_key(active_keys_, key->keycode, kMaxQueued);
-            }
             return;
         }
 
-        bool matched_press = false;
-        if (touch != nullptr) {
-            if (active_touches_ > 0) {
-                --active_touches_;
-                matched_press = true;
-            } else if (suppressed_touches_ > 0) {
-                --suppressed_touches_;
-                ++dropped_;
-                return;
-            }
-        } else if (key != nullptr) {
-            if (decrement_key(active_keys_, key->keycode)) {
-                matched_press = true;
-            } else if (decrement_key(suppressed_keys_, key->keycode)) {
-                ++dropped_;
-                return;
-            }
-        }
-
-        if (matched_press) {
-            --pending_releases_;
+        // KeyEvent release (pressed == false).
+        if (erase_key(held_keys_, key->keycode)) {
             if (queue_.size() >= kMaxQueued && !evict_oldest_move_locked()) {
                 ++dropped_;
                 return;
@@ -213,8 +330,11 @@ class ScreenInputQueue final {
             ++non_move_queued_;
             return;
         }
-
-        if (non_move_queued_ + pending_releases_ + 1 > kMaxQueued) {
+        if (erase_key(suppressed_keys_, key->keycode)) {
+            ++dropped_;
+            return;
+        }
+        if (non_move_queued_ + held_keys_.size() + kTouchReserve + 1u > kMaxQueued) {
             ++dropped_;
             return;
         }
@@ -231,11 +351,16 @@ class ScreenInputQueue final {
     std::uint64_t dropped_{};
     std::deque<ipc::InputEvent> queue_{};
     std::size_t non_move_queued_{};
-    std::size_t active_touches_{};
-    std::vector<std::pair<std::int32_t, std::size_t>> active_keys_{};
-    std::size_t pending_releases_{};
-    std::size_t suppressed_touches_{};
-    std::vector<std::pair<std::int32_t, std::size_t>> suppressed_keys_{};
+    bool touch_held_{false};
+    std::uint32_t last_touch_x_{};
+    std::uint32_t last_touch_y_{};
+    std::vector<std::int32_t> held_keys_{};
+    bool touch_suppressed_{false};
+    std::vector<std::int32_t> suppressed_keys_{};
+    bool delivered_touch_held_{false};
+    std::uint32_t delivered_touch_x_{};
+    std::uint32_t delivered_touch_y_{};
+    std::vector<std::int32_t> delivered_keys_{};
 };
 
 // A managed input connection that does not bind within this time is closed.
@@ -306,6 +431,7 @@ inline void run_managed_wired_input_iteration(
             if (event) {
                 input_queue.push_for_epoch(event.value(), admitted.epoch);
             } else if (event.error().code() != ErrorCode::timeout) {
+                input_queue.release_held_for_epoch(admitted.epoch);
                 break;
             }
         }
