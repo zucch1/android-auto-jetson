@@ -507,6 +507,9 @@ a row 10 receiver in two ways: it opens the media listeners at startup, because 
 yet, and it reports its own screen and audio baselines clean, plus the radio ones in a USB run, which has no radio. There a
 `wifi` or `bluetooth` grant touches nothing and its release needs no proof.
 
+`tools/managed-qa/managed_qa.py` drives rows 2, 4-7 and 9 of the table, #455 and #496 with these programs and judges
+them; [the runbook](qualification/managed-live-qa.md) says how.
+
 **Reference tools.** Standalone, the default, keeps every tool and runbook as it is. In managed mode the reference
 display runs only together with the test grantor, as `aa-qa-display`, which attaches only its screen and makes no
 consumer-only call. So it cannot ask for a keyframe when a picture breaks mid-session, as only the consumer may call

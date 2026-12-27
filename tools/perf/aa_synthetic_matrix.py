@@ -177,7 +177,7 @@ def _output(*command: str) -> str:
         return ""
 
 
-def require_current_build(build_dir: Path) -> None:
+def require_current_build(build_dir: Path, programs=PROGRAMS) -> None:
     """Refuse programs that this checkout's sources would not produce as they are now."""
     cache = dict(re.findall(r"^(\w+):\w+=(.*)$", cache_path(build_dir).read_text(errors="replace"), re.M))
     source = cache.get("CMAKE_HOME_DIRECTORY", "")
@@ -185,16 +185,16 @@ def require_current_build(build_dir: Path) -> None:
         raise BuildGuardError(f"{build_dir} was built from {source or 'an unknown tree'}, not from {ROOT}")
     if cache.get("CMAKE_GENERATOR") != "Ninja":
         raise BuildGuardError(f"{build_dir} is not a Ninja build, so its age cannot be checked")
-    said = _output(cache.get("CMAKE_MAKE_PROGRAM") or "ninja", "-C", str(build_dir), "-n", *PROGRAMS)
+    said = _output(cache.get("CMAKE_MAKE_PROGRAM") or "ninja", "-C", str(build_dir), "-n", *programs)
     if "ninja: no work to do." not in said.splitlines():
         raise BuildGuardError(f"{build_dir} is not up to date with this checkout; run `cmake --build {build_dir} "
-                              f"--target {' '.join(PROGRAMS)}` first ({(said.splitlines() or ['no answer'])[-1]})")
+                              f"--target {' '.join(programs)}` first ({(said.splitlines() or ['no answer'])[-1]})")
 
 
-def conditions(args: argparse.Namespace) -> dict:
+def conditions(args: argparse.Namespace, programs=PROGRAMS) -> dict:
     """Everything §16 wants equal within a row; checked again before every cell."""
     build_type = require_optimized_build(args.build_dir)
-    require_current_build(args.build_dir)
+    require_current_build(args.build_dir, programs)
     git = ("git", "-C", str(ROOT))
     libraries = _output("ldd", str(args.build_dir / "aa-dummy-display"))
     qt = re.search(r"libQt6Core\S* => (\S+)", libraries)
@@ -202,7 +202,7 @@ def conditions(args: argparse.Namespace) -> dict:
         "commit": args.commit or _output(*git, "rev-parse", "HEAD") or None,
         "tree_modified": bool(_output(*git, "status", "--porcelain", "--untracked-files=no")),
         "build_type": build_type,
-        "binaries": {name: _sha256(args.build_dir / name) for name in PROGRAMS},
+        "binaries": {name: _sha256(args.build_dir / name) for name in programs},
         "qt": os.path.basename(os.path.realpath(qt[1])) if qt else None,
         "screen": [line.strip() for line in _output("xrandr", "--current").splitlines()
                    if " connected" in line or "*" in line],
@@ -795,9 +795,9 @@ def summarize(cells: list[Cell], results: dict[str, dict], terms: dict) -> dict:
         gaps.append("the build's commit is unknown or its tree was modified")
     summary = {"schema": SCHEMA, "set": terms["set"], "complete": not gaps, "gaps": gaps,
                "outcomes": {cell.name: results.get(cell.name, {}).get("outcome", "not run") for cell in cells}}
-    if terms["set"] == "matrix":
+    if terms["set"] in ("matrix", "live"):
         drift = {}
-        for size in ("720p30", "1080p30"):
+        for size in dict.fromkeys(cell.row for cell in cells):
             first, last = (results.get(f"{size}-software{tail}", {}).get("metrics") for tail in ("", "-again"))
             if first and last and size not in {cell.row for cell in disorder}:
                 drift[size] = {name: [value(first), value(last)] for name, value in DRIFT.items()}
@@ -826,13 +826,17 @@ def _cells_text(value: object, *keys: str, digits: int = 1) -> str:
 
 
 def table(cells: list[Cell], results: dict[str, dict], terms: dict, summary: dict) -> str:
-    lines = [f"# Synthetic video matrix ({terms['set']})", ""]
+    live = terms["set"] == "live"
+    label = "Wired live" if live else "Synthetic"
+    lines = [f"# {label} video matrix ({terms['set']})", ""]
     if not summary["complete"]:
         lines += ["**Incomplete. This is not the full set:** " + "; ".join(summary["gaps"]) + ".", ""]
     hardware = terms["hardware"]
+    timing = ("s of active projection after the drive and quiet period" if live else
+              f"s after {terms['warmup_s']} s warm-up")
     lines += [f"Commit {terms['commit']}, {hardware['model'] or hardware['machine']}, "
               f"power mode {(hardware['power_mode'] or 'unreadable').replace(chr(10), ' ')}, {terms['qt']}, "
-              f"{terms['seconds']} s after {terms['warmup_s']} s warm-up.", "",
+              f"{terms['seconds']} {timing}.", "",
               "| Cell | Outcome | Received / presented / not presented | Worst 60 s fps | Decode p50 / p95 / max ms "
               "| Schedule to drawn p50 / p99 / max ms | Schedule to painted or swapped p50 / p99 / max ms "
               "| Display CPU % of a core | RSS max MB | Copies / bytes / uploads per frame "
