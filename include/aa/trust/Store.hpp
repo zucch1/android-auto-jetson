@@ -91,11 +91,17 @@ struct StoreWriteSequencer {
     std::timed_mutex mutex;
     std::atomic<std::uint64_t> next{1};
     std::uint64_t committed{0}; // guarded by mutex
+    // Phones whose revocation is in the file. A document built from an older
+    // copy leaves them out, so a landed revocation is final (#90). Its own
+    // mutex is never held across file I/O.
+    std::mutex revoked_mutex;
+    std::vector<core::PhoneId> revoked;
 };
 
 struct PreparedForget {
     core::PhoneId phone{};
     std::string match_key;
+    std::vector<core::PhoneId> removed; // every record of that identity
     std::string document;
     std::filesystem::path path;
     std::uint64_t mutation_epoch{};
@@ -166,8 +172,10 @@ public:
     // `written` is write_prepared()'s result: success or trust_store_not_durable
     // (committed) removes the phone in memory; any other error changes nothing.
     // A prepared revocation is superseded() when another mutation landed after
-    // it was prepared: its document is stale, so apply_forget() changes nothing
-    // and answers `cancelled`; the caller prepares and writes again.
+    // it was prepared. If its write did not land it is stale: apply_forget()
+    // changes nothing and answers `cancelled`; the caller prepares and writes
+    // again. If it did land it is applied anyway: later documents leave the
+    // phone out, so memory must too.
     [[nodiscard]] core::Result<void> apply_forget(const PreparedForget& prepared,
                                                   core::Result<void> written);
     [[nodiscard]] bool superseded(const PreparedForget& prepared) const noexcept {
@@ -181,6 +189,16 @@ public:
     // trust_store_not_durable (trust_store_io when the store is unusable).
     // Changes nothing in memory or on disk.
     [[nodiscard]] core::Result<void> sync_directory() const;
+
+    // At start, before a Bluetooth approval is offered to the system helper:
+    // the file may come from a run that was killed between its rename and its
+    // directory sync. Until the directory is synced here, or by a later write,
+    // offered_wireless() offers nothing.
+    [[nodiscard]] core::Result<void> confirm_loaded();
+    // The approved Bluetooth phones, as every caller must send them to the
+    // system helper, which admits exactly these. Empty optional: no authority
+    // to send any set (unusable store, or a loaded file that is not durable).
+    [[nodiscard]] std::optional<std::vector<WirelessIdentity>> offered_wireless() const;
 
     [[nodiscard]] const std::vector<ApprovedPhone>& phones() const noexcept { return phones_; }
     [[nodiscard]] const std::filesystem::path& path() const noexcept { return path_; }
@@ -201,12 +219,15 @@ private:
     [[nodiscard]] core::Result<core::PhoneId> approve_impl(const TransportIdentity& identity,
                                                         bool allow_port_only);
     [[nodiscard]] core::Result<void> persist();
+    [[nodiscard]] core::Result<void> write_current();
     [[nodiscard]] std::optional<std::size_t> index_of_key(const std::string& key) const;
 
     // Set while PairingPolicy writes an approval from a private copy of this
     // store (#90): lookups see the old state and mutations fail ipc_queue_full.
     friend class PairingPolicy;
     bool approving_{false};
+    bool off_owner_{false}; // that copy: its writer may wait for the disk
+    bool unconfirmed_{false};
     std::filesystem::path path_;
     std::vector<ApprovedPhone> phones_{};
     std::uint64_t next_phone_id_{1};

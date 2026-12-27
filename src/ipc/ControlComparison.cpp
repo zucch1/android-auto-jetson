@@ -63,26 +63,24 @@ void ControlService::advance_enrolment() {
     if (!acknowledged) { close_enrolment("pairing_helper_failed", true); return; }
     // The acknowledgement RPC may dispatch owner/store changes. Reconcile before the only write.
     if (!reconcile_enrolment(request, true)) return;
-    bool durable = true;
-    const auto approved = persist_pairing(*registered_, request, &durable);
+    const auto approved = persist_pairing(*registered_, request);
     if (!approved) { open_pairing_.reset(); return; }
-    finish_comparison(request, durable);
+    finish_comparison(request);
 }
 
-void ControlService::finish_comparison(core::PairingRequestId request, bool durable) {
+void ControlService::finish_comparison(core::PairingRequestId request) {
     // Second, explicit step: only a durable trust write is committed to the helper, which admits
-    // the bond (services, reconnect) and drops its journal entry only now. A failed or lost
-    // commit, or a write that is not durable, retracts the approval: the bond is not admitted, so
-    // the phone must not stay approved (tracked revocation; the helper keeps the bond refused, #136).
+    // the bond (services, reconnect) and drops its journal entry only now. A write that is not
+    // durable never gets here: the phone directory has withdrawn it.
     const auto phone = open_pairing_ ? open_pairing_->phone : core::PhoneId{};
-    const auto committed = durable && phone ? confirmation_->bond_committed(registered_->consumer, request) :
-                                              core::Result<void>{Error{ErrorCode::trust_store_not_durable}};
+    const auto committed = phone ? confirmation_->bond_committed(registered_->consumer, request) :
+                                   core::Result<void>{Error{ErrorCode::trust_unknown_phone}};
     if (committed) {
         finalize_pairing_outcome(request, "approved");
         return;
     }
     if (!registered_) {
-        if (durable && confirmation_->reconciles()) {
+        if (confirmation_->reconciles()) {
             finalize_pairing_outcome(request, "approved_commit_failed");
         } else {
             finalize_pairing_outcome(request, "retraction_failed");
@@ -91,7 +89,7 @@ void ControlService::finish_comparison(core::PairingRequestId request, bool dura
     }
     events_.emit(DiagnosticEmitted{DiagnosticSeverity::warning, "pairing_commit_failed", request.value});
     const auto active = *registered_;
-    if (durable && confirmation_->reconciles()) {
+    if (confirmation_->reconciles()) {
         // The approval is durable and is the authority: it stays. The enrolment ends here; retiring
         // its source closes the helper's window, which parks the provisional bond, and the next
         // reconciliation admits it (or finds the commit landed and only its reply was lost).
@@ -104,8 +102,9 @@ void ControlService::finish_comparison(core::PairingRequestId request, bool dura
         request_reconcile();
         return;
     }
-    // A non-durable (703) approval is retracted: the store forget and the tracked revocation, then
-    // reconciliation. Local retraction durability is tracked separately from helper cleanup:
+    // Without a reconciling helper a failed or lost commit retracts the approval: the bond is not
+    // admitted, so the phone must not stay approved. The store forget and the tracked revocation,
+    // then reconciliation. Local retraction durability is tracked separately from helper cleanup:
     // confirmed durable removal reports "retracted", an unconfirmed directory sync reports
     // "not_durable", and a pre-replacement write failure reports "retraction_failed" after retiring
     // the helper source through the tracked cleanup path so reconciliation keeps the helper

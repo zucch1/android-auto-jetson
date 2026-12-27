@@ -4,6 +4,8 @@
 // the task-21 call boundary, and the trust store only changes when the same
 // one-time request id is confirmed. Unauthorized callers never modify it.
 #include <aa/ipc/BusPeerLookup.hpp>
+#include <aa/ipc/ControlBusClient.hpp>
+#include <aa/ipc/ControlBusService.hpp>
 #include <aa/ipc/ControlDispatcher.hpp>
 #include <aa/ipc/ControlService.hpp>
 #include <aa/trust/PairingPolicy.hpp>
@@ -11,12 +13,14 @@
 
 #include "../../src/ipc/dbus_adapter/BusConnection.hpp"
 #include "../dbus/fakes.hpp"
+#include "confirm_settled.hpp"
 #include "fakes.hpp"
 #include "syscall_faults.hpp"
 
 #include <unistd.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <memory>
@@ -107,6 +111,16 @@ struct TrustBus final {
     return value.has_value() ? value.value() : 0;
 }
 
+[[nodiscard]] std::string confirm_settled(TrustBus& bus_state, const bus::MessageWriter& request) {
+    return test::confirm_over_bus([&](std::string_view member) -> std::pair<std::string, std::string> {
+        const auto reply = round_trip(bus_state, member, request);
+        if (!reply) return {"no reply", ""};
+        if (reply.value().type != bus::MessageType::method_return) return {reply.value().error_name, ""};
+        if (reply.value().signature != "s") return {};
+        return {"", std::string{bus::Cursor(reply.value().body).read_string().value()}};
+    });
+}
+
 void register_consumer(TrustBus& bus_state) {
     bus::MessageWriter register_body;
     register_body.body_signature("s").put_string(kConsumerName);
@@ -132,9 +146,7 @@ TEST(TrustBusFlow, ApproveOnceOverTheWireThenForget) {
 
     bus::MessageWriter confirm;
     confirm.body_signature("t").put_u64(request_id);
-    const auto confirmed = round_trip(bus_state, "ConfirmPhonePairing", confirm);
-    ASSERT_TRUE(confirmed.has_value());
-    ASSERT_EQ(confirmed.value().type, bus::MessageType::method_return);
+    ASSERT_EQ(confirm_settled(bus_state, confirm), "approved");
 
     const auto identity = test::identity_of(trust::TransportIdentity{test::kWired});
     EXPECT_EQ(bus_state.store.lookup(identity), trust::Decision::approved);
@@ -193,6 +205,64 @@ TEST(TrustBusFlow, ConfirmOnAStalledDiskAnswersApprovalPending) {
     }
     EXPECT_EQ(settled, "approved");
     EXPECT_EQ(bus_state.store.phones().size(), 1U);
+}
+
+// A receiver that stops during such a write reports the result before its bus
+// goes away, a failed one too, and stays long enough for a client that polls.
+// At the limit it gives up, and the result stays unknown instead of wrong.
+TEST(TrustBusFlow, StopDuringAStalledApprovalReportsItsResult) {
+    using namespace std::chrono_literals;
+    struct Case { test::faults::Fault fault; std::chrono::milliseconds stall, limit; std::string outcome; };
+    for (const auto& run : {Case{test::faults::Fault::none, 700ms, 10s, "approved"},
+                            Case{test::faults::Fault::temp_fsync, 700ms, 10s, "failed"},
+                            Case{test::faults::Fault::none, 2s, 300ms, "pending"}}) {
+        SCOPED_TRACE(run.outcome);
+        test::TempStoreDir dir;
+        trust::ApprovedPhoneStore store{dir.file()};
+        ASSERT_TRUE(store.load().has_value());
+        test::ManualClock clock;
+        std::optional<trust::PairingPolicy> policy{std::in_place, store, clock};
+        policy->note_candidate(trust::TransportIdentity{test::kWired});
+        aa::ipc::test::SequencePairingIds ids;
+        auto receiver = aa::ipc::ControlBusService::start({static_cast<std::uint32_t>(::getuid())}, {ids, *policy});
+        ASSERT_TRUE(receiver.has_value());
+        auto client = aa::ipc::ControlBusClient::connect();
+        ASSERT_TRUE(client.has_value());
+
+        const test::faults::ScopedFault armed{run.fault};
+        test::faults::ScopedStall disk;
+        std::atomic<bool> confirmed{false};
+        std::string last = "none";
+        std::thread consumer([&] {
+            (void)client.value().register_consumer(BusName{kConsumerName});
+            const auto id = client.value().request_add_phone();
+            if (id) (void)client.value().confirm_phone_pairing(id.value());
+            confirmed = true;
+            while (id) {
+                std::this_thread::sleep_for(100ms);
+                const auto outcome = client.value().pairing_outcome(id.value());
+                if (!outcome) break;
+                last = outcome.value();
+                if (last != "pending") break;
+            }
+        });
+        while (!confirmed) (void)receiver.value().cycle(aa::core::Milliseconds{10});
+        EXPECT_TRUE(receiver.value().service().approval_pending());
+        disk.release_after(run.stall);
+        const auto start = std::chrono::steady_clock::now();
+        const bool reported = receiver.value().settle_approval([] { return true; }, run.limit);
+        EXPECT_EQ(reported, run.outcome != "pending");
+        if (!reported) {
+            EXPECT_LT(std::chrono::steady_clock::now() - start, 1500ms);
+        }
+        receiver.value().close();
+        policy.reset();
+        if (!reported) {
+            EXPECT_LT(std::chrono::steady_clock::now() - start, 1800ms) << "the policy waited for the disk";
+        }
+        consumer.join();
+        EXPECT_EQ(last, run.outcome);
+    }
 }
 
 TEST(TrustBusFlow, ExpiredConfirmOverTheWireIsRejectedNotPersisted) {
@@ -291,9 +361,7 @@ TEST(TrustBusFlow, ForgottenPhoneRejectsStaleConfirmOverTheWire) {
 
     bus::MessageWriter confirm_b;
     confirm_b.body_signature("t").put_u64(unrelated_id);
-    const auto confirmed_b = round_trip(bus_state, "ConfirmPhonePairing", confirm_b);
-    ASSERT_TRUE(confirmed_b.has_value());
-    ASSERT_EQ(confirmed_b.value().type, bus::MessageType::method_return);
+    ASSERT_EQ(confirm_settled(bus_state, confirm_b), "approved");
 
     std::vector<std::uint64_t> closed;
     for (const auto& event : bus_state.events.events) {

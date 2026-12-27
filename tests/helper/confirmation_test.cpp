@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "confirmation_fixture.hpp"
+#include "../trust/confirm_settled.hpp"
 #include "../trust/syscall_faults.hpp"
 
 namespace {
@@ -8,7 +9,7 @@ using helper::test::HelperConfirmation;
 TEST_F(HelperConfirmation, HelperFailureNeverPersistsApprovalOrOpensPairing) {
     const auto source = control.request_add_phone(caller); ASSERT_TRUE(source);
     bridge.result = Error{ErrorCode::helper_unavailable};
-    EXPECT_FALSE(control.confirm_phone_pairing(caller, source.value()));
+    EXPECT_FALSE(aa::trust::test::confirm_settled(control, caller, source.value()));
     EXPECT_EQ(bridge.confirmations, 1);
     EXPECT_FALSE(bridge.approved_at_call);
     EXPECT_TRUE(store.phones().empty());
@@ -16,7 +17,7 @@ TEST_F(HelperConfirmation, HelperFailureNeverPersistsApprovalOrOpensPairing) {
     ASSERT_TRUE(reloaded.load());
     EXPECT_TRUE(reloaded.phones().empty());
     EXPECT_EQ(phones.pending_count(), 0U);
-    EXPECT_FALSE(control.confirm_phone_pairing(caller, source.value()));
+    EXPECT_FALSE(aa::trust::test::confirm_settled(control, caller, source.value()));
     EXPECT_FALSE(control.pairing_window_open());
     EXPECT_EQ(events.count_opened(), 0U);
     EXPECT_EQ(bridge.cancellations, 1);
@@ -35,7 +36,7 @@ TEST_F(HelperConfirmation, WirelessCandidateRetrievalIsRefusedAndTheRequestStays
     EXPECT_EQ(count_closed(), 0U);
     EXPECT_EQ(bridge.cancellations, 0);
     EXPECT_EQ(phones.pending_count(), 1U);
-    ASSERT_TRUE(control.confirm_phone_pairing(caller, source.value()));
+    ASSERT_TRUE(aa::trust::test::confirm_settled(control, caller, source.value()));
     EXPECT_EQ(bridge.confirmations, 1);
     EXPECT_EQ(store.phones().size(), 1U);
 }
@@ -56,12 +57,12 @@ TEST_F(HelperConfirmation, RepeatedWirelessCandidateRetrievalNeverExhaustsHelper
     EXPECT_EQ(bridge.cancellations, kAttempts);
     EXPECT_EQ(phones.pending_count(), 0U);
     const auto last = control.request_add_phone(caller); ASSERT_TRUE(last);
-    ASSERT_TRUE(control.confirm_phone_pairing(caller, last.value()));
+    ASSERT_TRUE(aa::trust::test::confirm_settled(control, caller, last.value()));
     EXPECT_EQ(store.phones().size(), 1U);
 }
 TEST_F(HelperConfirmation, HelperSuccessPrecedesDurableApproval) {
     const auto source = control.request_add_phone(caller); ASSERT_TRUE(source);
-    ASSERT_TRUE(control.confirm_phone_pairing(caller, source.value()));
+    ASSERT_TRUE(aa::trust::test::confirm_settled(control, caller, source.value()));
     EXPECT_FALSE(bridge.approved_at_call);
     EXPECT_EQ(store.phones().size(), 1U);
     trust::ApprovedPhoneStore reloaded{directory / "store"};
@@ -73,7 +74,7 @@ TEST_F(HelperConfirmation, PersistenceFailureAfterHelperSuccessCancelsWindow) {
     const auto source = control.request_add_phone(caller); ASSERT_TRUE(source);
     {
         const trust::test::faults::ScopedFault fault{trust::test::faults::Fault::renameat};
-        EXPECT_FALSE(control.confirm_phone_pairing(caller, source.value()));
+        EXPECT_FALSE(aa::trust::test::confirm_settled(control, caller, source.value()));
     }
     EXPECT_EQ(bridge.confirmations, 1);
     EXPECT_EQ(bridge.cancellations, 1);
@@ -82,10 +83,10 @@ TEST_F(HelperConfirmation, PersistenceFailureAfterHelperSuccessCancelsWindow) {
 }
 TEST_F(HelperConfirmation, UnauthorizedAndFailedTrustNeverReachBridge) {
     const auto source = control.request_add_phone(caller); ASSERT_TRUE(source);
-    EXPECT_FALSE(control.confirm_phone_pairing(rogue, source.value()));
+    EXPECT_FALSE(aa::trust::test::confirm_settled(control, rogue, source.value()));
     EXPECT_EQ(bridge.confirmations, 0);
     ASSERT_TRUE(control.cancel_phone_pairing(caller, source.value()));
-    EXPECT_FALSE(control.confirm_phone_pairing(caller, source.value()));
+    EXPECT_FALSE(aa::trust::test::confirm_settled(control, caller, source.value()));
     EXPECT_EQ(bridge.confirmations, 0);
 }
 TEST_F(HelperConfirmation, ShutdownAndOwnerLossNotifyLifecycle) {
@@ -191,11 +192,11 @@ TEST_F(HelperConfirmation, PendingExactIdentityCannotBeReapprovedAndUnrelatedCan
     EXPECT_EQ(events.count_opened(), 0U);
     bridge.prepared = helper::PeerIdentity{"02:00:00:00:00:05", "other-adapter"};
     const auto request = control.request_add_phone(caller); ASSERT_TRUE(request);
-    EXPECT_TRUE(control.confirm_phone_pairing(caller, request.value()));
+    EXPECT_TRUE(aa::trust::test::confirm_settled(control, caller, request.value()));
 }
 TEST_F(HelperConfirmation, CommittedForgetClosesMatchingRequestsOnceAndPreservesUnrelatedHistory) {
     const auto open = control.request_add_phone(caller); ASSERT_TRUE(open);
-    ASSERT_TRUE(control.confirm_phone_pairing(caller, open.value()));
+    ASSERT_TRUE(aa::trust::test::confirm_settled(control, caller, open.value()));
     const auto matching = control.request_add_phone(caller); ASSERT_TRUE(matching);
     phones.note_candidate(trust::WirelessIdentity{"02:00:00:00:00:03", "adapter"});
     const auto unrelated = control.request_add_phone(caller); ASSERT_TRUE(unrelated);
@@ -205,8 +206,8 @@ TEST_F(HelperConfirmation, CommittedForgetClosesMatchingRequestsOnceAndPreserves
     EXPECT_EQ(count_closed(), 2U);
     EXPECT_FALSE(phones.has_pending(matching.value())); EXPECT_TRUE(phones.has_pending(unrelated.value()));
     EXPECT_FALSE(control.forget_phone(caller, phone)); EXPECT_EQ(count_closed(), 2U);
-    EXPECT_FALSE(control.confirm_phone_pairing(caller, open.value()));
-    EXPECT_TRUE(control.confirm_phone_pairing(caller, unrelated.value()));
+    EXPECT_FALSE(aa::trust::test::confirm_settled(control, caller, open.value()));
+    EXPECT_TRUE(aa::trust::test::confirm_settled(control, caller, unrelated.value()));
 }
 TEST_F(HelperConfirmation, UnauthorizedRetryAndConsumerTeardownPreservePendingRecord) {
     const auto phone = store.approve(trust::WirelessIdentity{"02:00:00:00:00:02", "old-adapter"}); ASSERT_TRUE(phone);
@@ -229,7 +230,7 @@ TEST_F(HelperConfirmation, MissingCommittedSnapshotIsContractFailureNotCleanupSu
 TEST_F(HelperConfirmation, WiredOpenPairingClosesOnceDespitePendingAp) {
     phones.note_candidate(trust::WiredIdentity{"04e8", "6860", "serial", "", "", "", "1-2"});
     const auto request = control.request_add_phone(caller); ASSERT_TRUE(request);
-    ASSERT_TRUE(control.confirm_phone_pairing(caller, request.value()));
+    ASSERT_TRUE(aa::trust::test::confirm_settled(control, caller, request.value()));
     const auto phone = store.phones().front().phone_id;
     bridge.ap = Error{ErrorCode::helper_unavailable};
     EXPECT_FALSE(control.forget_phone(caller, phone)); EXPECT_EQ(count_closed(), 1U);
@@ -266,29 +267,30 @@ TEST_F(HelperConfirmation, FullPendingTableRejectsBeforeStoreMutation) {
 namespace {
 using namespace aa;
 using helper::test::HelperConfirmation;
-TEST_F(HelperConfirmation, CommittedApprovalKeepsHelperAndOpenedEventOnDirectorySyncFailure) {
+TEST_F(HelperConfirmation, ApprovalThatIsNotDurableIsWithdrawnAndRetiresTheHelperSource) {
     const auto source = control.request_add_phone(caller); ASSERT_TRUE(source);
     {
         const trust::test::faults::ScopedFault fault{trust::test::faults::Fault::dir_fsync};
-        EXPECT_TRUE(control.confirm_phone_pairing(caller, source.value()));
+        const auto confirmed = aa::trust::test::confirm_settled(control, caller, source.value());
+        ASSERT_FALSE(confirmed);
+        EXPECT_EQ(confirmed.error().code(), ErrorCode::trust_store_not_durable);
     }
-    ASSERT_EQ(store.phones().size(), 1U);
+    EXPECT_TRUE(store.phones().empty());
     trust::ApprovedPhoneStore reloaded{directory / "store"};
     ASSERT_TRUE(reloaded.load());
-    EXPECT_EQ(reloaded.phones(), store.phones());
+    EXPECT_TRUE(reloaded.phones().empty());
     EXPECT_EQ(bridge.confirmations, 1);
-    EXPECT_EQ(bridge.cancellations, 0);
-    EXPECT_EQ(events.count_opened(), 1U);
-    EXPECT_EQ(count_closed(), 0U);
+    EXPECT_EQ(bridge.cancellations, 1);
+    EXPECT_EQ(events.count_opened(), 0U);
+    EXPECT_EQ(count_closed(), 1U);
     EXPECT_TRUE(has_diagnostic("pairing_approval_not_durable"));
-    EXPECT_FALSE(has_diagnostic("pairing_request_denied"));
 }
 TEST_F(HelperConfirmation, FailedApprovalRetirementBlocksIdentityUntilAcknowledgedRetry) {
     const auto source = control.request_add_phone(caller); ASSERT_TRUE(source);
     bridge.cancel_result = Error{ErrorCode::timeout};
     {
         const trust::test::faults::ScopedFault fault{trust::test::faults::Fault::renameat};
-        EXPECT_FALSE(control.confirm_phone_pairing(caller, source.value()));
+        EXPECT_FALSE(aa::trust::test::confirm_settled(control, caller, source.value()));
     }
     EXPECT_EQ(bridge.cancellations, 1);
     EXPECT_TRUE(store.phones().empty());
@@ -434,7 +436,7 @@ TEST_F(HelperConfirmation, FailedConfirmHelperErrorCancellationBlocksIdentityUnt
 
     bridge.result = Error{ErrorCode::helper_unavailable};
     bridge.cancel_result = Error{ErrorCode::timeout};
-    const auto failed = control.confirm_phone_pairing(caller, source.value());
+    const auto failed = aa::trust::test::confirm_settled(control, caller, source.value());
     ASSERT_FALSE(failed);
     EXPECT_EQ(failed.error().code(), ErrorCode::helper_unavailable);
     bridge.result = {};
@@ -463,7 +465,7 @@ TEST_F(HelperConfirmation, FailedOpenPairingExpiryCancellationBlocksIdentityUnti
     bridge.prepared = helper::PeerIdentity{"02:00:00:00:00:51", "adapter"};
     const auto source = timed.request_add_phone(caller);
     ASSERT_TRUE(source);
-    ASSERT_TRUE(timed.confirm_phone_pairing(caller, source.value()));
+    ASSERT_TRUE(aa::trust::test::confirm_settled(timed, caller, source.value()));
 
     bridge.expect_empty_store = false;
     bridge.cancel_result = Error{ErrorCode::timeout};
@@ -784,7 +786,7 @@ TEST_F(HelperConfirmation, ExplicitRetryPreservesOutcomeAcrossNestedEnrolmentRet
     bridge.prepared = helper::PeerIdentity{"02:00:00:00:00:C2", "adapter"};
     const auto request = timed.request_add_phone(caller);
     ASSERT_TRUE(request);
-    ASSERT_TRUE(timed.confirm_phone_pairing(caller, request.value()));
+    ASSERT_TRUE(aa::trust::test::confirm_settled(timed, caller, request.value()));
     bridge.challenge = helper::PairingComparison{1, 123456, *bridge.prepared};
     ASSERT_TRUE(timed.pairing_comparison(caller, request.value()));
     ASSERT_TRUE(timed.respond_pairing_comparison(caller, request.value(), {1, true}));

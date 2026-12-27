@@ -4,6 +4,7 @@
 // revokes it, and an unknown/unbound request never reaches the store.
 #include <aa/trust/PairingPolicy.hpp>
 
+#include "confirm_settled.hpp"
 #include "fakes.hpp"
 #include "syscall_faults.hpp"
 
@@ -32,7 +33,7 @@ TEST(PairingPolicy, ApproveOnceThenReconnectAndForget) {
     const aa::core::PairingRequestId request{500};
     ASSERT_TRUE(policy.pairing_requested(request).has_value());
 
-    const auto approved = policy.pairing_confirmed(request);
+    const auto approved = aa::trust::test::confirm_settled(policy, request);
     ASSERT_TRUE(approved.has_value());
 
     const auto identity = test::identity_of(trust::TransportIdentity{test::kWired});
@@ -65,7 +66,7 @@ TEST(PairingPolicy, SerialLessWiredCandidateIsRejectedAtRequest) {
     EXPECT_EQ(policy.pending_count(), 0U);
     EXPECT_FALSE(policy.has_pending(request));
 
-    const auto confirmed = policy.pairing_confirmed(request);
+    const auto confirmed = aa::trust::test::confirm_settled(policy, request);
     ASSERT_FALSE(confirmed.has_value());
     EXPECT_EQ(confirmed.error().code(), ErrorCode::trust_unknown_phone);
     EXPECT_TRUE(store.phones().empty());
@@ -120,7 +121,7 @@ TEST(PairingPolicy, ConfirmOfUnboundRequestIsRejected) {
     trust::PairingPolicy policy{store, clock};
 
     policy.note_candidate(trust::TransportIdentity{test::kWired});
-    const auto confirmed = policy.pairing_confirmed(aa::core::PairingRequestId{999});
+    const auto confirmed = aa::trust::test::confirm_settled(policy, aa::core::PairingRequestId{999});
 
     ASSERT_FALSE(confirmed.has_value());
     EXPECT_EQ(confirmed.error().code(), ErrorCode::trust_unknown_phone);
@@ -153,7 +154,7 @@ TEST(PairingPolicy, CancelledPairingNeverReachesTheStore) {
     ASSERT_TRUE(policy.pairing_requested(request).has_value());
     policy.pairing_cancelled(request);
 
-    const auto confirmed = policy.pairing_confirmed(request);
+    const auto confirmed = aa::trust::test::confirm_settled(policy, request);
     ASSERT_FALSE(confirmed.has_value());
     EXPECT_EQ(confirmed.error().code(), ErrorCode::trust_unknown_phone);
     EXPECT_TRUE(store.phones().empty());
@@ -171,7 +172,7 @@ TEST(PairingPolicy, CandidateSwapAfterRequestDoesNotChangeApprovedIdentity) {
     ASSERT_TRUE(policy.pairing_requested(request).has_value());
     policy.note_candidate(trust::TransportIdentity{test::kWireless});
 
-    ASSERT_TRUE(policy.pairing_confirmed(request).has_value());
+    ASSERT_TRUE(aa::trust::test::confirm_settled(policy, request).has_value());
     EXPECT_EQ(store.lookup(test::identity_of(trust::TransportIdentity{test::kWired})),
               trust::Decision::approved);
     EXPECT_EQ(store.lookup(test::identity_of(trust::TransportIdentity{test::kWireless})),
@@ -205,9 +206,9 @@ TEST(PairingPolicy, EachRequestIdApprovesOnlyOnce) {
     policy.note_candidate(trust::TransportIdentity{test::kWired});
     const aa::core::PairingRequestId request{41};
     ASSERT_TRUE(policy.pairing_requested(request).has_value());
-    ASSERT_TRUE(policy.pairing_confirmed(request).has_value());
+    ASSERT_TRUE(aa::trust::test::confirm_settled(policy, request).has_value());
 
-    const auto again = policy.pairing_confirmed(request);
+    const auto again = aa::trust::test::confirm_settled(policy, request);
     ASSERT_FALSE(again.has_value());
     EXPECT_EQ(again.error().code(), ErrorCode::trust_unknown_phone);
     EXPECT_EQ(store.phones().size(), 1U);
@@ -223,7 +224,7 @@ TEST(PairingPolicy, ForgetInvalidatesPendingForTheSameIdentityOnly) {
     policy.note_candidate(trust::TransportIdentity{test::kWired});
     const aa::core::PairingRequestId approve_request{500};
     ASSERT_TRUE(policy.pairing_requested(approve_request).has_value());
-    const auto approved = policy.pairing_confirmed(approve_request);
+    const auto approved = aa::trust::test::confirm_settled(policy, approve_request);
     ASSERT_TRUE(approved.has_value());
     const aa::core::PhoneId saved{approved.value()};
 
@@ -241,14 +242,14 @@ TEST(PairingPolicy, ForgetInvalidatesPendingForTheSameIdentityOnly) {
     EXPECT_TRUE(policy.take_invalidated_pairings().empty());
     EXPECT_EQ(policy.pending_count(), 1U);
 
-    const auto stale_first = policy.pairing_confirmed(aa::core::PairingRequestId{501});
+    const auto stale_first = aa::trust::test::confirm_settled(policy, aa::core::PairingRequestId{501});
     ASSERT_FALSE(stale_first.has_value());
     EXPECT_EQ(stale_first.error().code(), ErrorCode::trust_unknown_phone);
-    const auto stale_second = policy.pairing_confirmed(aa::core::PairingRequestId{502});
+    const auto stale_second = aa::trust::test::confirm_settled(policy, aa::core::PairingRequestId{502});
     ASSERT_FALSE(stale_second.has_value());
     EXPECT_EQ(stale_second.error().code(), ErrorCode::trust_unknown_phone);
 
-    ASSERT_TRUE(policy.pairing_confirmed(unrelated).has_value());
+    ASSERT_TRUE(aa::trust::test::confirm_settled(policy, unrelated).has_value());
 
     const auto identity_a = test::identity_of(trust::TransportIdentity{test::kWired});
     const auto identity_b = test::identity_of(trust::TransportIdentity{test::kWireless});
@@ -304,7 +305,7 @@ TEST(PairingPolicy, ForgetPreReplacementFailureLeavesPendingIntact) {
     policy.note_candidate(trust::TransportIdentity{test::kWired});
     const aa::core::PairingRequestId approve_request{510};
     ASSERT_TRUE(policy.pairing_requested(approve_request).has_value());
-    const auto approved = policy.pairing_confirmed(approve_request);
+    const auto approved = aa::trust::test::confirm_settled(policy, approve_request);
     ASSERT_TRUE(approved.has_value());
     const aa::core::PhoneId saved{approved.value()};
     ASSERT_TRUE(policy.pairing_requested(aa::core::PairingRequestId{511}).has_value());
@@ -320,7 +321,7 @@ TEST(PairingPolicy, ForgetPreReplacementFailureLeavesPendingIntact) {
     EXPECT_TRUE(policy.take_invalidated_pairings().empty());
     EXPECT_EQ(store.lookup(test::identity_of(trust::TransportIdentity{test::kWired})),
               trust::Decision::approved);
-    ASSERT_TRUE(policy.pairing_confirmed(aa::core::PairingRequestId{511}).has_value());
+    ASSERT_TRUE(aa::trust::test::confirm_settled(policy, aa::core::PairingRequestId{511}).has_value());
 }
 
 TEST(PairingPolicy, ForgetNotDurableStillInvalidatesAndKeepsRevocation) {
@@ -333,7 +334,7 @@ TEST(PairingPolicy, ForgetNotDurableStillInvalidatesAndKeepsRevocation) {
     policy.note_candidate(trust::TransportIdentity{test::kWired});
     const aa::core::PairingRequestId approve_request{520};
     ASSERT_TRUE(policy.pairing_requested(approve_request).has_value());
-    const auto approved = policy.pairing_confirmed(approve_request);
+    const auto approved = aa::trust::test::confirm_settled(policy, approve_request);
     ASSERT_TRUE(approved.has_value());
     const aa::core::PhoneId saved{approved.value()};
     ASSERT_TRUE(policy.pairing_requested(aa::core::PairingRequestId{521}).has_value());
@@ -376,7 +377,7 @@ TEST(PairingPolicy, ForgetUnknownOrZeroPhoneInvalidatesNothing) {
 
     EXPECT_EQ(policy.pending_count(), 1U);
     EXPECT_TRUE(policy.take_invalidated_pairings().empty());
-    ASSERT_TRUE(policy.pairing_confirmed(aa::core::PairingRequestId{530}).has_value());
+    ASSERT_TRUE(aa::trust::test::confirm_settled(policy, aa::core::PairingRequestId{530}).has_value());
 }
 
 TEST(PairingPolicy, ForgetReusesPendingCapacity) {
@@ -389,7 +390,7 @@ TEST(PairingPolicy, ForgetReusesPendingCapacity) {
     policy.note_candidate(trust::TransportIdentity{test::kWired});
     const aa::core::PairingRequestId approve_request{540};
     ASSERT_TRUE(policy.pairing_requested(approve_request).has_value());
-    const auto approved = policy.pairing_confirmed(approve_request);
+    const auto approved = aa::trust::test::confirm_settled(policy, approve_request);
     ASSERT_TRUE(approved.has_value());
     const aa::core::PhoneId saved{approved.value()};
 
@@ -417,7 +418,7 @@ TEST(PairingPolicy, FreshRequestAfterForgetApprovesAgainAndPersists) {
     policy.note_candidate(trust::TransportIdentity{test::kWired});
     const aa::core::PairingRequestId approve_request{550};
     ASSERT_TRUE(policy.pairing_requested(approve_request).has_value());
-    const auto approved = policy.pairing_confirmed(approve_request);
+    const auto approved = aa::trust::test::confirm_settled(policy, approve_request);
     ASSERT_TRUE(approved.has_value());
     const aa::core::PhoneId saved{approved.value()};
 
@@ -427,7 +428,7 @@ TEST(PairingPolicy, FreshRequestAfterForgetApprovesAgainAndPersists) {
     ASSERT_TRUE(policy.candidate().has_value());
 
     ASSERT_TRUE(policy.pairing_requested(aa::core::PairingRequestId{551}).has_value());
-    const auto reapproved = policy.pairing_confirmed(aa::core::PairingRequestId{551});
+    const auto reapproved = aa::trust::test::confirm_settled(policy, aa::core::PairingRequestId{551});
     ASSERT_TRUE(reapproved.has_value());
     EXPECT_EQ(reapproved.value(), aa::core::PhoneId{2});
     EXPECT_EQ(store.lookup(test::identity_of(trust::TransportIdentity{test::kWired})),

@@ -13,6 +13,7 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include <atomic>
 #include <chrono>
 #include <csignal>
 #include <filesystem>
@@ -158,9 +159,9 @@ TEST(SlowApproval, FailedAndNotDurableWritesAreReportedAsSuch) {
 }
 
 // A forget that a worker already wrote, but the owner has not applied yet, when
-// the approval copies the store. The approval's document still lists that phone,
-// so the forget must not be reported as done.
-TEST(SlowApproval, NeverUndoesAForgetThatWasReportedDone) {
+// the approval copies the store. It is final: the approval's own write leaves
+// that phone out, and memory follows.
+TEST(SlowApproval, NeverUndoesAForgetThatHasLanded) {
     Fixture f;
     const auto phone = f.store.approve(trust::TransportIdentity{kRevoked});
     ASSERT_TRUE(phone.has_value());
@@ -172,18 +173,48 @@ TEST(SlowApproval, NeverUndoesAForgetThatWasReportedDone) {
     {
         faults::ScopedStall disk;
         ASSERT_EQ(f.confirm(id), ErrorCode::trust_approval_pending);
-        const auto applied = f.store.apply_forget(forget.value(), written);
-        ASSERT_FALSE(applied.has_value());
-        EXPECT_EQ(applied.error().code(), ErrorCode::cancelled);
-        EXPECT_EQ(f.store.prepare_forget(phone.value()).error().code(), ErrorCode::ipc_queue_full);
+        EXPECT_TRUE(f.store.apply_forget(forget.value(), written).has_value());
+        EXPECT_FALSE(approves(f.store, kRevoked));
     }
     f.settle();
     EXPECT_EQ(f.outcome(id), "approved");
-    // Memory and disk agree, and the repeated forget holds.
-    EXPECT_TRUE(approves(f.store, kRevoked));
-    EXPECT_TRUE(on_disk(f, kRevoked));
-    ASSERT_TRUE(f.store.forget_phone(phone.value()).has_value());
+    EXPECT_FALSE(approves(f.store, kRevoked));
     EXPECT_FALSE(on_disk(f, kRevoked));
+    EXPECT_TRUE(approves(f.store, test::kWired));
+    EXPECT_TRUE(on_disk(f, test::kWired));
+}
+
+// The stall holds a forget's write, for longer than the owner would wait for it,
+// while another phone is approved. Both take effect, in memory and on disk.
+TEST(SlowApproval, WaitsForAForgetThatIsBeingWritten) {
+    Fixture f;
+    const auto phone = f.store.approve(trust::TransportIdentity{kRevoked});
+    ASSERT_TRUE(phone.has_value());
+    const auto id = f.request(test::kWired);
+    const auto forget = f.store.prepare_forget(phone.value());
+    ASSERT_TRUE(forget.has_value());
+    std::atomic<bool> entered{false};
+    std::atomic<bool> held{true};
+    faults::set_observer([&] {
+        entered = true;
+        while (held) std::this_thread::sleep_for(1ms);
+    });
+    aa::core::Result<void> written{};
+    std::thread forgetting([&] { written = trust::ApprovedPhoneStore::write_prepared(forget.value()); });
+    while (!entered) std::this_thread::sleep_for(1ms);
+    EXPECT_EQ(f.confirm(id), ErrorCode::trust_approval_pending);
+    std::this_thread::sleep_for(trust::ApprovedPhoneStore::kOwnerWriteWait + 200ms);
+    EXPECT_EQ(f.outcome(id), "pending");
+    held = false;
+    forgetting.join();
+    faults::set_observer({});
+    ASSERT_TRUE(written.has_value());
+    EXPECT_TRUE(f.store.apply_forget(forget.value(), written).has_value());
+    f.settle();
+    EXPECT_EQ(f.outcome(id), "approved");
+    EXPECT_FALSE(approves(f.store, kRevoked)) << "revoked on disk, still trusted in memory";
+    EXPECT_FALSE(on_disk(f, kRevoked));
+    EXPECT_TRUE(approves(f.store, test::kWired));
     EXPECT_TRUE(on_disk(f, test::kWired));
 }
 
@@ -232,6 +263,69 @@ TEST(SlowApproval, IsFinishedByACleanShutdown) {
     f.service.reset();
     f.policy.reset();
     EXPECT_TRUE(on_disk(f, test::kWired));
+}
+
+// The receiver stops during the write, so nobody is left to hear that it is not
+// durable. The worker withdraws a Bluetooth approval all the same, so the next
+// start has nothing to offer the helper. A USB approval keeps its landed record.
+TEST(SlowApproval, IsWithdrawnWhenNotDurableAlsoAfterTheServiceIsGone) {
+    for (const bool wireless : {true, false}) {
+        Fixture f;
+        const trust::TransportIdentity phone = wireless ? trust::TransportIdentity{test::kWireless}
+                                                        : trust::TransportIdentity{test::kWired};
+        const auto id = f.request(phone);
+        const faults::ScopedFault armed{faults::Fault::dir_fsync_eio_once};
+        faults::ScopedStall disk;
+        ASSERT_EQ(f.confirm(id), ErrorCode::trust_approval_pending);
+        disk.release_after(100ms);
+        f.service.reset();
+        f.policy.reset();
+        EXPECT_EQ(approves(f.store, phone), !wireless);
+        EXPECT_EQ(on_disk(f, phone), !wireless);
+    }
+}
+
+// Giving up at the stop limit: the owner leaves at once, the held write goes on
+// alone, and the file it leaves is complete.
+TEST(SlowApproval, CanBeAbandonedWithoutWaitingForTheDisk) {
+    Fixture f;
+    ASSERT_TRUE(f.store.approve(trust::TransportIdentity{kKept}).has_value());
+    const auto id = f.request(test::kWired);
+    {
+        faults::ScopedStall disk;
+        ASSERT_EQ(f.confirm(id), ErrorCode::trust_approval_pending);
+        const auto start = std::chrono::steady_clock::now();
+        f.service->abandon_approval();
+        f.service->refresh_consumer_owner();
+        EXPECT_EQ(f.outcome(id), "pending") << "a result nobody knows";
+        EXPECT_EQ(f.store.forget_phone(aa::core::PhoneId{1}).error().code(), ErrorCode::ipc_queue_full);
+        f.service.reset();
+        f.policy.reset();
+        EXPECT_LT(std::chrono::steady_clock::now() - start, 1s);
+    }
+    for (int turn = 0; !on_disk(f, test::kWired) && turn < 1000; ++turn) std::this_thread::sleep_for(5ms);
+    EXPECT_TRUE(on_disk(f, test::kWired));
+    EXPECT_TRUE(on_disk(f, kKept));
+}
+
+// A run killed between the rename and the directory sync leaves a record that
+// may not be durable. The next start offers the helper nothing until it is.
+TEST(SlowApproval, LoadedApprovalsAreOfferedToTheHelperOnlyOnceDurable) {
+    Fixture f;
+    ASSERT_TRUE(f.store.approve(trust::TransportIdentity{test::kWireless}).has_value());
+    trust::ApprovedPhoneStore restarted{f.dir.file()};
+    ASSERT_TRUE(restarted.load().has_value());
+    const trust::PairingPolicy policy{restarted, f.clock};
+    {
+        const faults::ScopedFault armed{faults::Fault::dir_fsync};
+        EXPECT_FALSE(restarted.confirm_loaded().has_value());
+        EXPECT_FALSE(policy.approved_wireless().has_value());
+        EXPECT_FALSE(restarted.approve(trust::TransportIdentity{kKept}).has_value());
+        EXPECT_FALSE(policy.approved_wireless().has_value());
+    }
+    EXPECT_TRUE(restarted.confirm_loaded().has_value());
+    ASSERT_TRUE(policy.approved_wireless().has_value());
+    EXPECT_EQ(policy.approved_wireless()->size(), 1U);
 }
 
 // SIGKILL while the disk hangs, before each of the three disk steps of the

@@ -10,6 +10,7 @@
 #include <aa/trust/Store.hpp>
 
 #include "../dbus/fakes.hpp"
+#include "../trust/confirm_settled.hpp"
 #include "../trust/fakes.hpp"
 #include "../trust/syscall_faults.hpp"
 
@@ -115,7 +116,7 @@ TEST(WiredEnrolment, RefusedThenRequestThenExplicitYesIsAdmittedDurably) {
     }
 
     ASSERT_FALSE(f.enrolment.completion().has_value());
-    ASSERT_TRUE(f.service.confirm_phone_pairing(f.consumer, request.value()).has_value());
+    ASSERT_TRUE(aa::trust::test::confirm_settled(f.service, f.consumer, request.value()).has_value());
     ASSERT_TRUE(f.enrolment.completion().has_value());
     EXPECT_TRUE(f.enrolment.completion()->durable);
     EXPECT_TRUE(f.admitted(kPhone));
@@ -128,7 +129,7 @@ TEST(WiredEnrolment, RefusedThenRequestThenExplicitYesIsAdmittedDurably) {
     EXPECT_TRUE(aa::transport::admit_via(fresh)(kPhone));
 
     // One-time: the spent id confirms nothing again.
-    EXPECT_FALSE(f.service.confirm_phone_pairing(f.consumer, request.value()).has_value());
+    EXPECT_FALSE(aa::trust::test::confirm_settled(f.service, f.consumer, request.value()).has_value());
     ASSERT_TRUE(f.service.cancel_phone_pairing(f.consumer, request.value()).has_value());
     EXPECT_EQ(f.store.phones().size(), 1U);
 }
@@ -149,7 +150,7 @@ TEST(WiredEnrolment, DirectorySyncFailureIsReportedNotDurable) {
     ASSERT_TRUE(f.service.pairing_candidate(f.consumer, request.value()).has_value());
     {
         const ttest::faults::ScopedFault fault{ttest::faults::Fault::dir_fsync};
-        const auto confirmed = f.service.confirm_phone_pairing(f.consumer, request.value());
+        const auto confirmed = aa::trust::test::confirm_settled(f.service, f.consumer, request.value());
         ASSERT_FALSE(confirmed.has_value());
         EXPECT_EQ(confirmed.error().code(), ErrorCode::trust_store_not_durable);
     }
@@ -161,7 +162,7 @@ TEST(WiredEnrolment, DirectorySyncFailureIsReportedNotDurable) {
     ASSERT_EQ(f.store.phones().size(), 1U);
     EXPECT_EQ(f.enrolment.completion()->phone, f.store.phones()[0].phone_id);
     // The spent id approves nothing more and cannot be turned into a success.
-    EXPECT_FALSE(f.service.confirm_phone_pairing(f.consumer, request.value()).has_value());
+    EXPECT_FALSE(aa::trust::test::confirm_settled(f.service, f.consumer, request.value()).has_value());
 }
 
 TEST(WiredEnrolment, TransientDirectorySyncFailureIsRetriedToDurableSuccess) {
@@ -174,7 +175,7 @@ TEST(WiredEnrolment, TransientDirectorySyncFailureIsRetriedToDurableSuccess) {
     ASSERT_TRUE(f.service.pairing_candidate(f.consumer, request.value()).has_value());
     {
         const ttest::faults::ScopedFault fault{ttest::faults::Fault::dir_fsync_eio_once};
-        ASSERT_TRUE(f.service.confirm_phone_pairing(f.consumer, request.value()).has_value());
+        ASSERT_TRUE(aa::trust::test::confirm_settled(f.service, f.consumer, request.value()).has_value());
     }
     EXPECT_EQ(f.events.count_opened(), 1U);
     ASSERT_TRUE(f.enrolment.completion().has_value());
@@ -225,7 +226,7 @@ TEST(WiredEnrolment, ExplicitNoWritesNothing) {
     ASSERT_TRUE(f.service.pairing_candidate(f.consumer, request.value()).has_value());
     ASSERT_TRUE(f.service.cancel_phone_pairing(f.consumer, request.value()).has_value());
     EXPECT_EQ(f.closed(request.value()), 1U);
-    EXPECT_FALSE(f.service.confirm_phone_pairing(f.consumer, request.value()).has_value());
+    EXPECT_FALSE(aa::trust::test::confirm_settled(f.service, f.consumer, request.value()).has_value());
     EXPECT_FALSE(f.admitted(kPhone));
     f.expect_store_untouched();
     EXPECT_EQ(f.enrolment.pending_count(), 0U);
@@ -236,7 +237,7 @@ TEST(WiredEnrolment, ConfirmOfAnUnpresentedCandidateIsRefusedAndCloses) {
     ASSERT_TRUE(f.refuse(kPhone));
     const auto request = f.service.request_add_phone(f.consumer);
     ASSERT_TRUE(request.has_value());
-    const auto confirmed = f.service.confirm_phone_pairing(f.consumer, request.value());
+    const auto confirmed = aa::trust::test::confirm_settled(f.service, f.consumer, request.value());
     ASSERT_FALSE(confirmed.has_value());
     EXPECT_EQ(confirmed.error().code(), ErrorCode::trust_rejected);
     EXPECT_EQ(f.closed(request.value()), 1U);
@@ -253,7 +254,7 @@ TEST(WiredEnrolment, ExpiredRequestWritesNothing) {
     f.clock.advance(aa::core::Milliseconds{trust::PairingPolicy::kConfirmWindow.count + 1});
     // The control service reaps the expired request on its next call (or idle
     // refresh), closes it once, and the late confirm meets a spent id.
-    const auto late = f.service.confirm_phone_pairing(f.consumer, request.value());
+    const auto late = aa::trust::test::confirm_settled(f.service, f.consumer, request.value());
     ASSERT_FALSE(late.has_value());
     EXPECT_EQ(late.error().code(), ErrorCode::ipc_consumer_rejected);
     EXPECT_EQ(f.closed(request.value()), 1U);
@@ -284,7 +285,7 @@ TEST(WiredEnrolment, ApprovalIsBoundToTheRefusedSnapshotNotALaterIdentity) {
     const auto candidate = f.service.pairing_candidate(f.consumer, request.value());
     ASSERT_TRUE(candidate.has_value());
     EXPECT_EQ(candidate.value().at("label"), trust::redacted_label(trust::TransportIdentity{kPhone}));
-    ASSERT_TRUE(f.service.confirm_phone_pairing(f.consumer, request.value()).has_value());
+    ASSERT_TRUE(aa::trust::test::confirm_settled(f.service, f.consumer, request.value()).has_value());
     EXPECT_TRUE(f.admitted(kPhone));
     EXPECT_FALSE(f.admitted(kOther));
     ASSERT_EQ(f.store.phones().size(), 1U);
@@ -308,7 +309,7 @@ TEST(WiredEnrolment, UnauthenticatedCallersAreRefusedAndWriteNothing) {
     ASSERT_TRUE(request.has_value());
     for (const BusName& intruder : {stranger, same_uid}) {
         EXPECT_FALSE(f.service.pairing_candidate(intruder, request.value()).has_value());
-        EXPECT_FALSE(f.service.confirm_phone_pairing(intruder, request.value()).has_value());
+        EXPECT_FALSE(aa::trust::test::confirm_settled(f.service, intruder, request.value()).has_value());
     }
     EXPECT_FALSE(f.admitted(kPhone));
     f.expect_store_untouched();
@@ -362,7 +363,7 @@ TEST(WiredEnrolment, CloseRefusesNewRequestsAndClosesOutstandingOnes) {
     const auto refused = f.service.request_add_phone(f.consumer);
     ASSERT_FALSE(refused.has_value());
     EXPECT_EQ(f.closed(request.value()), 1U);
-    EXPECT_FALSE(f.service.confirm_phone_pairing(f.consumer, request.value()).has_value());
+    EXPECT_FALSE(aa::trust::test::confirm_settled(f.service, f.consumer, request.value()).has_value());
     f.expect_store_untouched();
 
     // After close, ForgetPhone goes to the session-side directory.
@@ -377,7 +378,7 @@ TEST(WiredEnrolment, ForgetDuringEnrolmentRevokesAndClosesTheBoundRequest) {
     auto request = f.service.request_add_phone(f.consumer);
     ASSERT_TRUE(request.has_value());
     ASSERT_TRUE(f.service.pairing_candidate(f.consumer, request.value()).has_value());
-    ASSERT_TRUE(f.service.confirm_phone_pairing(f.consumer, request.value()).has_value());
+    ASSERT_TRUE(aa::trust::test::confirm_settled(f.service, f.consumer, request.value()).has_value());
     ASSERT_TRUE(f.service.cancel_phone_pairing(f.consumer, request.value()).has_value());
     ASSERT_TRUE(f.admitted(kPhone));
     const auto phone = f.store.phones()[0].phone_id;
@@ -410,7 +411,7 @@ TEST(WiredEnrolment, NotDurableConfirmReportsNotDurableOutcome) {
     {
         const aa::trust::test::faults::ScopedFault fault{
             aa::trust::test::faults::Fault::dir_fsync};
-        const auto confirm = f.service.confirm_phone_pairing(f.consumer, request.value());
+        const auto confirm = aa::trust::test::confirm_settled(f.service, f.consumer, request.value());
         ASSERT_FALSE(confirm.has_value());
         EXPECT_EQ(confirm.error().code(), ErrorCode::trust_store_not_durable);
     }

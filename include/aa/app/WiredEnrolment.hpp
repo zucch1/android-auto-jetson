@@ -134,6 +134,7 @@ public:
     [[nodiscard]] core::Result<void> pairing_requested(core::PairingRequestId request) override;
     [[nodiscard]] core::Result<core::PhoneId> pairing_confirmed(core::PairingRequestId request) override;
     core::Result<core::PhoneId> poll_approval() override;
+    void abandon_approval() override { policy_.abandon_approval(); }
     core::Result<void> validate_pairing(core::PairingRequestId request) override;
     // Always nullopt: a not-durable wired approval is an error, not a success.
     std::optional<core::PhoneId> committed_pairing() const override { return std::nullopt; }

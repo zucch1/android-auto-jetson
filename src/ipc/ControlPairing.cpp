@@ -125,10 +125,18 @@ core::Result<void> ControlService::confirm_phone_pairing(const BusName& caller, 
     return persist_pairing(active.value(), request);
 }
 
-core::Result<void> ControlService::persist_pairing(const Registered& active, core::PairingRequestId request, bool* durable) {
-    bool local_durable = true;
-    if (!durable) durable = &local_durable;
-    *durable = true;
+namespace {
+std::string_view retraction_outcome(StoreRetraction retraction) {
+    switch (retraction) {
+    case StoreRetraction::durable: return "retracted";
+    case StoreRetraction::not_durable: return "not_durable";
+    case StoreRetraction::failed: break;
+    }
+    return "retraction_failed";
+}
+} // namespace
+
+core::Result<void> ControlService::persist_pairing(const Registered& active, core::PairingRequestId request) {
     const bool comparison = open_pairing_ && open_pairing_->request == request && open_pairing_->awaiting_acceptance;
     // Captured before pairing_confirmed() consumes the pending snapshot.
     const auto compared_peer = comparison ? open_pairing_->peer : phones_.pairing_wireless_identity(request);
@@ -139,7 +147,7 @@ core::Result<void> ControlService::persist_pairing(const Registered& active, cor
         open_pairing_.reset();
         return approved.error();
     }
-    return finish_approval(job, approved, *durable);
+    return finish_approval(job, approved);
 }
 
 void ControlService::poll_approval() {
@@ -149,30 +157,37 @@ void ControlService::poll_approval() {
     auto job = *saving_;
     saving_.reset();
     if (!registered_ || registered_->consumer != job.owner.consumer) {
-        // The registration ended during the write. The store keeps what landed (consent was
+        // The registration ended during the write. The store keeps what it can keep (consent was
         // given), but nothing opens for the next owner. The teardown released the helper source:
         // a comparison bond is settled by reconciliation against the store, as when the owner is
         // lost during the commit step.
-        const bool landed = approved || approved.error().code() == ErrorCode::trust_store_not_durable;
+        const auto withdrawn = phones_.approval_withdrawn();
+        const bool landed = approved || (!withdrawn && approved.error().code() == ErrorCode::trust_store_not_durable);
         if (approved) events_.emit(DiagnosticEmitted{DiagnosticSeverity::info, "pairing_approved", job.request.value});
         if (!job.comparison) {
-            finalize_pairing_outcome(job.request, approved ? "approved" : landed ? "not_durable" : "failed");
+            finalize_pairing_outcome(job.request, approved ? "approved" : withdrawn ? retraction_outcome(*withdrawn)
+                                                  : landed ? "not_durable" : "failed");
             return;
         }
-        finalize_pairing_outcome(job.request, !landed ? "failed"
+        finalize_pairing_outcome(job.request, withdrawn ? retraction_outcome(*withdrawn) : !landed ? "failed"
                                  : approved && confirmation_->reconciles() ? "approved_commit_failed"
                                                                            : "retraction_failed");
         if (!landed) retire_acknowledged_pairing(job.owner.consumer, job.request, job.peer);
         request_reconcile();
         return;
     }
-    bool durable = true;
-    if (finish_approval(job, approved, durable) && job.comparison) finish_comparison(job.request, durable);
+    if (finish_approval(job, approved) && job.comparison) finish_comparison(job.request);
 }
 
 core::Result<void> ControlService::finish_approval(const SavingApproval& job,
-    core::Result<core::PhoneId> approved, bool& durable) {
+    core::Result<core::PhoneId> approved) {
     const auto& [active, request, comparison, compared_peer] = job;
+    bool durable = true;
+    const auto withdrawn = approved ? std::nullopt : phones_.approval_withdrawn();
+    if (withdrawn) {
+        events_.emit(DiagnosticEmitted{DiagnosticSeverity::warning, "pairing_approval_not_durable", request.value});
+        if (comparison) events_.emit(DiagnosticEmitted{DiagnosticSeverity::warning, "pairing_commit_failed", request.value});
+    }
     if (!approved && approved.error().code() == ErrorCode::trust_store_not_durable) {
         if (const auto committed = phones_.committed_pairing()) {
             approved = *committed;
@@ -189,7 +204,8 @@ core::Result<void> ControlService::finish_approval(const SavingApproval& job,
         (void)gate_.cancel({active.consumer, active.name}, request);
         events_.emit(PairingClosed{request});
         const std::string_view outcome =
-            approved.error().code() == ErrorCode::trust_store_not_durable ? "not_durable"
+            withdrawn ? retraction_outcome(*withdrawn)
+            : approved.error().code() == ErrorCode::trust_store_not_durable ? "not_durable"
             : approved.error().code() == ErrorCode::session_pairing_timeout ? "expired"
                                                                             : "failed";
         finalize_pairing_outcome(request, outcome);

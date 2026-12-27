@@ -47,7 +47,8 @@ candidate only when admission has refused it.
 8. When the disk is slow (#90), the write goes on after `ConfirmPhonePairing`
    has answered `Error.ApprovalPending`. The receiver keeps serving the bus,
    past the window and past a stop request, until the write has ended, then
-   reports the outcome as in steps 6 and 7. See "Approving a phone on a slow
+   reports the outcome as in steps 6 and 7 and stays one more second. After
+   45 s it gives up, logs `approval_result_unknown` and exits. See "Approving a phone on a slow
    disk" in the [integration contract](INTEGRATION-CONTRACT.md#approving-a-phone-on-a-slow-disk).
 
 Consumer loss (name owner change, `UnregisterConsumer`) closes every

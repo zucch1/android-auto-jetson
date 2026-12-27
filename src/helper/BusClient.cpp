@@ -74,11 +74,12 @@ core::Result<void> BusClient::confirmed(core::ConsumerId generation, core::Pairi
     const auto until = Clock::now() + std::chrono::milliseconds(1000);
     // Called by ControlService on the store owner thread, so the approvals can be read here.
     const auto approved = approved_bonds(impl_->store);
+    if (!approved) return approved.error();
     std::unique_lock lock{impl_->mutex, std::defer_lock};
     if (!lock.try_lock_until(until) || Clock::now() >= until) return Error{ErrorCode::timeout};
     // The helper opens no enrolment before its first reconciliation: reconcile an incarnation this
     // client has not reconciled yet (a no-op check otherwise), within the same budget.
-    if (const auto reconciled = impl_->reconcile(approved, false, until); !reconciled) return reconciled.error();
+    if (const auto reconciled = impl_->reconcile(approved.value(), false, until); !reconciled) return reconciled.error();
     if (Clock::now() >= until) return Error{ErrorCode::timeout};
     if (impl_->pending.size() + 2 > SystemHelper::kMaxPending) return Error{ErrorCode::helper_rejected};
     for (const auto action : {Action::acquire_ap, Action::open_pairing}) {
@@ -246,10 +247,11 @@ core::Result<State> BusClient::reconnect(const trust::TransportIdentity& identit
     // Runs on the store owner thread, so the approvals can be read here.
     if (!impl_->store.pending_adoptions().empty()) return Error{ErrorCode::helper_unavailable};
     const auto approved = approved_bonds(impl_->store);
+    if (!approved) return approved.error();
     std::unique_lock lock{impl_->mutex, std::defer_lock};
     if (!lock.try_lock_until(until) || Clock::now() >= until) return Error{ErrorCode::timeout};
     // A helper incarnation this client has not reconciled admits nothing: reconcile first.
-    if (const auto reconciled = impl_->reconcile(approved, false, until); !reconciled) return reconciled.error();
+    if (const auto reconciled = impl_->reconcile(approved.value(), false, until); !reconciled) return reconciled.error();
     const auto* wireless = std::get_if<trust::WirelessIdentity>(&identity);
     if (!wireless) return Error{ErrorCode::trust_unknown_phone};
     // The named phone wins over every other bonded or connected device (#244).
@@ -270,10 +272,11 @@ core::Result<trust::TransportIdentity> BusClient::reconnect_observed() {
     // Runs on the store owner thread, so the approvals can be read here.
     if (!impl_->store.pending_adoptions().empty()) return Error{ErrorCode::helper_unavailable};
     const auto approved = approved_bonds(impl_->store);
-    if (approved.empty()) return Error{ErrorCode::trust_unknown_phone};
+    if (!approved) return approved.error();
+    if (approved.value().empty()) return Error{ErrorCode::trust_unknown_phone};
     std::unique_lock lock{impl_->mutex, std::defer_lock};
     if (!lock.try_lock_until(until) || Clock::now() >= until) return Error{ErrorCode::timeout};
-    if (const auto reconciled = impl_->reconcile(approved, false, until); !reconciled) return reconciled.error();
+    if (const auto reconciled = impl_->reconcile(approved.value(), false, until); !reconciled) return reconciled.error();
     const auto peer = impl_->observe(until);
     if (!peer) return peer.error();
     const trust::TransportIdentity observed{trust::WirelessIdentity{peer.value().identity.address, peer.value().identity.adapter}};
@@ -305,7 +308,9 @@ core::Result<std::optional<PeerIdentity>> BusClient::prepare(core::ConsumerId ge
     // (A 1.5 helper cannot say: its enrolment is refused at ConfirmPhonePairing, as before.)
     const auto key = trust::validated_key(trust::WirelessIdentity{peer.value().identity.address, peer.value().identity.adapter});
     if (key && impl_->store.lookup(trust::PhoneIdentity{key.value()}) == trust::Decision::approved) {
-        const auto reconciled = impl_->reconcile(approved_bonds(impl_->store), false, until);
+        const auto approved = approved_bonds(impl_->store);
+        if (!approved) return approved.error();
+        const auto reconciled = impl_->reconcile(approved.value(), false, until);
         if (!reconciled) return reconciled.error();
         if (!static_cast<std::uint32_t>(reconciled.value())) return Error{ErrorCode::helper_rejected};
         const auto admitted = impl_->admits(peer.value().identity, until);
@@ -319,9 +324,10 @@ core::Result<std::uint64_t> BusClient::prepare_adopt(core::ConsumerId generation
     const auto until = Clock::now() + std::chrono::milliseconds(1000);
     if (!impl_->store.pending_adoptions().empty()) return Error{ErrorCode::helper_unavailable};
     const auto approved = approved_bonds(impl_->store);
+    if (!approved) return approved.error();
     std::unique_lock lock{impl_->mutex, std::defer_lock};
     if (!lock.try_lock_until(until) || Clock::now() >= until) return Error{ErrorCode::timeout};
-    if (const auto reconciled = impl_->reconcile(approved, false, until); !reconciled) return reconciled.error();
+    if (const auto reconciled = impl_->reconcile(approved.value(), false, until); !reconciled) return reconciled.error();
     MessageWriter writer;
     writer.put_u64(generation.value).put_u64(request.value).put_string(peer.address).put_string(peer.adapter);
     const auto token = impl_->rpc("PrepareAdoptPeerV1", "ttss", writer, until);

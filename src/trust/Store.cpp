@@ -59,6 +59,11 @@ core::Result<void> ApprovedPhoneStore::load() {
             parsed.value().invalid_wireless_count, parsed.value().colliding_wireless_count);
     }
     dropped_port_only_count_ = parsed.value().dropped_port_only_count;
+    {
+        // The file is the authority again, and a replaced one can reuse ids.
+        const std::lock_guard lock(sequencer_->revoked_mutex);
+        sequencer_->revoked.clear();
+    }
     phones_ = std::move(parsed.value().phones);
     ++mutation_epoch_;
     next_phone_id_ = parsed.value().next_phone_id;
@@ -68,24 +73,39 @@ core::Result<void> ApprovedPhoneStore::load() {
 }
 
 core::Result<void> ApprovedPhoneStore::persist() {
+    auto written = write_current();
+    if (written) unconfirmed_ = false;
+    return written;
+}
+
+core::Result<void> ApprovedPhoneStore::write_current() {
     if (!usable_) {
-        return Error{ErrorCode::trust_store_io};
-    }
-    detail::ParsedStore snapshot{phones_, next_phone_id_};
-    const std::string text = detail::write_store(snapshot);
-    // Serialized-document budget enforced BEFORE the write commits: a
-    // document the reader would reject is never persisted (callers roll the
-    // in-memory mutation back on this error).
-    if (text.size() > detail::kMaxStoreBytes) {
         return Error{ErrorCode::trust_store_io};
     }
     // Ordered with the off-owner revocation writes: this document is the newest.
     const std::uint64_t generation = sequencer_->next.fetch_add(1);
     std::unique_lock lock(sequencer_->mutex, std::defer_lock);
-    if (!lock.try_lock_for(kOwnerWriteWait)) {
+    if (off_owner_) {
+        lock.lock(); // a worker: wait as long as the writer before it needs (#90)
+    } else if (!lock.try_lock_for(kOwnerWriteWait)) {
         return Error{ErrorCode::trust_store_io}; // a stuck writer: fail closed, nothing replaced
     }
     if (generation <= sequencer_->committed) {
+        return Error{ErrorCode::trust_store_io};
+    }
+    // Built under the lock, so it knows every revocation that landed before it.
+    detail::ParsedStore snapshot{phones_, next_phone_id_};
+    {
+        const std::lock_guard revoked(sequencer_->revoked_mutex);
+        std::erase_if(snapshot.phones, [this](const ApprovedPhone& entry) {
+            return std::ranges::find(sequencer_->revoked, entry.phone_id) != sequencer_->revoked.end();
+        });
+    }
+    const std::string text = detail::write_store(snapshot);
+    // Serialized-document budget enforced BEFORE the write commits: a
+    // document the reader would reject is never persisted (callers roll the
+    // in-memory mutation back on this error).
+    if (text.size() > detail::kMaxStoreBytes) {
         return Error{ErrorCode::trust_store_io};
     }
     auto written = detail::write_file_private(path_, text);
@@ -306,12 +326,14 @@ core::Result<PreparedForget> ApprovedPhoneStore::prepare_forget(core::PhoneId ph
     // matching identity (match_key: a serial-backed wired phone recorded on
     // two ports is ONE phone), so the identity cannot remain approved under a
     // second phone id or a second port record.
-    PreparedForget prepared{phone, match_key(index->identity), {}, path_, mutation_epoch_,
+    PreparedForget prepared{phone, match_key(index->identity), {}, {}, path_, mutation_epoch_,
                             sequencer_->next.fetch_add(1), sequencer_};
     std::vector<ApprovedPhone> after;
     for (const auto& entry : phones_) {
         if (match_key(entry.identity) != prepared.match_key) {
             after.push_back(entry);
+        } else {
+            prepared.removed.push_back(entry.phone_id);
         }
     }
     prepared.document = detail::write_store(detail::ParsedStore{std::move(after), next_phone_id_});
@@ -335,6 +357,8 @@ core::Result<void> ApprovedPhoneStore::write_prepared(const PreparedForget& prep
     auto written = detail::write_file_private(prepared.path, prepared.document);
     if (written.has_value() || written.error().code() == ErrorCode::trust_store_not_durable) {
         sequencer.committed = prepared.generation;
+        const std::lock_guard revoked(sequencer.revoked_mutex);
+        sequencer.revoked.insert(sequencer.revoked.end(), prepared.removed.begin(), prepared.removed.end());
     }
     return written;
 }
@@ -342,19 +366,19 @@ core::Result<void> ApprovedPhoneStore::write_prepared(const PreparedForget& prep
 core::Result<void> ApprovedPhoneStore::apply_forget(const PreparedForget& prepared,
                                                    core::Result<void> written) {
     // 703: the revocation renamed and landed on disk, so it is kept in memory
-    // too; a pre-replacement error leaves memory (and trust) unchanged.
-    if (superseded(prepared)) {
-        // Another mutation landed after this document was built, so it is
-        // stale (it either never replaced the file, or a newer write already
-        // overwrote it). Change nothing; the caller prepares again.
-        return Error{ErrorCode::cancelled};
-    }
+    // too; a pre-replacement error leaves memory (and trust) unchanged. A
+    // landed one applies whatever happened since: later documents leave these
+    // phones out as well.
     if (!written.has_value() && written.error().code() != ErrorCode::trust_store_not_durable) {
-        return written;
+        // Another mutation landed after this document was built, so it is
+        // stale and never replaced the file. The caller prepares again.
+        return superseded(prepared) ? core::Result<void>{Error{ErrorCode::cancelled}} : written;
     }
+    if (written.has_value()) unconfirmed_ = false;
     phones_.erase(std::remove_if(phones_.begin(), phones_.end(),
                                  [&prepared](const ApprovedPhone& entry) {
-                                     return match_key(entry.identity) == prepared.match_key;
+                                     return std::ranges::find(prepared.removed, entry.phone_id) !=
+                                            prepared.removed.end();
                                  }),
                   phones_.end());
     ++mutation_epoch_;
@@ -366,6 +390,24 @@ core::Result<void> ApprovedPhoneStore::sync_directory() const {
         return Error{ErrorCode::trust_store_io};
     }
     return detail::sync_parent_directory(path_);
+}
+
+std::optional<std::vector<WirelessIdentity>> ApprovedPhoneStore::offered_wireless() const {
+    if (!usable_ || unconfirmed_) return std::nullopt;
+    std::vector<WirelessIdentity> offered;
+    for (const auto& entry : phones_) {
+        if (entry.adoption_pending) continue;
+        if (const auto* wireless = std::get_if<WirelessIdentity>(&entry.identity)) offered.push_back(*wireless);
+    }
+    return offered;
+}
+
+core::Result<void> ApprovedPhoneStore::confirm_loaded() {
+    const auto offered = offered_wireless();
+    if (offered && offered->empty()) return {}; // nothing to offer; the file may not exist yet
+    auto synced = sync_directory();
+    unconfirmed_ = !synced.has_value();
+    return synced;
 }
 
 std::string ApprovedPhoneStore::redacted_summary() const {
