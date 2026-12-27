@@ -3,6 +3,8 @@
 #include "Startup.hpp"
 #include "../crypto_adapter/Crypto.hpp"
 #include <algorithm>
+#include <iostream>
+#include <poll.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
@@ -34,8 +36,10 @@ constexpr auto interfaces = R"(<node>
 </interface></node>)";
 }
 BluezBackend::Impl::Impl(const std::string& address, Now clock, const std::string& state,
-                         std::uint32_t state_owner, bool managed_install)
+                         std::uint32_t state_owner, bool managed_install,
+                         std::chrono::milliseconds hold)
     : now(std::move(clock)), managed_mode(managed_install), profile_requested(!managed_install),
+      refuse_hold(hold),
       managed(state, state_owner), pending(state, state_owner, "pending-removals"),
       revoked(state, state_owner, "revoked-bonds"),
       provisional_adoptions(state, state_owner, "provisional-adoptions") {
@@ -73,6 +77,9 @@ BluezBackend::Impl::~Impl() {
     clear_adoption();
     close_window();
     (void)unregister_profiles();
+    // Only now: a phone let go before its listener closes reconnects right into the closing (#535).
+    close_all_refused();
+    flush_refused_log();
     if (!managed_mode && agent_registered) {
         if (auto* reply = call("/org/bluez", "org.bluez.AgentManager1", "UnregisterAgent", g_variant_new("(o)", kAgentPath))) g_variant_unref(reply);
     }
@@ -192,6 +199,60 @@ void BluezBackend::Impl::close_connection() {
     if (bootstrap) { bootstrap->deny(HandoffFailure::eligibility); last_failure = bootstrap->failure(); }
     connected.reset(); handoff_handle = 0;
 }
+bool BluezBackend::Impl::hold_refusal(const char* device_path, GDBusMethodInvocation* invocation) {
+    reap_refused();
+    if (!device_path || refused_connections.size() >= kMaxHeldRefusals) return false;
+    const std::string_view target{device_path};
+    if (std::any_of(refused_connections.begin(), refused_connections.end(),
+                    [&](const HeldRefusal& held) { return held.device_path == target; })) {
+        return false;
+    }
+    const int fd = socket_fd(invocation);
+    if (fd < 0) return false;
+    refused_connections.push_back(HeldRefusal{std::string{target}, fd, now() + refuse_hold});
+    return true;
+}
+void BluezBackend::Impl::reap_refused() {
+    if (refused_connections.empty()) return;
+    const auto current = now();
+    std::erase_if(refused_connections, [current](HeldRefusal& held) {
+        bool done = current >= held.until;
+        if (!done && held.fd >= 0) {
+            ::pollfd pfd{held.fd, POLLRDHUP, 0};
+            if (::poll(&pfd, 1, 0) > 0 && (pfd.revents & (POLLHUP | POLLERR | POLLNVAL | POLLRDHUP))) {
+                done = true;
+            }
+        }
+        if (done) {
+            if (held.fd >= 0) { (void)::shutdown(held.fd, SHUT_RDWR); ::close(held.fd); held.fd = -1; }
+            return true;
+        }
+        return false;
+    });
+}
+bool BluezBackend::Impl::close_refused(const char* device_path) {
+    if (!device_path) return false;
+    const std::string_view target{device_path};
+    bool closed = false;
+    std::erase_if(refused_connections, [&](HeldRefusal& held) {
+        if (held.device_path != target) return false;
+        if (held.fd >= 0) { (void)::shutdown(held.fd, SHUT_RDWR); ::close(held.fd); held.fd = -1; }
+        closed = true;
+        return true;
+    });
+    return closed;
+}
+void BluezBackend::Impl::close_all_refused() {
+    for (auto& held : refused_connections) {
+        if (held.fd >= 0) { (void)::shutdown(held.fd, SHUT_RDWR); ::close(held.fd); held.fd = -1; }
+    }
+    refused_connections.clear();
+}
+void BluezBackend::Impl::flush_refused_log() {
+    if (!refused_count) return;
+    std::cerr << "system-helper: wireless_refused count=" << refused_count << '\n' << std::flush;
+    refused_count = 0;
+}
 void BluezBackend::Impl::close_admission() {
     park();
     reject_comparison();
@@ -217,19 +278,28 @@ void BluezBackend::Impl::reset() {
     reject_comparison();
     ++owner_epoch;
     close_connection();
+    close_all_refused();
     release_window();
     allowed.reset(); window = {}; pairing_enabled = false; comparison_accepted = false; acknowledged = false;
     observations.clear(); adapters.clear(); lost_link.reset();
     registered = false; profile_unknown = false; agent_registered = false;
+    bluetooth_grant_active = false;
     if (managed_mode) profile_requested = false;
 }
 void BluezBackend::Impl::pump() {
     drain_events();
+    reap_refused();
     if (adoption && now() >= adoption->expires) clear_adoption();
     if (comparison && now() >= comparison->deadline) close_admission();
     if (now() >= next_check) {
         const bool alive = current_owner();
         if (alive && profile_requested && (!registered || (!managed_mode && !agent_registered))) (void)ensure();
+        if (alive && managed_mode && profile_unknown && !registered) {
+            std::vector<Device> devices;
+            if (inventory(devices) && adapters.size() == 1 && register_profiles()) {
+                profile_requested = true;
+            }
+        }
         if (alive && !managed_mode && quiet_pending) quiet_pending = !quiet();
         if (alive && allowed && now() >= window) {
             close_admission();
@@ -253,7 +323,9 @@ bool BluezBackend::Impl::ensure() {
     if (registered && (managed_mode || agent_registered)) return true;
     std::vector<Device> devices;
     if (!inventory(devices) || adapters.size() != 1) return false;
-    if (managed_mode) return register_profiles();
+    if (managed_mode) {
+        return register_profiles();
+    }
     if ((!pairing_enabled || !allowed) && !quiet()) return false;
     if (!agent_registered) {
         auto* reply = call("/org/bluez", "org.bluez.AgentManager1", "RegisterAgent", g_variant_new("(os)", kAgentPath, "DisplayYesNo"));
@@ -266,8 +338,9 @@ bool BluezBackend::Impl::ensure() {
     return register_profiles();
 }
 BluezBackend::BluezBackend(const std::string& address, Now now, const std::string& state,
-                           std::uint32_t state_owner, bool managed_mode)
-    : impl_(std::make_unique<Impl>(address, std::move(now), state, state_owner, managed_mode)) {}
+                           std::uint32_t state_owner, bool managed_mode,
+                           std::chrono::milliseconds refuse_hold)
+    : impl_(std::make_unique<Impl>(address, std::move(now), state, state_owner, managed_mode, refuse_hold)) {}
 BluezBackend::~BluezBackend() = default;
 std::string BluezBackend::state_error() const {
     if (!impl_->managed.valid()) return "managed-bonds: " + impl_->managed.reason();
@@ -356,8 +429,10 @@ void BluezBackend::cleanup() noexcept {
     impl_->observations.clear();
     impl_->close_window();
     if (impl_->managed_mode) {
-        impl_->profile_requested = false;
-        if (impl_->registered || impl_->profile_unknown) (void)impl_->unregister_profiles();
+        // Keep the AA profile registered and refuse per connection (#535):
+        // unregistering closes the listening RFCOMM socket and can deadlock
+        // kernel 6.8 rfcomm while a phone is connecting.
+        impl_->bluetooth_grant_active = false;
     }
 }
 void BluezBackend::retire_lease() noexcept { impl_->lost_link.reset(); impl_->close_window(); }
@@ -366,9 +441,17 @@ BluetoothBaseline BluezBackend::bluetooth_baseline() {
     if (impl_->adoption && impl_->now() >= impl_->adoption->expires) impl_->clear_adoption();
     if (!impl_->bus || g_dbus_connection_is_closed(impl_->bus)) return BluetoothBaseline::unavailable;
     if (!impl_->current_owner()) return BluetoothBaseline::unavailable;
-    // Ambiguous RegisterProfile/rollback failure is never clean until UnregisterProfile
-    // succeeds or returns DoesNotExist on the verified current owner (or owner changes).
+    // Ambiguous RegisterProfile/rollback failure is never proven until cleared
+    // (UnregisterProfile in standalone, or confirmed BlueZ owner loss).
     if (impl_->profile_unknown) return BluetoothBaseline::unavailable;
+    if (impl_->managed_mode) {
+        if (impl_->bluetooth_grant_active) return BluetoothBaseline::pending;
+        if (impl_->allowed || impl_->connected || impl_->connection >= 0 || impl_->adoption ||
+            (impl_->bootstrap && (impl_->bootstrap->live() || impl_->bootstrap->awaiting_confirmation()))) {
+            return BluetoothBaseline::pending;
+        }
+        return BluetoothBaseline::refusing;
+    }
     if (impl_->registered || impl_->profile_requested) return BluetoothBaseline::pending;
     if (impl_->allowed || impl_->connected || impl_->connection >= 0 || impl_->adoption ||
         (impl_->bootstrap && (impl_->bootstrap->live() || impl_->bootstrap->awaiting_confirmation()))) {
@@ -501,23 +584,43 @@ core::Result<State> BluezBackend::apply(Action action, std::uint32_t channel) {
         impl_->profile_requested = true;
         if (impl_->ensure()) {
             impl_->profile_requested = true;
+            if (impl_->managed_mode) impl_->bluetooth_grant_active = true;
             return State::active;
         }
-        if (impl_->managed_mode) impl_->profile_requested = false;
+        if (impl_->managed_mode) {
+            impl_->bluetooth_grant_active = false;
+            if (!impl_->registered) impl_->profile_requested = false;
+        }
         return Error{ErrorCode::helper_unavailable};
     case Action::close_pairing:
         cleanup();
         return impl_->quiet_pending ? core::Result<State>{Error{ErrorCode::helper_unavailable}} : core::Result<State>{State::inactive};
     case Action::unregister_profile: {
+        if (impl_->managed_mode) return Error{ErrorCode::helper_rejected};
         impl_->profile_requested = false;
         cleanup();
         if (!impl_->current_owner()) return Error{ErrorCode::helper_unavailable};
         if (!impl_->unregister_profiles()) return Error{ErrorCode::helper_unavailable};
         return State::inactive;
     }
+    case Action::retire_bluetooth: {
+        if (!impl_->managed_mode) return Error{ErrorCode::helper_rejected};
+        cleanup();
+        if (!impl_->current_owner()) return Error{ErrorCode::helper_unavailable};
+        if (impl_->profile_unknown && !impl_->registered) {
+            std::vector<Impl::Device> devices;
+            if (impl_->inventory(devices) && impl_->adapters.size() == 1 && impl_->register_profiles()) {
+                impl_->profile_requested = true;
+            }
+        }
+        return State::inactive;
+    }
     case Action::profile_status:
         impl_->drain_events();
         if (!impl_->current_owner() || impl_->profile_unknown) return State::unavailable;
+        if (impl_->managed_mode) {
+            return (impl_->registered && impl_->bluetooth_grant_active) ? State::active : State::inactive;
+        }
         return impl_->registered ? State::active : State::inactive;
     default: { UnavailableBackend unavailable; return unavailable.apply(action, channel); }
     }

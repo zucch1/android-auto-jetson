@@ -18,7 +18,8 @@ public:
         case Action::register_profile:
         case Action::unregister_profile:
         case Action::reconnect:
-        case Action::profile_status: return bluetooth_.apply(action, channel);
+        case Action::profile_status:
+        case Action::retire_bluetooth: return bluetooth_.apply(action, channel);
         case Action::usb_status:
         case Action::modem_status: return State::unavailable;
         }

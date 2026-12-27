@@ -362,7 +362,11 @@ class Radio(RowFixture):
 
     def test_row_6_a_slow_phone_is_asked_again(self):
         self.after_a_revoke("slow_phone", "PASS")
-        self.assertIn("expired in phone_handoff", self.result["rows"][0]["notes"][0])
+        self.assertIn("ended in phone_handoff", self.result["rows"][0]["notes"][0])
+
+    def test_row_6_a_phone_that_hangs_up_is_asked_again(self):
+        self.after_a_revoke("phone_hangs_up", "PASS")
+        self.assertIn("ended in phone_hung_up", self.result["rows"][0]["notes"][0])
 
     def test_row_6_a_phone_that_never_comes_back(self):
         self.after_a_revoke("phone_never_comes", "FAIL")
@@ -376,6 +380,22 @@ class Radio(RowFixture):
 
     def test_row_7_a_revoke_that_drops_hands_free(self):
         self.check("7", "drops_hands_free", "hands_free", "--transport", "radio", "--phone-name", "Test's phone")
+
+    def test_row_535_bluetooth_taken_back_again_and_again(self):
+        self.patch(rows, TAKES=3, RETRY=0.1)
+        self.assertEqual(self.run_radio("535"), 0, json.dumps(self.result["rows"], indent=1))
+        self.assert_clean()
+
+    def test_row_535_a_bluetooth_service_that_hangs(self):
+        self.patch(rows, TAKES=3, RETRY=0.1)
+        self.assertEqual(self.run_radio("535", faults="bluez_hangs"), 1)
+        self.assertEqual(self.status("535", "alive"), "FAIL")
+        self.assertIn("release 1", json.dumps(self.result))
+
+    def test_row_535_without_a_phone_that_connects_proves_nothing(self):
+        self.patch(rows, TAKES=3, RETRY=0.1)
+        self.assertEqual(self.run_radio("535", faults="phone_stays_away"), 3)
+        self.assertEqual(self.status("535", "met"), "BLOCKED")
 
     def test_a_policy_it_cannot_read_stops_the_run(self):
         (self.dir / "no-sudo").touch()

@@ -118,7 +118,9 @@ Typed errors added with the method:
 
 `1.30.0` (#90) adds `Error.ApprovalPending`: a stalled disk is still saving the approval, and the pairing outcome gives the result. No D-Bus member changes. See [Approving a phone on a slow disk](../INTEGRATION-CONTRACT.md#approving-a-phone-on-a-slow-disk).
 
-`ContractSemVer` is `1.30.0`. The major version is carried in the interface
+`1.31.0` (#535, with helper `1.10.0`) keeps the Android Auto Bluetooth profile registered in managed mode after its first grant and refuses per connection when no `bluetooth` grant is live, instead of calling `UnregisterProfile` on revoke, session end, receiver end or registration loss. Release proof requires helper `1.10.0` `GetBluetoothBaselineV1` = `3` (`refusing`). No receiver D-Bus member changes. See [Managed Bluetooth](../INTEGRATION-CONTRACT.md#managed-bluetooth).
+
+`ContractSemVer` is `1.31.0`. The major version is carried in the interface
 name (`org.custom.AndroidAutoReceiver1`); the minor version grows when methods,
 signals, capability keys, or typed errors are added compatibly. `1.1.0` added
 `GetPairingCandidate` and the two errors above; `1.2.0` added `ListPhones`,

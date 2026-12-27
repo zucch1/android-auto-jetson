@@ -5,6 +5,8 @@ Acceptance comes from docs/resource-handoff.md §7. Each function drives the
 bench and hands every observation to its Row; it never decides a row is good.
 """
 import contextlib
+import random
+import re
 import time
 
 from bench import Blocked, Child, Failed, Screen, command, wait_for
@@ -17,6 +19,8 @@ WAIT = 30.0       # something the bench needs before it can go on
 RELEASE_MS = 10000
 MINUTE = 60       # shortened by the host tests
 ATTEMPT = 25.0    # the receiver gives one wireless attempt 15 s, after the hotspot request
+TAKES = 40        # releases of Bluetooth in row 535
+RETRY = 5.0       # how often a phone with a hands-free link looks for Android Auto
 PLUG = 8.0        # what a person gets to push the cable in during such an attempt
 PROFILES = ("1280x720@30:h264", "800x480@30:h264")
 FULL_HD = "1920x1080@60:h264"
@@ -83,8 +87,19 @@ def expired(bench, mark):
     return str(events[-1].get("phase")) if events else None
 
 
+def hung_up(bench, mark):
+    """The phone closed the connection before the session after `mark` was established."""
+    return any("wireless link retired: transport_closed" in line for line in bench.receiver.lines[mark:])
+
+
+def refusals(bench, mark=0):
+    """Phones the helper turned away. It says so when a phone is welcome again, and when it stops."""
+    return sum(int(found[1]) for line in bench.helper.lines[mark:]
+               if (found := re.search(r"wireless_refused count=(\d+)", line)))
+
+
 def start_wireless(bench, phone, error):
-    """A managed StartSession is one 15 s attempt. Like infotainment, ask again when the phone was too slow.
+    """A managed StartSession is one 15 s attempt. Like infotainment, ask again when the phone was too slow or hung up.
 
     A hotspot that did not come up, or a Bluetooth link that was not there, is the answer to the
     check, not a slow phone.
@@ -97,15 +112,16 @@ def start_wireless(bench, phone, error):
 
         def ended():
             bench.health()
-            return bench.sessions_begun() > before and "up" or expired(bench, mark)
+            return (bench.sessions_begun() > before and "up" or expired(bench, mark) or
+                    hung_up(bench, mark) and "phone_hung_up")
         phase = wait_for(ended, START, "an established phone session", error)
         if phase == "up":
             return
-        if phase != "phone_handoff":
+        if phase not in ("phone_handoff", "phone_hung_up"):
             raise error(f"the wireless attempt expired in {phase}")
-        bench.notes.append("a wireless attempt expired in phone_handoff")
+        bench.notes.append(f"a wireless attempt ended in {phase}")
         wifi_back(bench, error)
-    raise error("three wireless attempts expired in phone_handoff")
+    raise error(f"three wireless attempts ended without a session, the last in {phase}")
 
 
 def wifi_back(bench, error=Blocked):
@@ -558,11 +574,12 @@ def row7(row, bench):
     number = grantor.resources()["bluetooth.grant"]
     began = time.monotonic()
     grantor.must(f"revoke bluetooth {number} {RELEASE_MS} user", Failed)
-    with row.judging("unregister"):
+    with row.judging("refuse"):
         wait_for(lambda: in_time(grantor.must(f"get-grant bluetooth {number}")["state"], began), RELEASE_MS / 1000 + 5,
-                 "proof that the Bluetooth profile is unregistered", Failed)
-    row.passed("unregister", "released with proof during a session")
-    time.sleep(SETTLE)
+                 "proof that Bluetooth is retired and refusing", Failed)
+        mark = len(bench.receiver.lines)
+        quiet(bench, mark, SESSION, SETTLE)
+    row.passed("refuse", "released with refusing proof during a session; phone stayed refused")
     links = before_revoke, bench.hands_free_state()
     if before_revoke != "up" or links[1] == "unknown":
         row.blocked("hands_free", "hands-free was {} before the revoke and {} after".format(*links))
@@ -574,6 +591,44 @@ def row7(row, bench):
     else:
         row.expect("others", set(after) == set(before) and all(
             after[key]["Alias"] == before[key]["Alias"] for key in before), f"{len(before)} bonds before and after")
+
+
+# ---- row 535 ------------------------------------------------------------------
+def row535(row, bench):
+    """Bluetooth taken back while the phone keeps connecting. Closing the listener then hangs bluetoothd in the
+    kernel until a reboot, so this row ends at the first sign of it."""
+    grantor = begin(bench)
+    admit(bench)
+    the_phone(bench)
+    # The helper registers Android Auto with BlueZ at the first StartSession. From then on the
+    # phone looks for it as long as the hands-free link is up.
+    start_session(bench)
+    mark = len(bench.helper.lines)
+    for number in range(1, TAKES + 1):
+        # Over all rounds, the phone's own retry (about every 5 s) meets the revoke at every moment.
+        time.sleep(random.uniform(0, RETRY))
+        grant, began = grantor.resources()["bluetooth.grant"], time.monotonic()
+        grantor.must(f"revoke bluetooth {grant} {RELEASE_MS} user", Failed)
+        with row.judging("release"):
+            wait_for(lambda: in_time(grantor.must(f"get-grant bluetooth {grant}")["state"], began),
+                     RELEASE_MS / 1000 + 5, f"proof of release {number}", Failed)
+        with row.judging("alive"):
+            if not bench.bluez_answers():
+                raise Failed(f"bluetoothd stopped answering after release {number}")
+        with row.judging("release"):
+            lend(bench, "bluetooth")
+    row.passed("alive", f"bluetoothd answered after each of {TAKES} releases")
+    row.passed("release", f"{TAKES} releases proven, each followed by a new grant")
+    with row.judging("again"):
+        wifi_back(bench, Failed)
+        start_session(bench, Failed)
+        show(bench, Failed)
+    row.passed("again", "the phone projects after the last grant")
+    met, needed = refusals(bench, mark), max(1, TAKES // 4)
+    if met < needed:
+        row.blocked("met", f"the phone tried {met} times during {TAKES} releases, {needed} needed")
+    else:
+        row.passed("met", f"the phone tried and was refused {met} times during {TAKES} releases")
 
 
 # ---- row 9 --------------------------------------------------------------------
@@ -880,11 +935,16 @@ def rows(options):
             name + f"_{minutes}": text + f" after {minutes} min" for minutes in options.revoke_minutes
             for name, text in (("proof", "Wi-Fi is released with proof"), ("uplink", "the Wi-Fi uplink returns"),
                                ("again", "a new grant starts a new session"))}, row6),
+        "535": ("Bluetooth taken back while the phone connects", 4, "", {
+            "alive": "the Jetson's Bluetooth keeps answering",
+            "release": "every release is proven and Bluetooth can be lent again",
+            "again": "the phone still projects afterwards",
+            "met": "the phone kept connecting during the releases"}, row535),
         "7": ("infotainment's Bluetooth phone", 2, "the phone and a second device paired with the Jetson", {
             "adopted": "an infotainment-paired phone is adopted and projects",
-            "unregister": "the profile is unregistered during a session",
+            "refuse": "revoking bluetooth keeps the profile registered and refuses the phone",
             "hands_free": "the phone's own Bluetooth link is left alone",
             "others": "bonds of other devices are left alone"}, row7),
     }
-    order = ("4", "7", "5", "496", "9", "6") if radio else ("2", "4", "5", "496", "455", "9")
+    order = ("4", "7", "535", "5", "496", "9", "6") if radio else ("2", "4", "5", "496", "455", "9")
     return {name: known[name] for name in order}

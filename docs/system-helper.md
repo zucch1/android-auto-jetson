@@ -274,25 +274,51 @@ cannot be inferred safely and need explicit operator removal; they must be
 re-paired before they can reconnect. A staging file left by a power cut has a
 random name, blocks nothing and may be deleted by an operator.
 
-## System bus API 1.9.0
+## System bus API 1.10.0
 
-`GetBluetoothBaselineV1() → ut` uses the authenticated receiver binding and
-returns the usual error followed by Bluetooth state (0 pending, 1 clean,
-2 unavailable). Only `(0, 1)` proves retirement: no live or unconfirmed
-bootstrap, no open reconnect/pairing window or adoption, `profile_requested`
-cleared, and the AA profile unregistered with an acknowledged reply (or
-verified absent on the current BlueZ owner). In managed mode the BlueZ backend
-registers no `Agent1`, never writes `Discoverable`/`Pairable` (`quiet()` is a
-no-op), starts without requesting the AA profile, never re-registers the
-profile on BlueZ owner restart, refuses `PollPeerV1` and AA pairing windows,
-and exposes `PrepareAdoptPeerV1`, `ProvisionalAdoptPeerV1`, `CommitAdoptPeerV1`,
+`1.10.0` (#535) updates managed Bluetooth retirement to keep the AA RFCOMM
+profile registered after its first grant and refuse per connection while no
+`bluetooth` grant is live, avoiding the kernel 6.8 `rfcomm` deadlock when a
+phone connects while `UnregisterProfile` closes the listening socket:
+- `Execute(12, 0, 0)` (`retire_bluetooth`) in managed mode closes any active
+  RFCOMM connection, bootstrap, reconnect window or adoption and enters the
+  refusing state without calling `UnregisterProfile`. `Execute(8, 0, 0)`
+  (`unregister_profile`) is rejected in managed mode (`helper_rejected`) and
+  kept unchanged for standalone mode. `cleanup()` in managed mode (receiver
+  exit, registration loss) likewise closes active state and enters refusing
+  without calling `UnregisterProfile`.
+- `GetBluetoothBaselineV1() → ut` adds state `3` (`refusing`): authenticated,
+  read-only proof on the current BlueZ owner that no `bluetooth` grant is
+  active, no active connection/bootstrap/window/adoption is held, and incoming
+  `Profile1.NewConnection` attempts are refused per connection (taken silently
+  and closed after 5 s — or earlier on hangup, when a phone becomes welcome, or
+  on helper stop; bounded to 4 held sockets total and 1 per device, with
+  `org.bluez.Error.Rejected` beyond that; held sockets do not delay proof).
+  When a refusing period ends (a phone becomes welcome or the helper stops) and
+  at least one connection was refused, the helper logs one address-free line to
+  stderr: `system-helper: wireless_refused count=<n>`.
+  Managed `1.31.0` receivers accept only `(0, 3)` as proof, so an older `1.9.0`
+  helper returning `(0, 1)` (`clean`) is never mistaken for refusing proof.
+- Ambiguous `RegisterProfile` timeouts in managed mode do not call
+  `UnregisterProfile` for rollback; instead, while `profile_unknown` is set,
+  the helper retries `RegisterProfile` with the same path (on BlueZ 5.72 both
+  success and `org.bluez.Error.AlreadyExists` prove the profile is registered),
+  resolving `profile_unknown` without restarting BlueZ or the helper.
+- **Remaining gaps:** stopping, crashing, or bus-error exit of
+  `aa-system-helper`, stopping or restarting `bluetoothd`, and removal of the
+  Bluetooth adapter all still close the listening socket and retain the kernel
+  6.8 `rfcomm` exposure.
+
+In managed mode (`1.9.0` / `1.10.0`) the BlueZ backend registers no `Agent1`,
+never writes `Discoverable`/`Pairable` (`quiet()` is a no-op), starts without
+requesting the AA profile, never re-registers the profile on BlueZ owner
+restart, refuses `PollPeerV1` and AA pairing windows, and exposes
+`PrepareAdoptPeerV1`, `ProvisionalAdoptPeerV1`, `CommitAdoptPeerV1`,
 `AbortAdoptPeerV1` and `AdoptCommittedV1` backed by the `provisional-adoptions`
 v2 intent journal (`P`/`C` phase + prior revocation flag; same 0600 atomic write
-+ directory fsync rules as `managed-bonds`). An ambiguous `RegisterProfile` or
-rollback failure leaves the profile unproven (`unavailable`) until
-`UnregisterProfile` succeeds or returns `DoesNotExist` on the verified current
-owner, or confirmed BlueZ owner loss clears it. Action `11` (`profile_status`,
-channel 0, grant 0) is a read-only status query for the AA RFCOMM profile.
++ directory fsync rules as `managed-bonds`). Action `11` (`profile_status`,
+channel 0, grant 0) is a read-only status query for the AA RFCOMM profile
+(active in managed mode only while both registered and a grant is active).
 
 `GetBaselineV1() → ut` uses the authenticated receiver binding and returns
 the usual error followed by Wi-Fi state (0 pending, 1 clean, 2 quarantine,
@@ -317,7 +343,7 @@ the helper does not expose Introspectable). Methods:
 |---|---|---|---|
 | PollBootstrapV1 | `tt` generation, source | `utssu` error, handle, peer address, adapter identity, local failure | Polls active RFCOMM bootstrap handoff handle, peer identity, and `local_failure` (`0..14`) |
 | GetBaselineV1 | empty | `ut` error, Wi-Fi baseline state | 1.8.0 (#269): authenticated read-only Wi-Fi retirement proof (`0` pending, `1` clean, `2` quarantine, `3` unavailable, `4` interface busy) |
-| GetBluetoothBaselineV1 | empty | `ut` error, Bluetooth baseline state | 1.9.0 (#269): authenticated read-only Bluetooth retirement proof (`0` pending, `1` clean, `2` unavailable) |
+| GetBluetoothBaselineV1 | empty | `ut` error, Bluetooth baseline state | 1.9.0 / 1.10.0 (#269, #535): authenticated read-only Bluetooth retirement proof (`0` pending, `1` clean, `2` unavailable, `3` refusing) |
 | PrepareAdoptPeerV1 | `ttss` generation, source, bond address, adapter identity | `ut` error, adoption token | 1.9.0 (#269): verify exact `Paired` and `Bonded` device under current BlueZ incarnation; returns single-use 60 s `adoption_token` |
 | ProvisionalAdoptPeerV1 | `ttt` generation, source, adoption token | `ut` error, reserved zero | 1.9.0 (#269): durably record provisional adoption in `provisional-adoptions` without admitting to `managed-bonds` or clearing `revoked-bonds` |
 | CommitAdoptPeerV1 | `tttt` generation, source, adoption token, stored marker | `ut` error, reserved zero | 1.9.0 (#269): admit provisional bond to `managed-bonds` and clear revocation iff `stored_marker` matches `adoption_token` |
@@ -327,7 +353,7 @@ the helper does not expose Introspectable). Methods:
 | AuthorizeBootstrapV1 | `tttuu` generation, source, handle, allow, listener ready | `ut` error, reserved zero | Authorizes or denies an observed RFCOMM bootstrap handoff |
 | GetAPCredentialsV1 | `ttt` generation, source, handle | `utssssut` error, generation, ssid, password, bssid, receiver IP, port, activation generation | Returns pinned AP activation snapshot for an authorized RFCOMM handoff |
 | Issue | `ttuu` generation, confirmed source, action, channel | `ut` error, grant | Trusted receiver bridge only |
-| Execute | `uut` action, channel, grant | `ut` error, state | Strict typed action dispatch (`1..11`) |
+| Execute | `uut` action, channel, grant | `ut` error, state | Strict typed action dispatch (`1..12`) |
 | Invalidate | `tt` generation, source | `ut` error, reserved zero | Zero selects all generations/sources |
 | RevokeAP1 | `t` committed forgotten phone ID | `ut` error, reserved zero | Shared AP rotation/eviction, same authenticated receiver binding |
 | PollPeerV1 | empty | `utss` error, handle, address, adapter identity | One helper-observed public BR/EDR device chosen by the unnamed rule (Peer selection below), otherwise reject |

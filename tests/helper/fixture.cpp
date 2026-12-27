@@ -55,7 +55,16 @@ private:
     const char* path_;
     bool active_{};
 };
-// Recording-backend tests exercise the non-comparison flow; real BlueZ always requires consent.
+class Legacy190BluetoothBackend final : public Backend {
+public:
+    core::Result<State> apply(Action action, std::uint32_t) override {
+        if (action == Action::retire_bluetooth) return Error{ErrorCode::helper_protocol_mismatch};
+        if (action == Action::profile_status) return State::inactive;
+        return Error{ErrorCode::helper_rejected};
+    }
+    void cleanup() noexcept override {}
+    BluetoothBaseline bluetooth_baseline() override { return BluetoothBaseline::clean; }
+};
 class FixtureConfirmation final : public Confirmation {
 public:
     FixtureConfirmation(Confirmation& target, bool comparison) : target_(target), comparison_(comparison) {}
@@ -320,6 +329,16 @@ int main(int argc, char** argv) {
     if (std::string{argv[1]} == "receiver") {
         const std::string mode{argv[4]};
         return receiver(argv[2], argv[3], mode == "bluez" || mode == "managed-bluez", mode == "managed-bluez");
+    }
+    if (std::string{argv[1]} == "legacy-190-helper") {
+        auto policy = aa::helper::IdentityPolicy::load(std::string{argv[3]} + "/session.uid",
+                                                     std::string{argv[3]} + "/receiver.sha256", ::getuid());
+        if (!policy) return 3;
+        Legacy190BluetoothBackend backend;
+        auto service = aa::helper::BusService::private_bus(argv[2], policy.value(), backend);
+        if (!service) return 4;
+        std::cout << "ready\n" << std::flush;
+        for (;;) if (!service.value().cycle()) return 5;
     }
     if (std::string{argv[1]} != "helper") return 2;
     auto policy = aa::helper::IdentityPolicy::load(std::string{argv[3]} + "/session.uid",

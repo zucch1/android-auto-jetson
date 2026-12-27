@@ -53,7 +53,7 @@ core::Result<std::uint64_t> SystemHelper::issue(const std::string& sender, Sourc
                                                Action action, std::uint32_t channel, Time now) {
     if (!authenticate(sender)) return Error{ErrorCode::helper_rejected};
     expire(now);
-    if (action < Action::acquire_ap || action > Action::profile_status)
+    if (action < Action::acquire_ap || action > Action::retire_bluetooth)
         return Error{ErrorCode::helper_rejected};
     if (action == Action::reconnect) return Error{ErrorCode::helper_rejected};
     if (!privileged(action) || !source.generation || !source.confirmation ||
@@ -123,7 +123,7 @@ core::Result<State> SystemHelper::execute(const std::string& sender, Invocation 
     if (const auto authenticated = authenticate(sender, startup_probe); !authenticated)
         return authenticated.error();
     expire(now + (std::chrono::steady_clock::now() - began));
-    if (action < Action::acquire_ap || action > Action::profile_status)
+    if (action < Action::acquire_ap || action > Action::retire_bluetooth)
         return Error{ErrorCode::helper_rejected};
     if (action == Action::acquire_ap ? !ap_channel_allowed(channel) : channel != 0U)
         return Error{ErrorCode::helper_rejected};
@@ -159,6 +159,11 @@ core::Result<State> SystemHelper::execute(const std::string& sender, Invocation 
         return backend_.authorize(handle);
     }
     if (action == Action::reconnect) return Error{ErrorCode::helper_rejected};
+    if (action == Action::retire_bluetooth && handoff_binding_) {
+        (void)backend_.authorize_handoff(handoff_binding_->handle, false, false);
+        handoff_binding_.reset();
+        handoff_snapshot_.reset();
+    }
     return backend_.apply(action, channel);
 }
 core::Result<void> SystemHelper::invalidate(const std::string& sender, Source source) {

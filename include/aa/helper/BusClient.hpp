@@ -29,6 +29,8 @@ public:
     core::Result<BluetoothBaseline> bluetooth_baseline();
     core::Result<State> register_profile();
     core::Result<State> unregister_profile();
+    core::Result<State> retire_bluetooth();
+    std::string helper_owner() const;
     core::Result<void> release_ap(Source source);
     core::Result<State> status(Action action);
     [[nodiscard]] bool connected() const;

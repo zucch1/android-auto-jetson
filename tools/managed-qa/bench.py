@@ -715,6 +715,11 @@ class Bench:
         if command(*trust, "true").returncode != 0:
             raise Blocked("BlueZ would not trust the phone, so it would refuse its Android Auto connection")
 
+    def bluez_answers(self):
+        adapter = self.device["path"].rsplit("/", 1)[0]
+        return command("busctl", "get-property", "org.bluez", adapter, "org.bluez.Adapter1", "Powered",
+                       timeout=5).returncode == 0
+
     def device_now(self):
         return next((one for one in self.bluez() if one["path"] == self.device["path"]), {"Connected": False})
 

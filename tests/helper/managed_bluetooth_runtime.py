@@ -28,6 +28,7 @@ import time
 from gi.repository import Gio, GLib
 
 from bluez_mock import connect
+from bluez_profile_mock import AA
 from bluez_runtime import RECEIVER, PATH, INTERFACE, command, control, rejected, wait
 from private_bus import line, process, send
 
@@ -90,9 +91,13 @@ def main() -> None:
             for filename in ("session.uid", "receiver.sha256"):
                 (directory / filename).chmod(0o600)
 
+            helper_env = dict(env)
+            helper_env["AA_HELPER_REFUSE_HOLD_MS"] = "600"
+            helper_stderr_path = directory / "helper.stderr"
+            helper_stderr = stack.enter_context(helper_stderr_path.open("wb"))
             helper_proc = stack.enter_context(process(
                 [str(build / "aa-system-helper"), "--private-bus", helper_bus_addr, str(directory), "--managed"],
-                env, report_stderr="helper"))
+                helper_env, stderr=helper_stderr.fileno()))
 
             receiver = stack.enter_context(process(
                 [str(fixture_bin), "receiver", helper_bus_addr, str(directory / "store"), "managed-bluez"],
@@ -105,10 +110,12 @@ def main() -> None:
                 None, Gio.DBusCallFlags.NONE, 1000, None)
             control(consumer, "RegisterConsumer", GLib.Variant("(s)", ("org.custom.BluezConsumer",)))
 
-            # 1. Startup invariants: no agent, no quiet, no profile; baseline becomes clean -> idle.
+            # 1. Startup invariants: no agent, no quiet, no profile; baseline becomes refusing (3) -> idle.
             wait(lambda: get_resources(consumer)["bluetooth.state"] == "idle")
             state = json.loads(command(mock, "state"))
             assert state["profile"] == [], f"profile registered at managed startup: {state}"
+            assert state["unregister_attempts"] == 0, f"unexpected UnregisterProfile: {state}"
+            assert command(receiver, "bt-baseline") == "baseline 3"
             assert_no_forbidden_bluez_calls(mock)
 
             # BlueZ owner restart must not spontaneously register a profile or agent.
@@ -117,6 +124,7 @@ def main() -> None:
             time.sleep(0.25)
             state = json.loads(command(mock, "state"))
             assert state["profile"] == [], f"profile registered after BlueZ owner restart: {state}"
+            assert state["unregister_attempts"] == 0, f"unexpected UnregisterProfile: {state}"
             assert_no_forbidden_bluez_calls(mock)
 
             # AA pairing window and unnamed PollPeerV1 are refused in managed mode.
@@ -157,37 +165,70 @@ def main() -> None:
             # Re-adopting an already-approved phone is refused.
             rejected(consumer, "AdoptBondedPhone", GLib.Variant("(ss)", (PHONE1, ADAPTER)))
 
+            # Connection before first begin-bt (profile not registered yet) is refused; no credentials sent.
+            assert command(mock, "NewConnection") == "rejected"
+            assert command(receiver, "poll-bootstrap").startswith("poll 1001 ")
+
             # 3. Begin BT use under grant1: profile registers now; named reconnect works with second bonded device.
             assert command(receiver, "begin-bt") == "0"
-            assert len(json.loads(command(mock, "state"))["profile"]) == 1
+            state = json.loads(command(mock, "state"))
+            assert len(state["profile"]) == 1
+            assert state["register_attempts"][AA] == 1
+            assert state["unregister_attempts"] == 0
             assert get_resources(consumer)["bluetooth.state"] == "active"
+            assert command(receiver, "bt-baseline") == "baseline 0"
 
-            # Phone 1 has no Bluetooth link yet: reconnect opens window and reports no_bluetooth_link (waits for HFP).
+            # Connection before reconnect opens window is held silently (slow refusal, #535);
+            # a second attempt from the same device while held is rejected (1-per-device bound).
+            assert command(mock, "NewConnection") == "allowed"
+            assert command(mock, "wire-read") == "open"
+            assert command(mock, "NewConnection") == "rejected"
+            assert command(receiver, "poll-bootstrap").startswith("poll 1001 ")
+
+            # Phone 1 has no Bluetooth link yet: reconnect opens window, closes the held refusal
+            # straight away, logs wireless_refused count=2, and reports no_bluetooth_link (waits for HFP).
             assert command(mock, "link-down") == "ok"
             assert command(receiver, "reconnect") == "0"
+            assert command(mock, "fd-eof") == "closed"
+            wait(lambda: "system-helper: wireless_refused count=2" in helper_stderr_path.read_text())
             assert command(receiver, "bootstrap-wait") == "wait 1"
             # When infotainment brings HFP/BT link up, wait clears without AA paging.
             assert command(mock, "link-up") == "ok"
             assert command(receiver, "bootstrap-wait") == "wait 0"
+            # Non-selected phone (extra0) is refused (held silently, no bootstrap) while phone 1's window is open;
+            # then phone 1 connects and gets through.
+            assert command(mock, "NewConnection extra0") == "allowed"
+            assert command(mock, "wire-read") == "open"
+            assert command(receiver, "poll-bootstrap").startswith("poll 1001 ")
+            assert command(mock, "NewConnection") == "allowed"
+            assert command(receiver, "poll-bootstrap") == "poll 0 0"
             assert_no_forbidden_bluez_calls(mock)
 
-            # 4A. Profile unregistered by BlueZ (Profile1.Release) during an active session.
+            # 4A. Profile dropped by BlueZ (Profile1.Release) during an active session.
             assert command(mock, "Release aa-profile") == "allowed"
-            # Helper must NOT spontaneously re-register; monitor detects hardware_lost -> revoking -> clean -> idle.
+            # Helper must NOT spontaneously re-register and must NOT call UnregisterProfile.
             wait(lambda: get_resources(consumer)["bluetooth.state"] == "idle")
-            assert json.loads(command(mock, "state"))["profile"] == []
+            state = json.loads(command(mock, "state"))
+            assert state["profile"] == []
+            assert state["unregister_attempts"] == 0
             assert command(receiver, "end-bt") == "0"
             grant1_info = control(
                 consumer, "GetGrant", GLib.Variant("(tst)", (INCARNATION, "bluetooth", grant1))).unpack()[0]
             assert grant1_info["state"] == "released"
             assert grant1_info["reason"] == "hardware_lost"
 
-            # 4B. Infotainment revokes bluetooth grant during an active session -> unregisters profile and proves clean.
+            # 4B. Infotainment revokes bluetooth grant during an active session -> keeps profile registered,
+            #     closes active connection, refuses per connection, never calls UnregisterProfile (#535).
             grant2 = control(
                 consumer, "GrantResource",
                 GLib.Variant("(tstta{ss})", (INCARNATION, "bluetooth", 0, 0, {}))).unpack()[0]
             assert command(receiver, "begin-bt") == "0"
-            assert len(json.loads(command(mock, "state"))["profile"]) == 1
+            assert command(receiver, "reconnect") == "0"
+            assert command(mock, "NewConnection") == "allowed"
+            assert command(receiver, "poll-bootstrap") == "poll 0 0"
+            state = json.loads(command(mock, "state"))
+            assert len(state["profile"]) == 1
+            assert state["register_attempts"][AA] == 2
             assert get_resources(consumer)["bluetooth.state"] == "active"
 
             revoke_reply = control(
@@ -196,11 +237,96 @@ def main() -> None:
             assert revoke_reply["state"] == "revoking"
             assert command(receiver, "end-bt") == "0"
             wait(lambda: get_resources(consumer)["bluetooth.state"] == "idle")
-            assert json.loads(command(mock, "state"))["profile"] == []
+            state = json.loads(command(mock, "state"))
+            assert len(state["profile"]) == 1, f"profile must stay registered after revoke: {state}"
+            assert state["unregister_attempts"] == 0, f"UnregisterProfile called on revoke: {state}"
+            assert command(receiver, "bt-baseline") == "baseline 3"
+            # Old connection was closed. Between grants, a refused connection is held open and
+            # silent for AA_HELPER_REFUSE_HOLD_MS (600 ms), does not delay release proof (baseline 3),
+            # rejects a second attempt from the same device, sends no credentials, and closes on expiry.
+            assert command(mock, "fd-eof") == "closed"
+            assert command(mock, "NewConnection") == "allowed"
+            assert command(receiver, "bt-baseline") == "baseline 3"
+            assert command(mock, "wire-read") == "open"
+            assert command(mock, "NewConnection") == "rejected"
+            assert command(receiver, "poll-bootstrap").startswith("poll 1001 ")
+            assert command(receiver, "reconnect") != "0"
+            wait(lambda: command(mock, "wire-read") == "closed")
             grant2_info = control(
                 consumer, "GetGrant", GLib.Variant("(tst)", (INCARNATION, "bluetooth", grant2))).unpack()[0]
             assert grant2_info["state"] == "released"
             assert grant2_info["reason"] == "revoked"
+
+            # 4C. Repeated revoke/grant cycles while the phone keeps retrying NewConnection (#535).
+            #     StartSession (reconnect) closes a held refusal early so the named phone gets through at once.
+            for cycle in range(4):
+                # Phone retries while revoked -> held silently, no credentials, no UnregisterProfile,
+                # release proof stays baseline 3.
+                assert command(mock, "NewConnection") == "allowed"
+                assert command(mock, "wire-read") == "open"
+                assert command(receiver, "bt-baseline") == "baseline 3"
+
+                g_cycle = control(
+                    consumer, "GrantResource",
+                    GLib.Variant("(tstta{ss})", (INCARNATION, "bluetooth", 0, 0, {}))).unpack()[0]
+                assert command(receiver, "begin-bt") == "0"
+                assert command(receiver, "reconnect") == "0"
+                # Reconnect closed the held refusal early (well before the 600 ms hold).
+                assert command(mock, "fd-eof") == "closed"
+                # Retrying phone now connects and handoff starts cleanly.
+                assert command(mock, "NewConnection") == "allowed"
+                assert command(receiver, "poll-bootstrap") == "poll 0 0"
+
+                # Revoke (alternating revoke vs session-end + revoke).
+                if cycle % 2 == 0:
+                    control(consumer, "RevokeResource",
+                            GLib.Variant("(tstus)", (INCARNATION, "bluetooth", g_cycle, 5000, "user")))
+                    assert command(receiver, "end-bt") == "0"
+                else:
+                    assert command(receiver, "end-bt") == "0"
+                    wait(lambda: get_resources(consumer)["bluetooth.state"] == "granted")
+                    assert command(mock, "NewConnection") == "allowed"
+                    assert command(mock, "wire-read") == "open"
+                    control(consumer, "RevokeResource",
+                            GLib.Variant("(tstus)", (INCARNATION, "bluetooth", g_cycle, 5000, "user")))
+                wait(lambda: get_resources(consumer)["bluetooth.state"] == "idle")
+                if cycle % 2 == 0:
+                    assert command(mock, "fd-eof") == "closed"
+                else:
+                    # Held refused connection did not delay release proof and closes on hold expiry.
+                    wait(lambda: command(mock, "wire-read") == "closed")
+                state = json.loads(command(mock, "state"))
+                assert len(state["profile"]) == 1
+                assert state["register_attempts"][AA] == 2, f"re-registered unnecessarily: {state}"
+                assert state["unregister_attempts"] == 0, f"UnregisterProfile called in cycle {cycle}: {state}"
+
+            # Verify wireless_refused count lines were logged with no MAC addresses.
+            stderr_text = helper_stderr_path.read_text()
+            assert "system-helper: wireless_refused count=" in stderr_text, stderr_text
+            for addr in (PHONE1, PHONE2, PHONE3, ADAPTER):
+                assert addr not in stderr_text, f"MAC leaked to helper stderr: {stderr_text}"
+
+            # 4D. Registration loss while bluetooth is active: refuses connections, zero UnregisterProfile.
+            g_regloss = control(
+                consumer, "GrantResource",
+                GLib.Variant("(tstta{ss})", (INCARNATION, "bluetooth", 0, 0, {}))).unpack()[0]
+            assert g_regloss > 0
+            assert command(receiver, "begin-bt") == "0"
+            assert command(receiver, "reconnect") == "0"
+            assert command(mock, "NewConnection") == "allowed"
+            control(consumer, "UnregisterConsumer")
+            assert command(receiver, "end-bt") == "0"
+            control(consumer, "RegisterConsumer", GLib.Variant("(s)", ("org.custom.BluezConsumer",)))
+            wait(lambda: get_resources(consumer)["bluetooth.state"] == "idle")
+            state = json.loads(command(mock, "state"))
+            assert len(state["profile"]) == 1
+            assert state["unregister_attempts"] == 0
+            assert command(mock, "NewConnection") == "allowed"
+            assert command(mock, "wire-read") == "open"
+            wait(lambda: command(mock, "wire-read") == "closed")
+            barrier_after_loss = int(get_resources(consumer)["barrier"])
+            if barrier_after_loss > 0:
+                control(consumer, "ResumeGrants", GLib.Variant("(tt)", (INCARNATION, barrier_after_loss)))
 
             # 5. Failed commit before committed falls back to not adopted (retracts trust row,
             #    drops provisional-adoptions); ForgetPhone removes phone from store and keeps BlueZ bond.
@@ -219,33 +345,68 @@ def main() -> None:
             assert control(consumer, "LookupPhone", GLib.Variant("(ss)", (PHONE1, ADAPTER))).unpack()[0] == 0
             assert control(consumer, "LookupPhone", GLib.Variant("(ss)", (PHONE2, ADAPTER))).unpack()[0] == 0
 
-            # 6. Ambiguous RegisterProfile + failed rollback UnregisterProfile (r4923244103):
-            #    must remain unproven (never clean) until UnregisterProfile succeeds.
+            # 6. Ambiguous RegisterProfile timeout in managed mode (#535):
+            #    must NOT call UnregisterProfile for rollback; while retries still time out,
+            #    bluetooth stays unproven and refuses grants. Once BlueZ responds on the SAME
+            #    BlueZ owner, retrying RegisterProfile with the same path receives AlreadyExists,
+            #    resolves profile_unknown -> refusing (3) -> idle, and a new grant works with zero
+            #    UnregisterProfile calls and no BlueZ/helper restart.
+            assert command(mock, "release-name") == "ok"
+            assert command(mock, "acquire-name") == "ok"
+            wait(lambda: command(receiver, "bt-baseline") == "baseline 3")
             assert command(mock, "late-register-aa") == "ok"
-            assert command(mock, "fail-unregister") == "ok"
+            assert command(mock, "timeout-register-aa") == "ok"
             assert command(receiver, "begin-bt") != "0"
-            assert len(json.loads(command(mock, "state"))["profile"]) == 1
+            state = json.loads(command(mock, "state"))
+            assert len(state["profile"]) == 1
+            assert state["unregister_attempts"] == 0, f"UnregisterProfile called on rollback: {state}"
+            assert command(mock, "NewConnection") == "rejected"
             assert command(receiver, "bt-baseline") == "baseline 2"
             wait(lambda: get_resources(consumer)["bluetooth.state"] == "unproven")
             rejected(consumer, "GrantResource",
                      GLib.Variant("(tstta{ss})", (INCARNATION, "bluetooth", 0, 0, {})))
-            # Once UnregisterProfile succeeds, profile clears and baseline becomes clean -> idle.
-            assert command(mock, "allow-unregister") == "ok"
+            # BlueZ responds again on the same owner: retry gets AlreadyExists -> registered & refusing -> idle.
+            assert command(mock, "allow-timeout-register-aa") == "ok"
             wait(lambda: get_resources(consumer)["bluetooth.state"] == "idle")
-            assert json.loads(command(mock, "state"))["profile"] == []
-            assert command(receiver, "bt-baseline") == "baseline 1"
+            state = json.loads(command(mock, "state"))
+            assert len(state["profile"]) == 1
+            assert state["unregister_attempts"] == 0
+            assert command(receiver, "bt-baseline") == "baseline 3"
+            # A new grant works immediately on the same BlueZ owner with zero UnregisterProfile calls.
+            grant_after_late = control(
+                consumer, "GrantResource",
+                GLib.Variant("(tstta{ss})", (INCARNATION, "bluetooth", 0, 0, {}))).unpack()[0]
+            assert grant_after_late > 0
+            assert command(receiver, "begin-bt") == "0"
+            assert get_resources(consumer)["bluetooth.state"] == "active"
+            control(consumer, "RevokeResource",
+                    GLib.Variant("(tstus)", (INCARNATION, "bluetooth", grant_after_late, 5000, "user")))
+            assert command(receiver, "end-bt") == "0"
+            wait(lambda: get_resources(consumer)["bluetooth.state"] == "idle")
+            assert json.loads(command(mock, "state"))["unregister_attempts"] == 0
 
             # 7. Receiver crash between stored and committed (r4923244097):
             #    approved-phones.json persists adoption_pending=1; on restart recovery retracts it.
+            #    Also verifies receiver exit while profile is registered never calls UnregisterProfile.
             grant4 = control(
                 consumer, "GrantResource",
                 GLib.Variant("(tstta{ss})", (INCARNATION, "bluetooth", 0, 0, {}))).unpack()[0]
             assert grant4 > 0
+            assert command(receiver, "begin-bt") == "0"
+            assert len(json.loads(command(mock, "state"))["profile"]) == 1
             assert command(receiver, "exit-before-commit") == "0"
             rejected(consumer, "AdoptBondedPhone", GLib.Variant("(ss)", (PHONE2, ADAPTER)))
             assert receiver.wait(timeout=4) == 9
             store_path = directory / "store"
             assert '"adoption_pending":1' in store_path.read_text()
+            # Helper keeps profile registered and refuses connections after receiver death, zero UnregisterProfile.
+            time.sleep(1.2)
+            state = json.loads(command(mock, "state"))
+            assert len(state["profile"]) == 1, f"profile unregistered on receiver death: {state}"
+            assert state["unregister_attempts"] == 0, f"UnregisterProfile called on receiver death: {state}"
+            assert command(mock, "NewConnection") == "allowed"
+            assert command(mock, "wire-read") == "open"
+            wait(lambda: command(mock, "wire-read") == "closed")
 
             # Restart receiver against the same store and same helper: pending row is retracted.
             receiver2 = stack.enter_context(process(
@@ -266,14 +427,41 @@ def main() -> None:
                 consumer, "AdoptBondedPhone", GLib.Variant("(ss)", (PHONE2, ADAPTER))).unpack()[0]
             assert phone2_id > 0
             assert control(consumer, "LookupPhone", GLib.Variant("(ss)", (PHONE2, ADAPTER))).unpack()[0] == phone2_id
+
+            # 7B. Restarted helper during an active grant must NOT be mistaken for release proof (#535):
+            #     grant transitions through unproven (helper_unavailable) before recovering.
+            assert command(receiver2, "begin-bt") == "0"
+            assert get_resources(consumer)["bluetooth.state"] == "active"
+            assert json.loads(command(mock, "state"))["unregister_attempts"] == 0
             assert_no_forbidden_bluez_calls(mock)
+
+            # Stop the helper (this also closes any held refusal and flushes wireless_refused count) and restart it.
+            before_stop_lines = [l for l in helper_stderr_path.read_text().splitlines()
+                                 if "system-helper: wireless_refused count=" in l]
+            helper_proc.terminate()
+            helper_proc.wait(timeout=4)
+            after_stop_lines = [l for l in helper_stderr_path.read_text().splitlines()
+                                if "system-helper: wireless_refused count=" in l]
+            assert len(after_stop_lines) > len(before_stop_lines), (
+                f"expected wireless_refused flush on helper stop: {after_stop_lines}")
+            helper_proc_restart = stack.enter_context(process(
+                [str(build / "aa-system-helper"), "--private-bus", helper_bus_addr, str(directory), "--managed"],
+                env, report_stderr="helper-restart"))
+            # Revoke grant5: the restarted helper must cause unproven first, not immediate clean release.
+            control(consumer, "RevokeResource",
+                    GLib.Variant("(tstus)", (INCARNATION, "bluetooth", grant5, 5000, "user")))
+            assert command(receiver2, "end-bt") == "0"
+            wait(lambda: get_resources(consumer)["bluetooth.state"] == "unproven")
+            assert get_resources(consumer)["bluetooth.reason"] == "helper_unavailable"
+            # Once the returning helper confirms refusing (3), unproven recovers to idle.
+            wait(lambda: get_resources(consumer)["bluetooth.state"] == "idle")
             send(receiver2, "quit")
             assert receiver2.wait(timeout=4) == 0
 
             # 8. Helper crash-atomic intent recovery (r4923244092):
             #    8A: 'P' intent with was_revoked=1 + stray managed entry rolls back and restores revoked-bonds.
-            helper_proc.terminate()
-            helper_proc.wait(timeout=4)
+            helper_proc_restart.terminate()
+            helper_proc_restart.wait(timeout=4)
             assert command(mock, "extra-bonds 2") == "ok"
             managed_file = directory / "managed-bonds"
             revoked_file = directory / "revoked-bonds"
@@ -341,6 +529,32 @@ def main() -> None:
             assert_no_forbidden_bluez_calls(mock)
             send(receiver4, "quit")
             assert receiver4.wait(timeout=4) == 0
+
+            # 9. Old 1.9.0 helper returning clean (1) instead of refusing (3) must NOT be mistaken
+            #    for release/baseline proof (#535): bluetooth stays unproven and refuses grants.
+            legacy_bus = stack.enter_context(process(
+                ["dbus-daemon", "--session", "--nofork", "--print-address=1"],
+                env, report_stderr="legacy helper bus"))
+            legacy_bus_addr = line(legacy_bus)
+            legacy_helper = stack.enter_context(process(
+                [str(fixture_bin), "legacy-190-helper", legacy_bus_addr, str(directory), "unused"],
+                env, report_stderr="legacy-190-helper"))
+            assert line(legacy_helper) == "ready"
+            receiver5 = stack.enter_context(process(
+                [str(fixture_bin), "receiver", legacy_bus_addr, str(store_path), "managed-bluez"],
+                env, report_stderr="receiver5"))
+            assert line(receiver5) == "ready"
+            control(consumer, "RegisterConsumer", GLib.Variant("(s)", ("org.custom.BluezConsumer",)))
+            barrier5 = int(get_resources(consumer)["barrier"])
+            control(consumer, "ResumeGrants", GLib.Variant("(tt)", (INCARNATION, barrier5)))
+            assert command(receiver5, "bt-baseline") == "baseline 1"
+            time.sleep(0.4)
+            res5 = get_resources(consumer)
+            assert res5["bluetooth.state"] == "unproven", f"1.9.0 clean mistaken for refusing: {res5}"
+            rejected(consumer, "GrantResource",
+                     GLib.Variant("(tstta{ss})", (INCARNATION, "bluetooth", 0, 0, {})))
+            send(receiver5, "quit")
+            assert receiver5.wait(timeout=4) == 0
     print("managed_bluetooth_runtime PASS")
 
 

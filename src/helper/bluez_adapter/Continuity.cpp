@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "Platform.hpp"
+#include <algorithm>
 
 namespace aa::helper {
 void BluezBackend::Impl::drain_events() {
@@ -18,6 +19,10 @@ void BluezBackend::Impl::lost_path(const std::string& path) {
     }
     if (connected && matches(*connected)) retire(handoff_handle, HandoffFailure::eligibility);
     if (adoption && matches(adoption->observed)) clear_adoption();
+    if (managed_mode) {
+        if (std::find(adapters.begin(), adapters.end(), path) != adapters.end()) close_all_refused();
+        else (void)close_refused(path.c_str());
+    }
 }
 void BluezBackend::Impl::watch_continuity() {
     removal_subscription = g_dbus_connection_signal_subscribe(bus, nullptr,

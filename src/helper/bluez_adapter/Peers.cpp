@@ -174,6 +174,7 @@ core::Result<ObservedPeer> BluezBackend::observe() {
 }
 core::Result<ObservedPeer> BluezBackend::observe_named(const PeerIdentity& named) {
     if (!address_valid(named.address) || !address_valid(named.adapter)) return Error{ErrorCode::helper_rejected};
+    if (impl_->managed_mode && !impl_->bluetooth_grant_active) return Error{ErrorCode::helper_rejected};
     return impl_->select(&named);
 }
 core::Result<State> BluezBackend::authorize(std::uint64_t handle) {
@@ -213,6 +214,7 @@ core::Result<State> BluezBackend::authorize(std::uint64_t handle) {
     return State::active;
 }
 core::Result<State> BluezBackend::reconnect_peer(std::uint64_t handle) {
+    if (impl_->managed_mode && !impl_->bluetooth_grant_active) return Error{ErrorCode::helper_rejected};
     const auto observed = impl_->consume(handle);
     // Only a bond this helper itself durably admitted may reconnect: a reconnect
     // never creates revocation authority for a bond the helper did not create.
@@ -229,6 +231,10 @@ core::Result<State> BluezBackend::reconnect_peer(std::uint64_t handle) {
     // at most once per 60 s, and a bootstrap in progress keeps running (#161).
     if (impl_->allowed && impl_->allowed->device.identity == identity && !impl_->pairing_enabled &&
         impl_->now() < impl_->window) {
+        if (impl_->managed_mode) {
+            impl_->close_all_refused();
+            impl_->flush_refused_log();
+        }
         // Only a bootstrap still in progress is kept, as in the lapsed-window path below. A dead
         // exchange's outcome is not reported again in this attempt; a completion whose backstop
         // fired, or a confirmed one, is aborted (DISC if its socket is still held) and cleared,
@@ -256,6 +262,10 @@ core::Result<State> BluezBackend::reconnect_peer(std::uint64_t handle) {
     if (impl_->bootstrap && !impl_->bootstrap->live() && !impl_->bootstrap->complete()) impl_->bootstrap.reset();
     impl_->last_failure = HandoffFailure::none;
     impl_->lost_link.reset();
+    if (impl_->managed_mode) {
+        impl_->close_all_refused();
+        impl_->flush_refused_log();
+    }
     impl_->allowed = *observed;
     impl_->window = impl_->now() + std::chrono::seconds(60);
     // The AA profile is a server: the bonded phone initiates RFCOMM, and its Android Auto does

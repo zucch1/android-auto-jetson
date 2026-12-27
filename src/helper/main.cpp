@@ -7,6 +7,7 @@
 #include <aa/helper/BackendRouter.hpp>
 #include <aa/helper/BluezBackend.hpp>
 #include <aa/helper/BusService.hpp>
+#include <charconv>
 #include <csignal>
 #include <cstdlib>
 #include <iostream>
@@ -78,8 +79,19 @@ int main(int argc, char **argv) {
                     : aa::helper::nm::production_commands());
     }
     if (!fixture || effective_argc != 5) {
+        std::chrono::milliseconds refuse_hold{std::chrono::seconds{5}};
+        if (fixture) {
+            if (const char* env_hold = std::getenv("AA_HELPER_REFUSE_HOLD_MS")) {
+                std::uint64_t parsed{};
+                const std::string_view text{env_hold};
+                const auto res = std::from_chars(text.data(), text.data() + text.size(), parsed);
+                if (res.ec == std::errc{} && res.ptr == text.data() + text.size() && parsed >= 1 && parsed <= 60000) {
+                    refuse_hold = std::chrono::milliseconds{parsed};
+                }
+            }
+        }
         bluetooth = std::make_unique<aa::helper::BluezBackend>(bus_address, std::chrono::steady_clock::now,
-            state, fixture ? ::getuid() : 0, managed_fixture);
+            state, fixture ? ::getuid() : 0, managed_fixture, refuse_hold);
         if (!bluetooth->available()) {
             const auto why = bluetooth->state_error();
             std::cerr << "system-helper: bluetooth unavailable: "
