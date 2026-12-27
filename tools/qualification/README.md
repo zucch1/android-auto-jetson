@@ -11,9 +11,17 @@ output as `docs/qualification/wired.json` or `docs/qualification/wireless.json`.
 ```sh
 python3 -B tools/qualification/check_wired.py PACKAGE/wired.json
 python3 -B tools/qualification/check_wireless.py PACKAGE/wireless.json
+python3 -B tools/qualification/check_installed.py PACKAGE/installed.json
 python3 -B tools/qualification/check_privacy.py PACKAGE
 python3 -B -m unittest discover -s tests/qualification -v
 ```
+
+For installed-system qualification (`#191`), `check_installed.py --plan`
+reports offline equivalence gaps against `wired.json` and `wireless.json`,
+`run_installed.py --live` drives timed install/upgrade/rollback and target
+checks on the Jetson, and
+[docs/qualification/installed-runbook.md](../../docs/qualification/installed-runbook.md)
+lists the owner-operated steps.
 
 Both tools exit 0 on their stated checks passing, 1 on invalid/missing/unreadable
 evidence, and 2 on CLI usage errors. Diagnostics deliberately withhold filenames,

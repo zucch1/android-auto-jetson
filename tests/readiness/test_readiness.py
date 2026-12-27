@@ -25,6 +25,7 @@ sys.path.insert(0, str(ROOT / "tools/perf"))
 sys.path.insert(0, str(ROOT / "tools/readiness"))
 
 import check as readiness_check  # noqa: E402
+from installed_fixture import receipt  # noqa: E402
 import fixture as wired_fixture  # noqa: E402
 import test_wireless as wireless_fixture  # noqa: E402
 
@@ -189,6 +190,10 @@ class ReadinessCheckerTests(unittest.TestCase):
 
         wired_fixture.make_package(cls.base_root / "docs/qualification/wired")
         wireless_fixture.make_package(cls.base_root / "docs/qualification/wireless")
+        paths = {mode: cls.base_root / f"docs/qualification/{mode}/{mode}.json"
+                 for mode in ("wired", "wireless")}
+        for label in ("installed-jetson-e2e", "live-jetson-rollback"):
+            (cls.base_root / f"docs/evidence/{label}.md").write_text(json.dumps(receipt(paths), indent=2))
         (cls.base_root / "docs/READINESS.md").write_text(render_complete_report(), encoding="utf-8")
 
     def make_copy(self) -> Path:
@@ -406,8 +411,13 @@ class ReadinessCheckerTests(unittest.TestCase):
 
     def test_evidence_must_record_a_pass(self) -> None:
         runbook = (ROOT / "docs/qualification/wired-live-qa.md").read_text(encoding="utf-8")
+        installed_runbook = (ROOT / "docs/qualification/installed-runbook.md").read_text(encoding="utf-8")
+        pending_installed = (ROOT / "docs/qualification/installed.json").read_text(encoding="utf-8")
         cases = {
+            "bare pass": ("installed-jetson-e2e", "result: PASS\n"),
             "real runbook": ("installed-jetson-e2e", runbook),
+            "installed runbook": ("installed-jetson-e2e", installed_runbook),
+            "pending installed": ("installed-jetson-e2e", pending_installed),
             "failed result": ("installed-jetson-e2e", "result: FAIL, see notes\n"),
             "mixed results": ("installed-jetson-e2e", "result: PASS\nresult: FAIL, see notes\n"),
             "qualified pass": ("installed-jetson-e2e", "result: PASS except audio\n"),

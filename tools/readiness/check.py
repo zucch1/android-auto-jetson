@@ -30,10 +30,11 @@ QUALIFICATION_DIR: Final = Path(__file__).resolve().parents[1] / "qualification"
 if str(QUALIFICATION_DIR) not in sys.path:
     sys.path.insert(0, str(QUALIFICATION_DIR))
 
+import check_installed  # noqa: E402
 import check_privacy  # noqa: E402
 import check_wired  # noqa: E402
 import check_wireless  # noqa: E402
-from common import EvidenceError  # noqa: E402
+from common import EvidenceError, load  # noqa: E402
 
 REQUIRED_SECTIONS: Final = (
     "Capability gate",
@@ -350,8 +351,22 @@ def check_report(report_path: Path, root: Path | None = None) -> tuple[list[str]
     failures: list[str] = []
     to_confirm: list[str] = []
 
+    installed_receipt = None
+
     def recorded_evidence(label: str, cell: str) -> list[Path]:
         files = find_evidence_files(cell, report_resolved, root, under_evidence_roots=True)
+        nonlocal installed_receipt
+        if files and label in {"installed-jetson-e2e", "live-jetson-rollback"}:
+            if wired_path is None or wireless_path is None or len(files) != 1:
+                return []
+            try:
+                receipt = load(files[0])
+                check_installed.check_bindings(receipt, {"wired": wired_path, "wireless": wireless_path})
+                if installed_receipt is not None and receipt != installed_receipt:
+                    return []
+                installed_receipt = receipt
+            except (EvidenceError, OSError, ValueError, RecursionError):
+                return []
         to_confirm.extend(f"{label}: {path.relative_to(root)}" for path in files)
         return files
 

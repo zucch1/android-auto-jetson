@@ -74,6 +74,11 @@ def fixture(stage, cc, ar):
         decoy = stage / relative
         decoy.parent.mkdir(parents=True, exist_ok=True)
         decoy.write_text("fixture private data")
+    (stage / LIB / "build-options.json").write_text(
+        '{"AA_ENABLE_ASAN": false, "AA_ENABLE_DEB_PACKAGE": true, '
+        '"AA_ENABLE_GPU_V4L2": false, "AA_ENABLE_TEST_HELPER_BUS": false, '
+        '"CMAKE_BUILD_TYPE": "Release"}\n'
+    )
 
 
 def inspect(package, owner, arch):
@@ -86,6 +91,11 @@ def inspect(package, owner, arch):
     depends = run("dpkg-deb", "--field", package, "Depends", text=True)
     for dependency in ("libssl3t64", "libqt6widgets6t64", "libusb-1.0-0", "bluez", "network-manager"):
         assert dependency in depends, depends
+    build_options = run("dpkg-deb", "--field", package, "X-AA-Build-Options", text=True).strip()
+    assert build_options == (
+        "AA_ENABLE_ASAN=OFF, AA_ENABLE_DEB_PACKAGE=ON, AA_ENABLE_GPU_V4L2=OFF, "
+        "AA_ENABLE_TEST_HELPER_BUS=OFF, CMAKE_BUILD_TYPE=Release"
+    ), build_options
 
     listing = run("dpkg-deb", "--contents", package, text=True)
     assert "./" + USER_UNIT in listing and "./" + POLICY in listing
@@ -217,6 +227,28 @@ def check_assembler_helpers():
     for stale in (b"/opt/sdk/build/x", b"/workspace/checkout", b"/src/aasdk", b"/build/out"):
         assert build_deb.has_private_path(f"{DOC}/HOST_BUILD.md", stale, private), stale
     assert build_deb.has_private_path(f"{DOC}/HOST_BUILD.md", b"/home/someone/checkout", private)
+
+    with tempfile.TemporaryDirectory(prefix="aa-deb-opts-") as directory:
+        stage = Path(directory)
+        assert build_deb.read_build_options(stage) is None
+        opts = stage / LIB / "build-options.json"
+        opts.parent.mkdir(parents=True)
+        opts.write_text('{"AA_ENABLE_ASAN": false, "AA_ENABLE_DEB_PACKAGE": true, '
+                        '"AA_ENABLE_GPU_V4L2": true, "AA_ENABLE_TEST_HELPER_BUS": false, '
+                        '"CMAKE_BUILD_TYPE": "Release"}\n')
+        assert build_deb.read_build_options(stage) == (
+            "AA_ENABLE_ASAN=OFF, AA_ENABLE_DEB_PACKAGE=ON, AA_ENABLE_GPU_V4L2=ON, "
+            "AA_ENABLE_TEST_HELPER_BUS=OFF, CMAKE_BUILD_TYPE=Release"
+        )
+        for bad in ('{}', '{"AA_ENABLE_ASAN": "no", "AA_ENABLE_DEB_PACKAGE": true, '
+                          '"AA_ENABLE_GPU_V4L2": false, "AA_ENABLE_TEST_HELPER_BUS": false, '
+                          '"CMAKE_BUILD_TYPE": "Release"}'):
+            opts.write_text(bad)
+            try:
+                build_deb.read_build_options(stage)
+            except ValueError:
+                continue
+            raise AssertionError(f"accepted bad build-options.json {bad!r}")
 
 
 def skip(message):

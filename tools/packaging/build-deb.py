@@ -6,6 +6,7 @@ import argparse
 from datetime import datetime, timezone
 import gzip
 import hashlib
+import json
 import os
 from pathlib import Path
 import re
@@ -159,6 +160,28 @@ def stage_binaries(stage, payload, architecture):
     copy_file(source, payload / archive)
 
 
+def read_build_options(stage):
+    """Read staged CMake build options into a deterministic Debian control value."""
+    path = stage / LIB / "build-options.json"
+    if not path.exists() and not path.is_symlink():
+        return None
+    raw = json.loads(regular_file(path, stage).read_text(encoding="utf-8"))
+    bool_keys = ("AA_ENABLE_ASAN", "AA_ENABLE_DEB_PACKAGE", "AA_ENABLE_GPU_V4L2",
+                 "AA_ENABLE_TEST_HELPER_BUS")
+    expected = set(bool_keys) | {"CMAKE_BUILD_TYPE"}
+    if not isinstance(raw, dict) or set(raw) != expected:
+        raise ValueError("invalid build-options.json keys")
+    build_type = raw["CMAKE_BUILD_TYPE"]
+    if not isinstance(build_type, str) or not re.fullmatch(r"[A-Za-z0-9_+-]+", build_type):
+        raise ValueError("invalid CMAKE_BUILD_TYPE in build-options.json")
+    entries = {"CMAKE_BUILD_TYPE": build_type}
+    for key in bool_keys:
+        if not isinstance(raw[key], bool):
+            raise ValueError(f"invalid {key} in build-options.json")
+        entries[key] = "ON" if raw[key] else "OFF"
+    return ", ".join(f"{key}={entries[key]}" for key in sorted(entries))
+
+
 def control_file(template, version, architecture, installed_size):
     """Put Package: first and the generated fields after it, whatever the template order."""
     lines = template.rstrip("\n").split("\n")
@@ -222,6 +245,16 @@ def build(stage, output, architecture):
         files = sorted(path for path in (payload / "usr").rglob("*") if path.is_file())
         installed_size = sum((path.stat().st_size + 1023) // 1024 for path in files)
         template = regular_file(ROOT / "packaging/debian/control", ROOT).read_text()
+        extra_fields = []
+        # A dirty developer package remains usable, but cannot qualify a release.
+        if not git("status", "--porcelain", "--untracked-files=no"):
+            tree = subprocess.check_output(["git", "-C", ROOT, "ls-tree", "-rz", "HEAD"])
+            extra_fields.append(f"X-AA-Source-Digest: {hashlib.sha256(tree).hexdigest()}")
+        build_options = read_build_options(stage)
+        if build_options is not None:
+            extra_fields.append(f"X-AA-Build-Options: {build_options}")
+        if extra_fields:
+            template = "\n".join(extra_fields) + "\n" + template
         write_metadata(control / "control",
                        control_file(template, version, architecture, installed_size).encode())
         private_paths = (b"/home/", b"/root/", os.fsencode(ROOT), os.fsencode(stage))
