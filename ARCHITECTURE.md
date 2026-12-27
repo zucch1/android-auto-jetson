@@ -141,7 +141,7 @@ The host-tested receiver listener and helper-owned RFCOMM bootstrap are implemen
 - A/V skew limits (signed contract, `tools/perf/aa_av_contract.py`): every 5 s window mean within ±40 ms, p99 of |skew| ≤50 ms, 90 ms excursion threshold and 150 ms hard cap. A drive smoke and a soak allow different numbers of excursions; see the [signed A/V contract](docs/qualification/wired-perf-runbook.md#signed-av-contract).
 - A/V sync formula: `abs((video_done - video_stamp) - (audio_done - audio_begin))` schedule-to-completion latency difference.
 - Audio routing default: `pulsesink` via `pipewire-pulse` (PR #88) is the default and only supported real-time route (`--audio-sink automatic` selects `pulsesink`; `--audio-sink pipewire` fails at startup with `audio_sink_unavailable`, see [audio-quantum.md](docs/audio-quantum.md)).
-- `bench_defaults()` carries only the two default video profiles. The wired receiver's service list (`service_descriptors` in `tools/wired-receiver/main.cpp`) advertises video, media, guidance and system audio, input, sensors (night mode, plus optional GNSS location when `SetLocationProvider(true)` is active, #426) and a 16 kHz mono microphone.
+- `bench_defaults()` carries only the two default video profiles. The wired receiver's service list (`service_descriptors` in `tools/wired-receiver/main.cpp`) advertises video, media, guidance and system audio, input, sensors (night mode, plus optional GNSS location when `SetLocationProvider(true)` is active, #426) and a 16 kHz mono microphone. At service discovery `WiredSession` adds the touchscreen and, unless driving limits are on, driving status (#431).
 
 ## Scope boundaries
 
@@ -283,6 +283,15 @@ media settings are read once per wireless projection run, and the wired ones
 become worker launch arguments. `RuntimeSettings::begin_session` records what a
 session read, so `LiveApply` adds a changed non-live setting of the running
 transport to its controlled restart. Audio flags are not exposed.
+
+**Driving limits (#431, contract 1.29.0).** By default the phone is told that
+nothing is restricted while driving. `WiredSession` serves both transports: in
+each service discovery it declares a touchscreen of the first offered video
+profile's size and only then asks `SensorSink::offer_driving_status`.
+`protocol::validate_service_set` makes every encoder and decoder refuse driving
+status without that touchscreen, which would crash Android Auto. `SensorSink`
+answers type 13 with status 0 and removes speed from fixes. The runtime setting
+`driving_limits` turns both off, for wired and wireless.
 
 **Screen visibility, GNSS, navigation focus, and managed resource handoff (contracts 1.12.0–1.22.0).**
 - **Screen visibility (`1.12.0`, #425):** `SetScreenVisible` / `tools/ScreenGate.hpp` hides or restores Android Auto video projection and input without stopping audio or voice guidance.

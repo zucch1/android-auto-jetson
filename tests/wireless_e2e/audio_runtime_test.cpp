@@ -315,6 +315,7 @@ private:
 
 struct PhonePeer final {
     std::vector<proto::SensorKind> advertised_sensors;
+    std::optional<proto::TouchscreenSize> touchscreen{};
     std::vector<proto::VideoProfile> offered_video;
     using Codec = tr::tls_adapter::TlsRecordCodec;
 
@@ -415,6 +416,9 @@ struct PhonePeer final {
         for (const auto& service : services.value().services) {
             if (const auto* sensors = std::get_if<proto::SensorConfiguration>(&service.configuration)) {
                 advertised_sensors = sensors->kinds;
+            }
+            if (const auto* input = std::get_if<proto::ButtonConfiguration>(&service.configuration)) {
+                touchscreen = input->touchscreen;
             }
             if (const auto* video = std::get_if<proto::VideoConfiguration>(&service.configuration)) {
                 offered_video = video->profiles;
@@ -1807,7 +1811,8 @@ TEST(WirelessAudioRuntime, DeclaredProviderStartsSilentAndDeliversALateFixOverTl
     ASSERT_TRUE(phone);
     ASSERT_NO_FATAL_FAILURE(phone.value()->handshake_and_open_av());
     EXPECT_EQ(phone.value()->advertised_sensors,
-              (std::vector{proto::SensorKind::night_mode, proto::SensorKind::location}));
+              (std::vector{proto::SensorKind::night_mode, proto::SensorKind::driving_status,
+                           proto::SensorKind::location}));
     ASSERT_TRUE(phone.value()->send_msg(0,
         proto::encode(proto::ChannelOpenRequest{0, proto::ServiceKey{105}}).value()));
     ASSERT_TRUE(phone.value()->send_msg(105, {std::byte{0x80}, std::byte{1}, std::byte{8},
@@ -1861,7 +1866,11 @@ TEST(WirelessAudioRuntime, DayNightAnswersTheRequestAndGoesLiveOnlyAfterIt) {
     auto phone = PhonePeer::connect(f.port);
     ASSERT_TRUE(phone);
     ASSERT_NO_FATAL_FAILURE(phone.value()->handshake_and_open_av());
-    EXPECT_EQ(phone.value()->advertised_sensors, std::vector{proto::SensorKind::night_mode});
+    EXPECT_EQ(phone.value()->advertised_sensors,
+              (std::vector{proto::SensorKind::night_mode, proto::SensorKind::driving_status}));
+    EXPECT_EQ(phone.value()->touchscreen,
+              (proto::TouchscreenSize{phone.value()->offered_video.front().width,
+                                      phone.value()->offered_video.front().height}));
     // What the receiver sends on the sensor channel within `settle` plus one
     // ping round trip (a receive timeout would close the test transport).
     std::int64_t ping_id = 100;

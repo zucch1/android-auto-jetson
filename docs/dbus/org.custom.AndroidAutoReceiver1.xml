@@ -21,7 +21,7 @@
 -->
 <node name="/org/custom/AndroidAutoReceiver">
   <interface name="org.custom.AndroidAutoReceiver1">
-    <annotation name="org.custom.AndroidAutoReceiver1.ContractSemVer" value="1.28.0"/>
+    <annotation name="org.custom.AndroidAutoReceiver1.ContractSemVer" value="1.29.0"/>
 
     <!-- Registers caller as THE session consumer. Caller must own
          consumer_name and match the active session user; only one consumer
@@ -309,7 +309,7 @@
     <!-- 1.11.0 (#221). Active consumer only. Detect settings.runtime (in
          GetExtendedCapabilities, packaged supervisor). The operator flags
          that are safe to change at run time, one row per setting: name,
-         transport (wired|wireless), type (choice|integer|match_or_integer),
+         transport (wired|wireless|both), type (choice|integer|match_or_integer),
          choices, min, max, value, default, source (default|consumer|
          not_applicable), saved (not_applicable only), takes_effect (live|
          next_session|next_projection), apply_class (live|reconnect) and,
@@ -321,7 +321,11 @@
          takes_effect names, or now through ApplySettingsNow's controlled
          restart. ResetRuntimeSetting returns one setting to the operator
          default. Audio, sockets, store paths, phone ids, ports and Wi-Fi
-         settings are never on this API. No identifiers. -->
+         settings are never on this API. No identifiers.
+         1.29.0 (#431): driving_limits (both, on|off, default off). Off tells
+         the phone that nothing is restricted while driving and leaves speed
+         out of the fixes from PushLocation; on restores Android Auto's own
+         limits. -->
     <method name="GetRuntimeSettings">
       <arg name="settings" type="aa{ss}" direction="out"/>
     </method>

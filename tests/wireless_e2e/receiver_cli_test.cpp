@@ -83,6 +83,20 @@ TEST(WirelessReceiverCli, VideoPacingIsOnByDefaultAndReportedByThePolicy) {
     EXPECT_FALSE(aa::tools::PlayoutOptions{}.video_pacing); // the wired default
 }
 
+// #431: nothing is locked while driving unless the operator or the user asks.
+TEST(WirelessReceiverCli, DrivingLimitsAreOffByDefault) {
+    const auto parse = [](auto... extra) {
+        const std::array argv{"aa-wireless-receiver", "--store-dir", "/tmp", "--phone-id", "1", extra...};
+        return wr::parse_options(static_cast<int>(argv.size()), argv.data());
+    };
+    ASSERT_TRUE(parse());
+    EXPECT_FALSE(parse()->driving_limits);
+    EXPECT_TRUE(parse("--driving-limits", "on")->driving_limits);
+    EXPECT_FALSE(parse("--driving-limits", "off")->driving_limits);
+    EXPECT_FALSE(parse("--driving-limits", "1"));
+    EXPECT_FALSE(parse("--driving-limits"));
+}
+
 // #405: H.264 at 1440p and above is dropped from the offer; an exact list
 // that empties fails at startup instead of looping with no video.
 TEST(WirelessReceiverCli, PhoneRefusedH264ProfilesAreDroppedAndAnEmptyExactListFails) {

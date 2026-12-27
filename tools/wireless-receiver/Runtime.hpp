@@ -305,6 +305,7 @@ struct Runtime final {
             session->set_location_offer([this] {
                 return media.sensors.offer_location(bus.service().location().declared());
             });
+            session->set_driving_status_offer([this] { return media.sensors.offer_driving_status(); });
             log_line_nonblocking(tools::day_night_session_start_json(media.sensors.night_mode()));
         }
         service_audio_completions_if_ready();

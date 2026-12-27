@@ -524,12 +524,12 @@
     "citations": [
      {
       "contains": "case protocol::ControlMessageId::service_discovery_request: {",
-      "lines": "772",
+      "lines": "796",
       "path": "src/app/WiredSession.cpp"
      },
      {
       "contains": "if (auto sent = announce_services(); !sent) {",
-      "lines": "779",
+      "lines": "803",
       "path": "src/app/WiredSession.cpp"
      }
     ],
@@ -578,7 +578,7 @@
      "evidence": [
       {
        "contains": "WireService* entry = wire.add_channels();",
-       "lines": "160",
+       "lines": "162",
        "path": "src/protocol/aasdk_adapter/ServiceAdapter.cpp"
       }
      ],
@@ -601,7 +601,7 @@
     "citations": [
      {
       "contains": "WireService* entry = wire.add_channels();",
-      "lines": "160",
+      "lines": "162",
       "path": "src/protocol/aasdk_adapter/ServiceAdapter.cpp"
      }
     ],
@@ -733,12 +733,12 @@
     "citations": [
      {
       "contains": "case ChannelRole::guidance_audio: wire->set_audio_type(sink::AUDIO_STREAM_GUIDANCE); break;",
-      "lines": "249",
+      "lines": "252",
       "path": "src/protocol/aasdk_adapter/MediaConfiguration.cpp"
      },
      {
       "contains": "case ChannelRole::speech_audio: wire->set_audio_type(sink::AUDIO_STREAM_TELEPHONY); break;",
-      "lines": "251",
+      "lines": "254",
       "path": "src/protocol/aasdk_adapter/MediaConfiguration.cpp"
      }
     ],
@@ -996,7 +996,7 @@
      "evidence": [
       {
        "contains": "if (auto sent = announce_services(); !sent) {",
-       "lines": "779",
+       "lines": "803",
        "path": "src/app/WiredSession.cpp"
       }
      ],
@@ -1015,7 +1015,7 @@
     "citations": [
      {
       "contains": "case protocol::ControlMessageId::service_discovery_request: {",
-      "lines": "772",
+      "lines": "796",
       "path": "src/app/WiredSession.cpp"
      }
     ],
@@ -1040,7 +1040,7 @@
      "evidence": [
       {
        "contains": "auto request = protocol::decode_channel_open_request(message.payload);",
-       "lines": "661",
+       "lines": "685",
        "path": "src/app/WiredSession.cpp"
       }
      ],
@@ -1061,12 +1061,12 @@
     "citations": [
      {
       "contains": "auto request = protocol::decode_channel_open_request(message.payload);",
-      "lines": "661",
+      "lines": "685",
       "path": "src/app/WiredSession.cpp"
      },
      {
       "contains": "request = protocol::decode_in_band_channel_open_request(message.payload);",
-      "lines": "663",
+      "lines": "687",
       "path": "src/app/WiredSession.cpp"
      }
     ],
@@ -1444,7 +1444,7 @@
     "citations": [
      {
       "contains": "wire->set_available_type(shared::MEDIA_CODEC_VIDEO_H264_BP);",
-      "lines": "216",
+      "lines": "219",
       "path": "src/protocol/aasdk_adapter/MediaConfiguration.cpp"
      }
     ],
@@ -1489,17 +1489,22 @@
      "evidence": [
       {
        "contains": "auto* data = wire.add_location_data();",
-       "lines": "72",
+       "lines": "81",
        "path": "src/protocol/aasdk_adapter/SensorAdapter.cpp"
       },
       {
        "contains": "wire.add_night_mode_data()->set_night_mode(night);",
-       "lines": "66",
+       "lines": "69",
+       "path": "src/protocol/aasdk_adapter/SensorAdapter.cpp"
+      },
+      {
+       "contains": "wire.add_driving_status_data()->set_status(sensor::DRIVE_STATUS_UNRESTRICTED);",
+       "lines": "75",
        "path": "src/protocol/aasdk_adapter/SensorAdapter.cpp"
       }
      ],
      "result": "verified",
-     "text": "The receiver emits night mode and optional location."
+     "text": "The receiver emits night mode, optional location and driving status 0 (unrestricted, #431)."
     }
    ],
    "confidence": "high",
@@ -1535,16 +1540,21 @@
     "citations": [
      {
       "contains": "auto* data = wire.add_location_data();",
-      "lines": "72",
+      "lines": "81",
       "path": "src/protocol/aasdk_adapter/SensorAdapter.cpp"
      },
      {
       "contains": "wire.add_night_mode_data()->set_night_mode(night);",
-      "lines": "66",
+      "lines": "69",
+      "path": "src/protocol/aasdk_adapter/SensorAdapter.cpp"
+     },
+     {
+      "contains": "wire.add_driving_status_data()->set_status(sensor::DRIVE_STATUS_UNRESTRICTED);",
+      "lines": "75",
       "path": "src/protocol/aasdk_adapter/SensorAdapter.cpp"
      }
     ],
-    "text": "The sensor adapter fills night_mode_data or location_data."
+    "text": "The sensor adapter fills night_mode_data, location_data or driving_status_data."
    },
    "disposition": "deferred",
    "domain": "sensors",
@@ -1552,8 +1562,8 @@
    "id": "D26-SEN-EV-ENERGY",
    "legacy": false,
    "owner": "child-4-input-nav-sensors",
-   "rationale": "Fields 23-26 exist only in OAA (mechanical). The receiver emits night mode and optional location.",
-   "receiver_impact": "None: the receiver sends night mode and optional location; EV telemetry has no source on this receiver.",
+   "rationale": "Fields 23-26 exist only in OAA (mechanical). The receiver emits night mode, optional location and driving status.",
+   "receiver_impact": "None: the receiver sends night mode, optional location and driving status 0; EV telemetry has no source on this receiver.",
    "severity": "medium",
    "status": "deferred",
    "version_gates": "AA 17.3 per OAA"
@@ -1654,7 +1664,7 @@
      "evidence": [
       {
        "contains": "protocol::encode_input_report(outgoing, static_cast<std::uint64_t>(deps_.clock.now().count));",
-       "lines": "1120",
+       "lines": "1144",
        "path": "src/app/WiredSession.cpp"
       }
      ],
@@ -1684,7 +1694,7 @@
     "citations": [
      {
       "contains": "protocol::encode_input_report(outgoing, static_cast<std::uint64_t>(deps_.clock.now().count));",
-      "lines": "1120",
+      "lines": "1144",
       "path": "src/app/WiredSession.cpp"
      },
      {

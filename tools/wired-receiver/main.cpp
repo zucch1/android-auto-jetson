@@ -577,6 +577,7 @@ const char *const kUsage =
     "                         [--require-video-consumer] [--wired-enrolment]\n"
     "                         [--screen-<field> N]... [--screen-experimental-geometry]\n"
     "                         [--test-only-live-ui-config] [--night-mode day|night]\n"
+    "                         [--driving-limits on|off]\n"
     "                         [--audio-sink pulse|pipewire|automatic]\n"
     "                         [--audio-playout-ms N] [--video-delay-ms N|match]\n"
     "                         [--video-pacing on|off]\n"
@@ -614,6 +615,9 @@ const char *const kUsage =
     "  (0 disables catch-up, default 0; else 20..200; needs --audio-playout-ms 0).\n"
     "  --night-mode day|night: the night-mode sensor value reported when the\n"
     "  phone asks (default day). With the bus, SetDayNight changes it live.\n"
+    "  --driving-limits on|off: let Android Auto lock typing and scrolling while\n"
+    "  the car moves (default off: the phone is told nothing is restricted, and\n"
+    "  shared GNSS fixes go without speed).\n"
     "  --screen-<field> N describes the panel in service discovery. Fields:\n"
     "  density (120|160|240|320|480|640), real-density, pixel-aspect-ratio-e4,\n"
     "  decoder-additional-depth, theme (0|1|2), width-margin, height-margin,\n"
@@ -640,6 +644,7 @@ int receiver_session(int argc, char **argv, ResumableControl &resumable) {
     bool experimental_geometry = false;
     bool test_live_ui_config = false;
     std::optional<bool> night_mode_option;
+    bool driving_limits = false;
     std::string port;
     std::string store_path;
     std::string video_socket = aa::ipc::production_video_socket_path().value;
@@ -671,6 +676,11 @@ int receiver_session(int argc, char **argv, ResumableControl &resumable) {
                 return 2;
             }
             night_mode_option = *mode == aa::ipc::DayNightSettings::Mode::night;
+        } else if (std::strcmp(argv[index], "--driving-limits") == 0 && index + 1 < argc) {
+            if (!aa::tools::parse_on_off(argv[++index], driving_limits)) {
+                std::fputs("invalid --driving-limits\n", stderr);
+                return 2;
+            }
         } else if (std::string_view{argv[index]}.starts_with("--screen-")) {
             const auto field = std::string_view{argv[index]}.substr(9);
             if (index + 1 >= argc || !aa::config::parse_screen_option(screen, field, argv[++index])) {
@@ -1074,6 +1084,9 @@ int receiver_session(int argc, char **argv, ResumableControl &resumable) {
     aa::ipc::LocationSource managed_location;
     auto& location = bus ? bus->service().location() : managed_location;
     session.set_location_offer([&] { return sensor_sink.offer_location(location.declared()); });
+    // Driving limits (#431): fixed for this session, before any discovery.
+    sensor_sink.set_driving_limits(driving_limits);
+    session.set_driving_status_offer([&] { return sensor_sink.offer_driving_status(); });
     std::atomic<int> managed_night{-1};
     // Runtime settings (#221, 1.11.0): the supervisor's live IDR recovery
     // strategy for this worker, applied on the session thread.

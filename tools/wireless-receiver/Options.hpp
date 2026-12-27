@@ -59,10 +59,14 @@ inline constexpr const char *usage =
     "                       needs --audio-playout-ms > 0 when N > 0)\n"
     "  --video-pacing on|off  release held video by the phone's timestamps instead of\n"
     "                       its arrival times (default on)\n"
+    "  --driving-limits on|off  let Android Auto lock typing and scrolling while the\n"
+    "                       car moves (default off: the phone is told nothing is\n"
+    "                       restricted, and shared GNSS fixes go without speed).\n"
+    "                       Applies to wired and wireless\n"
     "  --diagnostics        emit redacted diagnostic JSON to stdout\n"
     "  --diagnostic-timing  emit per-chunk, per-frame and ACK timing JSON\n"
     "  With --pairing-only, --diagnostics, --idr-recovery, --video-pacing,\n"
-    "                       --video-delay-ms and --video-max-unacked are the defaults\n"
+    "                       --video-delay-ms, --video-max-unacked and --driving-limits are the defaults\n"
     "                       the consumer's runtime settings replace (SetRuntimeSetting).\n"
     "  --duration-ms N      bounded run (1..86400000 ms; omitted: until signal)\n"
     "  --ap-channel N       AP channel; must equal ap.conf (36, 40, 44 or 48; default 36)\n"
@@ -98,6 +102,7 @@ struct Options final {
     std::uint32_t video_max_unacked{aa::tools::kWirelessVideoCreditWindow};
     std::optional<std::int64_t> video_delay_ms{}; // absent: match the audio playout
     bool video_pacing{true};
+    bool driving_limits{};
     std::int64_t duration_ms{};
     std::uint32_t ap_channel{36};
     bool exact_video_profiles{};
@@ -209,6 +214,9 @@ inline std::optional<Options> parse_options(int argc, const char *const *argv,
                 return std::nullopt;
         } else if (arg == "--video-pacing") {
             if (!aa::tools::parse_video_pacing(value, options.video_pacing))
+                return std::nullopt;
+        } else if (arg == "--driving-limits") {
+            if (!aa::tools::parse_on_off(value, options.driving_limits))
                 return std::nullopt;
         } else if (arg == "--ap-channel") {
             std::uint32_t number{};

@@ -3,6 +3,7 @@
 #include <aa/channels/SensorSink.hpp>
 
 #include <aap_protobuf/service/control/message/ServiceDiscoveryResponse.pb.h>
+#include <aap_protobuf/service/sensorsource/message/DrivingStatus.pb.h>
 #include <aap_protobuf/service/sensorsource/message/SensorBatch.pb.h>
 #include <aap_protobuf/service/sensorsource/message/SensorRequest.pb.h>
 #include <aap_protobuf/service/sensorsource/message/SensorResponse.pb.h>
@@ -74,6 +75,7 @@ TEST_F(SensorWire, NightModeRequestAnswersSuccessThenOneCurrentManualStateBatch)
 }
 
 TEST_F(SensorWire, LocationRequiresOfferAndSubscriptionAndCoalescesFreshFixes) {
+    sink.set_driving_limits(true); // the client's speed reaches the phone only then (#431)
     aa::core::Location fix{10000, -123456789, 1234567890, 1234, 0, 359999999, -120};
     EXPECT_FALSE(sink.offer_location(false));
     EXPECT_FALSE(sink.offer_location(true));
@@ -113,6 +115,74 @@ TEST_F(SensorWire, LocationRequiresOfferAndSubscriptionAndCoalescesFreshFixes) {
     sink.link_reset();
     ASSERT_TRUE(sink.poll_location(aa::core::Location{17000, 10, 20, 300}, 17000));
     EXPECT_EQ(sent.size(), 3U);
+}
+
+// #431: speed makes Android Auto pause scrolling, so it is left out by default,
+// a client's zero included, and never replaced by a zero.
+TEST_F(SensorWire, SpeedIsLeftOutOfTheFixUnlessDrivingLimitsAreOn) {
+    for (const bool limits : {false, true}) {
+        sink.link_reset();
+        sink.set_driving_limits(limits);
+        ASSERT_TRUE(sink.offer_location(true));
+        ASSERT_TRUE(submit(request(sensor::SENSOR_LOCATION)));
+        std::int64_t now = 10000;
+        for (const std::optional<std::int32_t> speed : {std::optional{15000}, std::optional{0}, std::optional<std::int32_t>{}}) {
+            sent.clear();
+            now += 1000;
+            ASSERT_TRUE(sink.poll_location(aa::core::Location{now, 1, 2, 3, speed, 90000000, 40}, now));
+            ASSERT_EQ(sent.size(), 1U);
+            sensor::SensorBatch batch;
+            ASSERT_TRUE(batch.ParseFromArray(sent[0].data() + 2, static_cast<int>(sent[0].size() - 2)));
+            ASSERT_EQ(batch.location_data_size(), 1);
+            const auto& data = batch.location_data(0);
+            EXPECT_EQ(data.has_speed_e3(), limits && speed.has_value());
+            if (limits && speed) { EXPECT_EQ(data.speed_e3(), *speed); }
+            EXPECT_EQ(data.bearing_e6(), 90000000); // the rest of the fix stays
+            EXPECT_EQ(data.altitude_e2(), 40);
+        }
+    }
+}
+
+TEST_F(SensorWire, DrivingStatusAnswersUnrestrictedOnlyOnALinkThatOfferedIt) {
+    const auto refused = [this] {
+        sent.clear();
+        ASSERT_TRUE(submit(request(sensor::SENSOR_DRIVING_STATUS_DATA)));
+        ASSERT_EQ(sent.size(), 1U);
+        expect_response(false);
+    };
+    refused(); // discovery has not listed it
+    EXPECT_TRUE(sink.offer_driving_status());
+    for (int subscription = 0; subscription < 2; ++subscription) {
+        sent.clear();
+        if (subscription == 1) sink.on_channel_close(); // the link, and so its offer, stays
+        ASSERT_TRUE(submit(request(sensor::SENSOR_DRIVING_STATUS_DATA)));
+        ASSERT_EQ(sent.size(), 2U);
+        expect_response(true);
+        sensor::SensorBatch batch;
+        ASSERT_TRUE(batch.ParseFromArray(sent[1].data() + 2, static_cast<int>(sent[1].size() - 2)));
+        ASSERT_EQ(batch.driving_status_data_size(), 1);
+        EXPECT_TRUE(batch.driving_status_data(0).has_status()); // zero goes on the wire
+        EXPECT_EQ(batch.driving_status_data(0).status(), sensor::DRIVE_STATUS_UNRESTRICTED);
+    }
+    sink.link_reset();
+    refused();
+    sink.set_driving_limits(true);
+    EXPECT_FALSE(sink.offer_driving_status());
+    refused();
+}
+
+// #431: a receiver cannot configure driving status without a touchscreen.
+TEST(SupportConfigurationDrivingStatus, NeedsATouchscreen) {
+    const auto create = [](std::optional<proto::TouchscreenSize> touchscreen) {
+        return aa::channels::SupportConfiguration::create({
+            {proto::ServiceKey{99}, proto::ChannelRole::video, proto::VideoConfiguration{{{1280, 720, 30}}}},
+            {proto::ServiceKey{104}, proto::ChannelRole::input, proto::ButtonConfiguration{{85}, touchscreen}},
+            {proto::ServiceKey{105}, proto::ChannelRole::sensors,
+             proto::SensorConfiguration{{proto::SensorKind::night_mode, proto::SensorKind::driving_status}}}});
+    };
+    EXPECT_FALSE(create(std::nullopt));
+    EXPECT_FALSE(create(proto::TouchscreenSize{800, 480}));
+    EXPECT_TRUE(create(proto::TouchscreenSize{1280, 720}));
 }
 
 TEST_F(SensorWire, EveryOtherPinnedSensorAnswersInvalidSensorWithoutBatch) {

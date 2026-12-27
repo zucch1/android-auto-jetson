@@ -24,6 +24,7 @@ SupportConfiguration::create(std::vector<protocol::ServiceDescriptor> services) 
         }
         if (const auto valid = protocol::validate_service(service); !valid) { return valid.error(); }
     }
+    if (const auto valid = protocol::validate_service_set(services); !valid) { return valid.error(); }
     return SupportConfiguration{std::move(services)};
 }
 } // namespace aa::channels

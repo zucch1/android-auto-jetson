@@ -36,7 +36,7 @@ enum class Kind : std::uint8_t { choice, integer, match_or_integer };
 
 struct RuntimeSettings::Spec final {
     std::string_view name;
-    Transport transport;
+    std::optional<Transport> transport;  // absent: both
     Kind kind;
     std::string_view choices;  // comma-separated, Kind::choice
     std::int64_t min;
@@ -45,6 +45,8 @@ struct RuntimeSettings::Spec final {
     std::string_view takes_effect;
     std::string_view worker_flag;  // wired worker argument, wired only
     std::string (*default_value)(const Defaults&);
+
+    [[nodiscard]] bool applies_to(Transport used) const noexcept { return !transport || *transport == used; }
 };
 
 namespace {
@@ -80,6 +82,8 @@ const RuntimeSettings::Spec* RuntimeSettings::table() noexcept {
          "--video-pacing", [](const Defaults& d) { return on_off(d.wired_video_pacing); }},
         {"wired.video_delay_ms", Transport::wired, Kind::match_or_integer, {}, 0, kMaxVideoDelayMs, false,
          "next_session", "--video-delay-ms", [](const Defaults& d) { return delay_text(d.wired_video_delay_ms); }},
+        {"driving_limits", std::nullopt, Kind::choice, kOnOff, 0, 0, false, "next_projection", "--driving-limits",
+         [](const Defaults& d) { return on_off(d.driving_limits); }},
     }};
     return kSpecs.data();
 }
@@ -224,7 +228,7 @@ std::vector<std::map<std::string, std::string>> RuntimeSettings::rows() const {
         const auto& spec = table()[i];
         std::map<std::string, std::string> row{
             {"name", std::string{spec.name}},
-            {"transport", spec.transport == Transport::wired ? "wired" : "wireless"},
+            {"transport", !spec.transport ? "both" : *spec.transport == Transport::wired ? "wired" : "wireless"},
             {"value", effective_locked(spec)},
             {"default", spec.default_value(defaults_)},
             {"takes_effect", std::string{spec.takes_effect}},
@@ -256,7 +260,7 @@ std::vector<std::map<std::string, std::string>> RuntimeSettings::rows() const {
             row.emplace("source", "not_applicable");
             row.emplace("saved", it->second);
         }
-        if (!spec.live && session_transport_ == spec.transport) {
+        if (!spec.live && session_transport_ && spec.applies_to(*session_transport_)) {
             const auto running = session_values_.find(std::string{spec.name});
             row.emplace("pending", running != session_values_.end() && running->second != row["value"] ? "true"
                                                                                                           : "false");
@@ -302,11 +306,24 @@ std::uint32_t RuntimeSettings::video_max_unacked() const {
     return number ? static_cast<std::uint32_t>(*number) : defaults_.wireless_video_max_unacked;
 }
 
+bool RuntimeSettings::driving_limits() const {
+    std::lock_guard lock{mutex_};
+    return effective_locked(*find("driving_limits")) == "on";
+}
+
 std::vector<std::string> RuntimeSettings::wired_worker_arguments() const {
     std::lock_guard lock{mutex_};
     std::vector<std::string> arguments;
     for (std::size_t i = 0; i < kCount; ++i) {
         const auto& spec = table()[i];
+        if (!spec.transport) {
+            // The operator's flag is on the supervisor only, so the worker gets the value in effect.
+            if (const auto value = effective_locked(spec); value != "off") {
+                arguments.emplace_back(spec.worker_flag);
+                arguments.push_back(value);
+            }
+            continue;
+        }
         if (spec.transport != Transport::wired) continue;
         const auto it = chosen_.find(std::string{spec.name});
         if (it == chosen_.end() || !applicable(spec, it->second)) continue;
@@ -325,7 +342,7 @@ std::map<std::string, std::string> RuntimeSettings::session_values_locked(Transp
     std::map<std::string, std::string> values;
     for (std::size_t i = 0; i < kCount; ++i) {
         const auto& spec = table()[i];
-        if (spec.transport == transport && !spec.live) values.emplace(std::string{spec.name}, effective_locked(spec));
+        if (spec.applies_to(transport) && !spec.live) values.emplace(std::string{spec.name}, effective_locked(spec));
     }
     return values;
 }

@@ -98,10 +98,14 @@ struct PlayoutOptions final {
     return true;
 }
 
-[[nodiscard]] inline bool parse_video_pacing(std::string_view value, bool& out) noexcept {
+[[nodiscard]] inline bool parse_on_off(std::string_view value, bool& out) noexcept {
     if (value != "on" && value != "off") { return false; }
     out = value == "on";
     return true;
+}
+
+[[nodiscard]] inline bool parse_video_pacing(std::string_view value, bool& out) noexcept {
+    return parse_on_off(value, out);
 }
 
 [[nodiscard]] inline bool validate_playout_options(const PlayoutOptions& options) noexcept {

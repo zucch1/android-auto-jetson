@@ -10079,6 +10079,8 @@ namespace {
 struct AnnouncedScreen {
     RuntimeResult run;
     std::vector<aap_protobuf::service::media::sink::message::VideoConfiguration> video;
+    std::vector<std::pair<int, int>> touchscreens{};
+    std::vector<int> sensors{};
 };
 
 AnnouncedScreen announce_with(std::vector<std::string> extra) {
@@ -10100,6 +10102,10 @@ AnnouncedScreen announce_with(std::vector<std::string> extra) {
     const auto &payload = runtime_discovery_payloads.front();
     if (!wire.ParseFromArray(payload.data() + 2, static_cast<int>(payload.size() - 2))) { return out; }
     for (const auto &channel : wire.channels()) {
+        for (const auto &touch : channel.input_source_service().touchscreen()) {
+            out.touchscreens.emplace_back(touch.width(), touch.height());
+        }
+        for (const auto &item : channel.sensor_source_service().sensors()) { out.sensors.push_back(item.sensor_type()); }
         if (channel.id() == 99) {
             for (const auto &video : channel.media_sink_service().video_configs()) { out.video.push_back(video); }
         }
@@ -10107,6 +10113,27 @@ AnnouncedScreen announce_with(std::vector<std::string> extra) {
     return out;
 }
 } // namespace
+
+// #431: nothing is locked while driving unless --driving-limits asks for it.
+TEST(WiredReceiver, ActualMainTellsThePhoneNothingIsRestrictedUnlessAskedTo) {
+    using Touch = std::vector<std::pair<int, int>>;
+    const auto standard = announce_with({});
+    ASSERT_EQ(standard.run.code, 0) << standard.run.output;
+    EXPECT_EQ(standard.touchscreens, (Touch{{1280, 720}}));
+    EXPECT_EQ(standard.sensors, (std::vector<int>{10, 13}));
+    const auto wide = announce_with({"--video-profiles", "1920x1080@60:h264", "--driving-limits", "off"});
+    ASSERT_EQ(wide.run.code, 0) << wide.run.output;
+    EXPECT_EQ(wide.touchscreens, (Touch{{1920, 1080}}));
+    EXPECT_EQ(wide.sensors, (std::vector<int>{10, 13}));
+    const auto limited = announce_with({"--driving-limits", "on"});
+    ASSERT_EQ(limited.run.code, 0) << limited.run.output;
+    EXPECT_EQ(limited.touchscreens, (Touch{{1280, 720}}));
+    EXPECT_EQ(limited.sensors, (std::vector<int>{10}));
+    testing::internal::CaptureStderr();
+    const auto invalid = announce_with({"--driving-limits", "yes"});
+    EXPECT_NE(testing::internal::GetCapturedStderr().find("invalid --driving-limits"), std::string::npos);
+    EXPECT_EQ(invalid.run.code, 2);
+}
 
 TEST(WiredReceiver, ActualMainAnnouncesNonDefaultScreenToThePhone) {
     const auto announced = announce_with({"--screen-density", "240", "--screen-real-density", "210",

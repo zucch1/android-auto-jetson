@@ -16812,9 +16812,11 @@
    "classification": "field-number-or-type-conflict",
    "covering_findings": [],
    "detail": "enum types are not a matched pair",
-   "entity_citations": [],
+   "entity_citations": [
+    "src/protocol/aasdk_adapter/MediaConfiguration.cpp"
+   ],
    "entity_kind": "message",
-   "entity_used_by_receiver": false,
+   "entity_used_by_receiver": true,
    "id": "W-03c291408b3a",
    "key": "field 3",
    "kind": "field-enum-type",
@@ -16845,7 +16847,7 @@
     "status": "resolved",
     "version_applicability": "AA 16.1, AA 16.2"
    },
-   "usage_mode": "unused",
+   "usage_mode": "entity-active-field-unused",
    "used_by_receiver": false,
    "wire_affecting": false
   },
@@ -18574,9 +18576,11 @@
    "classification": "enum-value-conflict",
    "covering_findings": [],
    "detail": "value 0 is named differently; may be a rename or a semantic conflict - not mechanically decidable",
-   "entity_citations": [],
+   "entity_citations": [
+    "src/protocol/aasdk_adapter/SensorAdapter.cpp"
+   ],
    "entity_kind": "enum",
-   "entity_used_by_receiver": false,
+   "entity_used_by_receiver": true,
    "id": "W-0aec882a29f7",
    "key": "value 0",
    "kind": "enum-value-name-conflict",
@@ -18588,8 +18592,10 @@
    "oaa_value": [
     "UNRESTRICTED"
    ],
-   "receiver_citations": [],
-   "severity": "medium",
+   "receiver_citations": [
+    "src/protocol/aasdk_adapter/SensorAdapter.cpp"
+   ],
+   "severity": "medium-high",
    "source": {
     "aasdk_file": "service/sensorsource/message/DrivingStatus.proto",
     "aasdk_line": 7,
@@ -18601,16 +18607,16 @@
     "confidence": "high",
     "disposition": "no-action",
     "evidence_tier": "mechanical",
-    "impact": "Numeric value is identical on wire; identifier naming differs on an unused enum value (value 0).",
+    "impact": "Numeric value is identical on wire; identifier naming differs on the enum value the receiver sends (value 0, unrestricted, #431).",
     "owner": "triage:phase0-closed",
     "phone_evidence_status": "not-needed",
-    "rationale": "Wire value identical and enum constant not referenced in receiver C++.",
-    "severity": "medium",
+    "rationale": "Wire value identical: SensorAdapter.cpp asserts it is 0.",
+    "severity": "medium-high",
     "status": "resolved",
     "version_applicability": "OAA unpinned version / modern AA phones"
    },
-   "usage_mode": "unused",
-   "used_by_receiver": false,
+   "usage_mode": "direct-enum-value",
+   "used_by_receiver": true,
    "wire_affecting": true
   },
   {
@@ -20655,9 +20661,11 @@
    "classification": "enum-value-difference",
    "covering_findings": [],
    "detail": "enum value 31 exists only in OAA",
-   "entity_citations": [],
+   "entity_citations": [
+    "src/protocol/aasdk_adapter/SensorAdapter.cpp"
+   ],
    "entity_kind": "enum",
-   "entity_used_by_receiver": false,
+   "entity_used_by_receiver": true,
    "id": "W-164ef35789a4",
    "key": "value 31",
    "kind": "enum-value-only-oaa",
@@ -20690,7 +20698,7 @@
     "status": "resolved",
     "version_applicability": "OAA unpinned version / modern AA phones"
    },
-   "usage_mode": "unused",
+   "usage_mode": "entity-active-value-unused",
    "used_by_receiver": false,
    "wire_affecting": true
   },
@@ -22746,9 +22754,11 @@
    "classification": "enum-value-conflict",
    "covering_findings": [],
    "detail": "value 1 is named differently; may be a rename or a semantic conflict - not mechanically decidable",
-   "entity_citations": [],
+   "entity_citations": [
+    "src/protocol/aasdk_adapter/SensorAdapter.cpp"
+   ],
    "entity_kind": "enum",
-   "entity_used_by_receiver": false,
+   "entity_used_by_receiver": true,
    "id": "W-2148b289ac9e",
    "key": "value 1",
    "kind": "enum-value-name-conflict",
@@ -22781,7 +22791,7 @@
     "status": "resolved",
     "version_applicability": "OAA unpinned version / modern AA phones"
    },
-   "usage_mode": "unused",
+   "usage_mode": "entity-active-value-unused",
    "used_by_receiver": false,
    "wire_affecting": true
   },
@@ -42564,8 +42574,10 @@
    "oaa_value": [
     "DRIVING_STATUS"
    ],
-   "receiver_citations": [],
-   "severity": "medium",
+   "receiver_citations": [
+    "src/protocol/aasdk_adapter/SensorAdapter.cpp"
+   ],
+   "severity": "medium-high",
    "source": {
     "aasdk_file": "service/sensorsource/message/SensorType.proto",
     "aasdk_line": 19,
@@ -42577,16 +42589,16 @@
     "confidence": "high",
     "disposition": "no-action",
     "evidence_tier": "mechanical",
-    "impact": "Numeric value is identical on wire; identifier naming differs on an unused enum value (value 13).",
+    "impact": "Numeric value is identical on wire; identifier naming differs on the driving status sensor type the receiver advertises (value 13, #431).",
     "owner": "triage:phase0-closed",
     "phone_evidence_status": "not-needed",
-    "rationale": "Wire value identical and enum constant not referenced in receiver C++.",
-    "severity": "medium",
+    "rationale": "Wire value identical: SensorAdapter.cpp asserts it is 13.",
+    "severity": "medium-high",
     "status": "resolved",
     "version_applicability": "AA 16.1, AA 16.2"
    },
-   "usage_mode": "entity-active-value-unused",
-   "used_by_receiver": false,
+   "usage_mode": "direct-enum-value",
+   "used_by_receiver": true,
    "wire_affecting": true
   },
   {
@@ -42759,8 +42771,10 @@
    },
    "oaa": "oaa.proto.messages.SensorEventIndication",
    "oaa_value": "driving_status",
-   "receiver_citations": [],
-   "severity": "low",
+   "receiver_citations": [
+    "src/protocol/aasdk_adapter/SensorAdapter.cpp"
+   ],
+   "severity": "low-medium",
    "source": {
     "aasdk_file": "service/sensorsource/message/SensorBatch.proto",
     "aasdk_line": 42,
@@ -42776,12 +42790,12 @@
     "owner": "triage:phase0-closed",
     "phone_evidence_status": "not-needed",
     "rationale": "Non-wire field-name-difference (field-rename) nested inside deferred finding D26-SEN-EV-ENERGY.",
-    "severity": "low",
+    "severity": "low-medium",
     "status": "resolved",
     "version_applicability": "AA 17.3 per OAA"
    },
-   "usage_mode": "entity-active-field-unused",
-   "used_by_receiver": false,
+   "usage_mode": "direct-field",
+   "used_by_receiver": true,
    "wire_affecting": false
   },
   {
@@ -48592,7 +48606,7 @@
     "status": "resolved",
     "version_applicability": "AA 16.1, AA 16.2"
    },
-   "usage_mode": "strict-tag-checked",
+   "usage_mode": "direct-field",
    "used_by_receiver": true,
    "wire_affecting": false
   },
@@ -50175,9 +50189,11 @@
    "classification": "enum-value-conflict",
    "covering_findings": [],
    "detail": "value 2 is named differently; may be a rename or a semantic conflict - not mechanically decidable",
-   "entity_citations": [],
+   "entity_citations": [
+    "src/protocol/aasdk_adapter/SensorAdapter.cpp"
+   ],
    "entity_kind": "enum",
-   "entity_used_by_receiver": false,
+   "entity_used_by_receiver": true,
    "id": "W-b16e74f51a3d",
    "key": "value 2",
    "kind": "enum-value-name-conflict",
@@ -50210,7 +50226,7 @@
     "status": "resolved",
     "version_applicability": "OAA unpinned version / modern AA phones"
    },
-   "usage_mode": "unused",
+   "usage_mode": "entity-active-value-unused",
    "used_by_receiver": false,
    "wire_affecting": true
   },
@@ -50773,9 +50789,11 @@
    "classification": "field-added-one-side",
    "covering_findings": [],
    "detail": "field 4 'is_secondary' exists only in AASDK",
-   "entity_citations": [],
+   "entity_citations": [
+    "src/protocol/aasdk_adapter/MediaConfiguration.cpp"
+   ],
    "entity_kind": "message",
-   "entity_used_by_receiver": false,
+   "entity_used_by_receiver": true,
    "id": "W-b349416d7d44",
    "key": "field 4",
    "kind": "field-only-aasdk",
@@ -50806,7 +50824,7 @@
     "status": "resolved",
     "version_applicability": "AA 16.1, AA 16.2"
    },
-   "usage_mode": "unused",
+   "usage_mode": "entity-active-field-unused",
    "used_by_receiver": false,
    "wire_affecting": true
   },
@@ -53439,9 +53457,11 @@
    "classification": "enum-value-conflict",
    "covering_findings": [],
    "detail": "value 16 is named differently; may be a rename or a semantic conflict - not mechanically decidable",
-   "entity_citations": [],
+   "entity_citations": [
+    "src/protocol/aasdk_adapter/SensorAdapter.cpp"
+   ],
    "entity_kind": "enum",
-   "entity_used_by_receiver": false,
+   "entity_used_by_receiver": true,
    "id": "W-be80685a800a",
    "key": "value 16",
    "kind": "enum-value-name-conflict",
@@ -53474,7 +53494,7 @@
     "status": "resolved",
     "version_applicability": "OAA unpinned version / modern AA phones"
    },
-   "usage_mode": "unused",
+   "usage_mode": "entity-active-value-unused",
    "used_by_receiver": false,
    "wire_affecting": true
   },
@@ -58636,9 +58656,11 @@
    "classification": "field-name-difference",
    "covering_findings": [],
    "detail": "field name differs and is not a normalised rename: same number and wire type, meaning not mechanically comparable (rename or semantic change)",
-   "entity_citations": [],
+   "entity_citations": [
+    "src/protocol/aasdk_adapter/MediaConfiguration.cpp"
+   ],
    "entity_kind": "message",
-   "entity_used_by_receiver": false,
+   "entity_used_by_receiver": true,
    "id": "W-db8c48071cdc",
    "key": "field 3",
    "kind": "field-rename",
@@ -58669,7 +58691,7 @@
     "status": "resolved",
     "version_applicability": "AA 16.1, AA 16.2"
    },
-   "usage_mode": "unused",
+   "usage_mode": "entity-active-field-unused",
    "used_by_receiver": false,
    "wire_affecting": false
   },
@@ -59498,9 +59520,11 @@
    "classification": "enum-value-conflict",
    "covering_findings": [],
    "detail": "value 8 is named differently; may be a rename or a semantic conflict - not mechanically decidable",
-   "entity_citations": [],
+   "entity_citations": [
+    "src/protocol/aasdk_adapter/SensorAdapter.cpp"
+   ],
    "entity_kind": "enum",
-   "entity_used_by_receiver": false,
+   "entity_used_by_receiver": true,
    "id": "W-df120e32b7e5",
    "key": "value 8",
    "kind": "enum-value-name-conflict",
@@ -59533,7 +59557,7 @@
     "status": "resolved",
     "version_applicability": "OAA unpinned version / modern AA phones"
    },
-   "usage_mode": "unused",
+   "usage_mode": "entity-active-value-unused",
    "used_by_receiver": false,
    "wire_affecting": true
   },
@@ -61015,9 +61039,11 @@
    "classification": "enum-value-conflict",
    "covering_findings": [],
    "detail": "value 4 is named differently; may be a rename or a semantic conflict - not mechanically decidable",
-   "entity_citations": [],
+   "entity_citations": [
+    "src/protocol/aasdk_adapter/SensorAdapter.cpp"
+   ],
    "entity_kind": "enum",
-   "entity_used_by_receiver": false,
+   "entity_used_by_receiver": true,
    "id": "W-e4d38030d858",
    "key": "value 4",
    "kind": "enum-value-name-conflict",
@@ -61050,7 +61076,7 @@
     "status": "resolved",
     "version_applicability": "OAA unpinned version / modern AA phones"
    },
-   "usage_mode": "unused",
+   "usage_mode": "entity-active-value-unused",
    "used_by_receiver": false,
    "wire_affecting": true
   },
@@ -63715,9 +63741,7 @@
    "oaa_value": [
     "LOCATION"
    ],
-   "receiver_citations": [
-    "src/protocol/aasdk_adapter/MediaConfiguration.cpp"
-   ],
+   "receiver_citations": [],
    "severity": "low",
    "source": {
     "aasdk_file": "service/sensorsource/message/SensorType.proto",
@@ -63738,8 +63762,8 @@
     "status": "resolved",
     "version_applicability": "AA 16.1, AA 16.2"
    },
-   "usage_mode": "direct-enum-value",
-   "used_by_receiver": true,
+   "usage_mode": "entity-active-value-unused",
+   "used_by_receiver": false,
    "wire_affecting": false
   },
   {
@@ -66450,12 +66474,12 @@
     "citations": [
      {
       "contains": "case protocol::ControlMessageId::service_discovery_request: {",
-      "lines": "772",
+      "lines": "796",
       "path": "src/app/WiredSession.cpp"
      },
      {
       "contains": "if (auto sent = announce_services(); !sent) {",
-      "lines": "779",
+      "lines": "803",
       "path": "src/app/WiredSession.cpp"
      }
     ],
@@ -66518,7 +66542,7 @@
      "evidence": [
       {
        "contains": "WireService* entry = wire.add_channels();",
-       "lines": "160",
+       "lines": "162",
        "path": "src/protocol/aasdk_adapter/ServiceAdapter.cpp"
       }
      ],
@@ -66541,7 +66565,7 @@
     "citations": [
      {
       "contains": "WireService* entry = wire.add_channels();",
-      "lines": "160",
+      "lines": "162",
       "path": "src/protocol/aasdk_adapter/ServiceAdapter.cpp"
      }
     ],
@@ -66700,12 +66724,12 @@
     "citations": [
      {
       "contains": "case ChannelRole::guidance_audio: wire->set_audio_type(sink::AUDIO_STREAM_GUIDANCE); break;",
-      "lines": "249",
+      "lines": "252",
       "path": "src/protocol/aasdk_adapter/MediaConfiguration.cpp"
      },
      {
       "contains": "case ChannelRole::speech_audio: wire->set_audio_type(sink::AUDIO_STREAM_TELEPHONY); break;",
-      "lines": "251",
+      "lines": "254",
       "path": "src/protocol/aasdk_adapter/MediaConfiguration.cpp"
      }
     ],
@@ -67033,7 +67057,7 @@
      "evidence": [
       {
        "contains": "if (auto sent = announce_services(); !sent) {",
-       "lines": "779",
+       "lines": "803",
        "path": "src/app/WiredSession.cpp"
       }
      ],
@@ -67052,7 +67076,7 @@
     "citations": [
      {
       "contains": "case protocol::ControlMessageId::service_discovery_request: {",
-      "lines": "772",
+      "lines": "796",
       "path": "src/app/WiredSession.cpp"
      }
     ],
@@ -67091,7 +67115,7 @@
      "evidence": [
       {
        "contains": "auto request = protocol::decode_channel_open_request(message.payload);",
-       "lines": "661",
+       "lines": "685",
        "path": "src/app/WiredSession.cpp"
       }
      ],
@@ -67112,12 +67136,12 @@
     "citations": [
      {
       "contains": "auto request = protocol::decode_channel_open_request(message.payload);",
-      "lines": "661",
+      "lines": "685",
       "path": "src/app/WiredSession.cpp"
      },
      {
       "contains": "request = protocol::decode_in_band_channel_open_request(message.payload);",
-      "lines": "663",
+      "lines": "687",
       "path": "src/app/WiredSession.cpp"
      }
     ],
@@ -67611,7 +67635,7 @@
     "citations": [
      {
       "contains": "wire->set_available_type(shared::MEDIA_CODEC_VIDEO_H264_BP);",
-      "lines": "216",
+      "lines": "219",
       "path": "src/protocol/aasdk_adapter/MediaConfiguration.cpp"
      }
     ],
@@ -67656,17 +67680,22 @@
      "evidence": [
       {
        "contains": "auto* data = wire.add_location_data();",
-       "lines": "72",
+       "lines": "81",
        "path": "src/protocol/aasdk_adapter/SensorAdapter.cpp"
       },
       {
        "contains": "wire.add_night_mode_data()->set_night_mode(night);",
-       "lines": "66",
+       "lines": "69",
+       "path": "src/protocol/aasdk_adapter/SensorAdapter.cpp"
+      },
+      {
+       "contains": "wire.add_driving_status_data()->set_status(sensor::DRIVE_STATUS_UNRESTRICTED);",
+       "lines": "75",
        "path": "src/protocol/aasdk_adapter/SensorAdapter.cpp"
       }
      ],
      "result": "verified",
-     "text": "The receiver emits night mode and optional location."
+     "text": "The receiver emits night mode, optional location and driving status 0 (unrestricted, #431)."
     }
    ],
    "confidence": "high",
@@ -67702,16 +67731,21 @@
     "citations": [
      {
       "contains": "auto* data = wire.add_location_data();",
-      "lines": "72",
+      "lines": "81",
       "path": "src/protocol/aasdk_adapter/SensorAdapter.cpp"
      },
      {
       "contains": "wire.add_night_mode_data()->set_night_mode(night);",
-      "lines": "66",
+      "lines": "69",
+      "path": "src/protocol/aasdk_adapter/SensorAdapter.cpp"
+     },
+     {
+      "contains": "wire.add_driving_status_data()->set_status(sensor::DRIVE_STATUS_UNRESTRICTED);",
+      "lines": "75",
       "path": "src/protocol/aasdk_adapter/SensorAdapter.cpp"
      }
     ],
-    "text": "The sensor adapter fills night_mode_data or location_data."
+    "text": "The sensor adapter fills night_mode_data, location_data or driving_status_data."
    },
    "disposition": "deferred",
    "domain": "sensors",
@@ -67719,8 +67753,8 @@
    "id": "D26-SEN-EV-ENERGY",
    "legacy": false,
    "owner": "child-4-input-nav-sensors",
-   "rationale": "Fields 23-26 exist only in OAA (mechanical). The receiver emits night mode and optional location.",
-   "receiver_impact": "None: the receiver sends night mode and optional location; EV telemetry has no source on this receiver.",
+   "rationale": "Fields 23-26 exist only in OAA (mechanical). The receiver emits night mode, optional location and driving status.",
+   "receiver_impact": "None: the receiver sends night mode, optional location and driving status 0; EV telemetry has no source on this receiver.",
    "severity": "medium",
    "status": "deferred",
    "version_gates": "AA 17.3 per OAA"
@@ -67821,7 +67855,7 @@
      "evidence": [
       {
        "contains": "protocol::encode_input_report(outgoing, static_cast<std::uint64_t>(deps_.clock.now().count));",
-       "lines": "1120",
+       "lines": "1144",
        "path": "src/app/WiredSession.cpp"
       }
      ],
@@ -67851,7 +67885,7 @@
     "citations": [
      {
       "contains": "protocol::encode_input_report(outgoing, static_cast<std::uint64_t>(deps_.clock.now().count));",
-      "lines": "1120",
+      "lines": "1144",
       "path": "src/app/WiredSession.cpp"
      },
      {
@@ -160290,10 +160324,10 @@
   },
   "by_severity": {
    "high": 28,
-   "low": 568,
-   "low-medium": 189,
-   "medium": 196,
-   "medium-high": 34
+   "low": 567,
+   "low-medium": 190,
+   "medium": 194,
+   "medium-high": 36
   },
   "by_status": {
    "confirmed": 10,
@@ -161434,14 +161468,14 @@
      "src/protocol/aasdk_adapter/SensorAdapter.cpp"
     ],
     "total": 176,
-    "used_by_receiver": 28,
+    "used_by_receiver": 30,
     "version_gates": [
      "AA 16.1",
      "AA 16.2",
      "AA 17.3"
     ],
     "wire_affecting": 60,
-    "wire_and_used": 11,
+    "wire_and_used": 13,
     "wire_msg_ids": [
      "0x8001",
      "0x8002",
@@ -162003,9 +162037,9 @@
   "total_differences": 1015,
   "triaged": 1015,
   "untriaged": 0,
-  "used_by_receiver": 205,
+  "used_by_receiver": 207,
   "wire_affecting": 238,
-  "wire_and_used": 62,
+  "wire_and_used": 64,
   "wireless_modes": {
    "aasdk_bootstrap_message_count": 7,
    "aasdk_security_mode_values": [

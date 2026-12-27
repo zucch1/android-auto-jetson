@@ -63,11 +63,11 @@ Every difference across all classes (including `non-wire`) is individually triag
 
 - **Total differences**: **1015** (triaged: **1015**, untriaged: **0**)
 - **Wire-affecting**: **238** (`class == wire-affecting`)
-- **Used by receiver**: **205** (direct field/enum usage, strict-policy unknown-tag/enum rejection, or active entity)
-- **Wire-affecting AND used by receiver**: **62**
+- **Used by receiver**: **207** (direct field/enum usage, strict-policy unknown-tag/enum rejection, or active entity)
+- **Wire-affecting AND used by receiver**: **64**
 - **Dispositions**: `follow-up-issue-needed` 203, `needs-phone-evidence` 56, `no-action` 756
 - **Statuses**: `resolved` 756, `confirmed` 10, `deferred` 193, `proposed` 56
-- **Severities**: `high` 28, `medium-high` 34, `medium` 196, `low-medium` 189, `low` 568
+- **Severities**: `high` 28, `medium-high` 36, `medium` 194, `low-medium` 190, `low` 567
 - **Owners**: `child-1-control-sdp` 23, `child-2-av-media-focus` 31, `child-3-display-ui-theming` 26, `child-4-input-nav-sensors` 69, `child-5-wireless-bt-radio` 110, `triage:phase0-closed` 756
 
 > **Severity derivation rule**: Derived deterministically from wire_affecting x used_by_receiver x classification: (1) wire_affecting=True & used_by_receiver=True -> 'high' for field-number-or-type-conflict / field-added-one-side / enum-value-difference, 'medium-high' for enum-value-conflict or others; (2) wire_affecting=True & used_by_receiver=False -> 'medium'; (3) wire_affecting=False & used_by_receiver=True -> 'medium' for field-number-or-type-conflict / optionality-difference / undecided-match, 'low-medium' for field-name-difference / message-missing-one-side / enum-missing-one-side, 'low' for naming-only / metadata-or-syntax; (4) wire_affecting=False & used_by_receiver=False -> 'low-medium' for field-number-or-type-conflict / optionality-difference / undecided-match, 'low' otherwise.
@@ -75,14 +75,14 @@ Every difference across all classes (including `non-wire`) is individually triag
 | Derived classification | Count | Wire-affecting | Used by receiver | Wire & used |
 |---|---:|---:|---:|---:|
 | `enum-missing-one-side` | 65 | 0 | 1 | 0 |
-| `enum-value-conflict` | 112 | 112 | 34 | 34 |
+| `enum-value-conflict` | 112 | 112 | 36 | 36 |
 | `enum-value-difference` | 80 | 80 | 11 | 11 |
 | `field-added-one-side` | 34 | 34 | 12 | 12 |
-| `field-name-difference` | 170 | 0 | 73 | 0 |
+| `field-name-difference` | 170 | 0 | 74 | 0 |
 | `field-number-or-type-conflict` | 36 | 12 | 12 | 5 |
 | `message-missing-one-side` | 184 | 0 | 5 | 0 |
 | `metadata-or-syntax` | 18 | 0 | 1 | 0 |
-| `naming-only` | 210 | 0 | 43 | 0 |
+| `naming-only` | 210 | 0 | 42 | 0 |
 | `optionality-difference` | 87 | 0 | 13 | 0 |
 | `undecided-match` | 19 | 0 | 0 | 0 |
 
@@ -119,7 +119,7 @@ Derived mechanically from `.proto` paths/packages, receiver C++ sources (`src/pr
 | `av-mic` | 9 | 0 | 6 | 1 | 0 | 2 | 0 | 0 | 0 | 0 | 0 | 0 | 1 | 9 | 1 | 7 | 0 | 2 | 0 |
 | `av-shared` | 48 | 5 | 7 | 4 | 1 | 1 | 12 | 13 | 4 | 1 | 0 | 0 | 29 | 28 | 17 | 21 | 14 | 13 | 0 |
 | `input` | 36 | 4 | 17 | 2 | 1 | 0 | 1 | 7 | 0 | 3 | 0 | 1 | 10 | 14 | 4 | 32 | 0 | 4 | 0 |
-| `sensor` | 176 | 61 | 42 | 5 | 1 | 1 | 13 | 41 | 11 | 1 | 0 | 0 | 60 | 28 | 11 | 163 | 13 | 0 | 1 |
+| `sensor` | 176 | 61 | 42 | 5 | 1 | 1 | 13 | 41 | 11 | 1 | 0 | 0 | 60 | 30 | 13 | 163 | 13 | 0 | 1 |
 | `bluetooth` | 17 | 6 | 1 | 2 | 0 | 2 | 3 | 2 | 0 | 0 | 1 | 0 | 7 | 1 | 0 | 10 | 4 | 3 | 0 |
 | `wifi-projection` | 31 | 9 | 5 | 1 | 1 | 0 | 3 | 3 | 6 | 3 | 0 | 0 | 7 | 18 | 4 | 23 | 0 | 8 | 3 |
 | `wireless-bootstrap` | 41 | 0 | 7 | 3 | 7 | 10 | 0 | 0 | 5 | 5 | 1 | 3 | 3 | 16 | 0 | 29 | 3 | 9 | 1 |
@@ -163,7 +163,7 @@ Channel-level metadata below is aggregated strictly from per-entity `annotations
 
 ## Wire-affecting differences used by receiver
 
-All **62** differences where `wire_affecting == true` AND `used_by_receiver == true` (including strict `kStrictExtensionPolicy` unknown-tag/enum rejections and compile-time/runtime usages):
+All **64** differences where `wire_affecting == true` AND `used_by_receiver == true` (including strict `kStrictExtensionPolicy` unknown-tag/enum rejections and compile-time/runtime usages):
 
 | ID | Channel | Severity | Classification | Usage mode | AASDK ↔ OAA | Key | Receiver citations | Disposition | Status | Owner | Phone evidence |
 |---|---|---|---|---|---|---|---|---|---|---|---|
@@ -214,10 +214,12 @@ All **62** differences where `wire_affecting == true` AND `used_by_receiver == t
 | `W-66719d6b1369` | `input` | `medium-high` | `enum-value-conflict` | `direct-enum-value` | `service.inputsource.message.PointerAction` ↔ `enums.TouchAction.Enum` | `value 0` | `InputAdapter.cpp` | `no-action` | `resolved` | `triage:phase0-closed` | not-needed |
 | `W-a107c8a10578` | `input` | `medium-high` | `enum-value-conflict` | `direct-enum-value` | `service.inputsource.InputMessageId` ↔ `ids.InputChannelMessage.Enum` | `value 32769` | `InputAdapter.cpp` | `no-action` | `resolved` | `triage:phase0-closed` | not-needed |
 | `W-0a5349bafbf0` | `sensor` | `medium-high` | `enum-value-conflict` | `direct-enum-value` | `service.sensorsource.message.SensorType` ↔ `enums.SensorType.Enum` | `value 10` | `MediaConfiguration.cpp`, `SensorAdapter.cpp` | `no-action` | `resolved` | `triage:phase0-closed` | not-needed |
+| `W-0aec882a29f7` | `sensor` | `medium-high` | `enum-value-conflict` | `direct-enum-value` | `service.sensorsource.message.DrivingStatus` ↔ `enums.DrivingStatus.Enum` | `value 0` | `SensorAdapter.cpp` | `no-action` | `resolved` | `triage:phase0-closed` | not-needed |
 | `W-21e62fff0e23` | `sensor` | `high` | `enum-value-difference` | `strict-unknown-enum-reject` | `service.sensorsource.message.SensorType` ↔ `enums.SensorType.Enum` | `value 26` | `MediaConfiguration.cpp` | `follow-up-issue-needed` | `deferred` | `child-4-input-nav-sensors` | unknown, needs phone evidence |
 | `W-39ad20f8b563` | `sensor` | `high` | `field-number-or-type-conflict` | `direct-field` | `service.sensorsource.SensorSourceService` ↔ `data.SensorChannel` | `field 1` | `MediaConfiguration.cpp` | `no-action` | `resolved` | `triage:phase0-closed` | not-needed |
 | `W-5e727f2a959f` | `sensor` | `high` | `enum-value-difference` | `strict-unknown-enum-reject` | `service.sensorsource.message.SensorType` ↔ `enums.SensorType.Enum` | `value 0` | `MediaConfiguration.cpp` | `no-action` | `resolved` | `triage:phase0-closed` | unknown, needs phone evidence |
 | `W-76f346284968` | `sensor` | `high` | `enum-value-difference` | `strict-unknown-enum-reject` | `service.sensorsource.message.SensorType` ↔ `enums.SensorType.Enum` | `value 23` | `MediaConfiguration.cpp` | `follow-up-issue-needed` | `deferred` | `child-4-input-nav-sensors` | unknown, needs phone evidence |
+| `W-90a2a031de07` | `sensor` | `medium-high` | `enum-value-conflict` | `direct-enum-value` | `service.sensorsource.message.SensorType` ↔ `enums.SensorType.Enum` | `value 13` | `SensorAdapter.cpp` | `no-action` | `resolved` | `triage:phase0-closed` | not-needed |
 | `W-b79aafe4111f` | `sensor` | `medium-high` | `enum-value-conflict` | `direct-enum-value` | `service.sensorsource.SensorMessageId` ↔ `ids.SensorChannelMessage.Enum` | `value 32769` | `SensorAdapter.cpp` | `no-action` | `resolved` | `triage:phase0-closed` | not-needed |
 | `W-c0165d44a661` | `sensor` | `high` | `enum-value-difference` | `strict-unknown-enum-reject` | `service.sensorsource.message.SensorType` ↔ `enums.SensorType.Enum` | `value 24` | `MediaConfiguration.cpp` | `follow-up-issue-needed` | `deferred` | `child-4-input-nav-sensors` | unknown, needs phone evidence |
 | `W-c3eb9425ba89` | `sensor` | `medium-high` | `enum-value-conflict` | `direct-enum-value` | `service.sensorsource.SensorMessageId` ↔ `ids.SensorChannelMessage.Enum` | `value 32770` | `SensorAdapter.cpp` | `no-action` | `resolved` | `triage:phase0-closed` | not-needed |

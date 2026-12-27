@@ -75,7 +75,7 @@ TEST(RuntimeSettings, ListsEveryTypedSettingWithItsDefaultAndTiming) {
     EXPECT_EQ(names, (std::vector<std::string>{"wireless.diagnostics", "wireless.idr_recovery",
                                                "wireless.video_pacing", "wireless.video_delay_ms",
                                                "wireless.video_max_unacked", "wired.idr_recovery",
-                                               "wired.video_pacing", "wired.video_delay_ms"}));
+                                               "wired.video_pacing", "wired.video_delay_ms", "driving_limits"}));
     EXPECT_EQ(row(settings, "wireless.diagnostics"),
               (Row{{"name", "wireless.diagnostics"}, {"transport", "wireless"}, {"type", "choice"},
                    {"choices", "on,off"}, {"value", "off"}, {"default", "off"}, {"source", "default"},
@@ -83,6 +83,10 @@ TEST(RuntimeSettings, ListsEveryTypedSettingWithItsDefaultAndTiming) {
     EXPECT_EQ(row(settings, "wireless.video_max_unacked"),
               (Row{{"name", "wireless.video_max_unacked"}, {"transport", "wireless"}, {"type", "integer"},
                    {"min", "1"}, {"max", "8"}, {"value", "4"}, {"default", "4"}, {"source", "default"},
+                   {"takes_effect", "next_projection"}, {"apply_class", "reconnect"}}));
+    EXPECT_EQ(row(settings, "driving_limits"),
+              (Row{{"name", "driving_limits"}, {"transport", "both"}, {"type", "choice"},
+                   {"choices", "on,off"}, {"value", "off"}, {"default", "off"}, {"source", "default"},
                    {"takes_effect", "next_projection"}, {"apply_class", "reconnect"}}));
     const auto delay = row(settings, "wired.video_delay_ms");
     EXPECT_EQ(delay.at("type"), "match_or_integer");
@@ -206,6 +210,35 @@ TEST(RuntimeSettings, WiredWorkerGetsOnlyTheConsumersWiredChoices) {
                                         "match"}));
     EXPECT_EQ(settings.idr_recovery(Transport::wired), IdrRecoveryStrategy::transition);
     EXPECT_TRUE(settings.video_pacing(Transport::wired));
+}
+
+// #431: one setting for both transports.
+TEST(RuntimeSettings, DrivingLimitsCoverBothTransports) {
+    RuntimeSettings settings{{}};
+    EXPECT_FALSE(settings.driving_limits());
+    for (const auto transport : {Transport::wired, Transport::wireless}) {
+        ASSERT_TRUE(settings.reset("driving_limits"));
+        settings.begin_session(transport);
+        EXPECT_EQ(row(settings, "driving_limits").at("pending"), "false");
+        ASSERT_TRUE(settings.set("driving_limits", "on"));
+        EXPECT_TRUE(settings.driving_limits());
+        EXPECT_TRUE(settings.restart_pending());
+        EXPECT_EQ(row(settings, "driving_limits").at("pending"), "true");
+        settings.begin_session(transport);
+        EXPECT_FALSE(settings.restart_pending());
+    }
+    EXPECT_EQ(settings.wired_worker_arguments(), (std::vector<std::string>{"--driving-limits", "on"}));
+    EXPECT_FALSE(settings.set("driving_limits", "yes"));
+
+    // The operator's flag reaches the wired worker, and the user can still turn it off.
+    RuntimeSettings::Defaults defaults;
+    defaults.driving_limits = true;
+    RuntimeSettings operated{defaults};
+    EXPECT_TRUE(operated.driving_limits());
+    EXPECT_EQ(operated.wired_worker_arguments(), (std::vector<std::string>{"--driving-limits", "on"}));
+    ASSERT_TRUE(operated.set("driving_limits", "off"));
+    EXPECT_FALSE(operated.driving_limits());
+    EXPECT_TRUE(operated.wired_worker_arguments().empty());
 }
 
 TEST(RuntimeSettings, RestartPendingTracksNonLiveSettingsOfTheRunningTransport) {
@@ -359,7 +392,7 @@ TEST(RuntimeSettings, OnlyTheActiveConsumerMaySetResetOrRead) {
     EXPECT_TRUE(fixture.runtime.diagnostics());
     const auto rows = fixture.service.runtime_settings(consumer);
     ASSERT_TRUE(rows);
-    EXPECT_EQ(rows.value().size(), 8U);
+    EXPECT_EQ(rows.value().size(), 9U);
     EXPECT_EQ(rows.value().front().at("value"), "on");
     const auto bad = fixture.service.set_runtime_setting(consumer, "wireless.video_max_unacked", "64");
     ASSERT_FALSE(bad);
