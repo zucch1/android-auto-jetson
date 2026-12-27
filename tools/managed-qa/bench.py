@@ -370,14 +370,15 @@ class Bench:
         """Phone sound goes to a null sink of this run, not to the speakers."""
         sink = f"aa_managed_qa_{os.getpid()}"
         # pw-cli comes with PipeWire; pactl is a separate package that a Jetson may lack.
+        # Undone by name: a node id can belong to something else after PipeWire was restarted.
+        self.undo.add(("pw-cli", "destroy", sink))
         made = command("pw-cli", "create-node", "adapter",
                        "{ factory.name=support.null-audio-sink media.class=Audio/Sink object.linger=true "
                        f"node.name={sink} audio.position=[FL FR] priority.session=0 priority.driver=0 }}")
         try:
-            node = wait_for(lambda: pipewire_node(sink), 5, "the private sound sink")
+            wait_for(lambda: pipewire_node(sink), 5, "the private sound sink")
         except Blocked as missing:
             raise Blocked(f"{missing}: pw-cli create-node failed {made.stderr.strip()}".strip()) from None
-        self.undo.add(("pw-cli", "destroy", node))
         self.env["PULSE_SINK"] = sink
 
     def prepare_radio(self):

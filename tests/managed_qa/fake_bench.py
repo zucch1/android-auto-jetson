@@ -416,7 +416,7 @@ def tool(words):
         return int(not helpers())
     if line.startswith("pw-cli create-node"):
         (HOME / "sink").write_text(line.split("node.name=")[1].split()[0])
-    elif line == "pw-cli destroy 42":
+    elif line.startswith("pw-cli destroy aa_managed_qa_"):
         (HOME / "sink").unlink(missing_ok=True)
     elif NAME == "pw-dump":
         sink = {"id": 42, "type": "PipeWire:Interface:Node",
