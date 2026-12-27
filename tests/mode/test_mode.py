@@ -511,6 +511,20 @@ class Proofs(Installation):
         record.rename(record.with_name("elsewhere"))
         record.symlink_to("elsewhere")
 
+    def test_the_records_are_opened_with_the_rights_of_their_user(self):
+        user, rights, opened = pwd.getpwuid(os.getuid()), [0, 0], []
+        real = os.open
+        def watched(path, *args, **more):
+            if "last-run-" in str(path):
+                opened.append(tuple(rights))
+            return real(path, *args, **more)
+        with patch.multiple(os, open=watched, geteuid=lambda: rights[0], getegid=lambda: rights[1],
+                                 seteuid=lambda one: rights.__setitem__(0, one),
+                                 setegid=lambda one: rights.__setitem__(1, one)):
+            retire.last_runs()
+        self.assertEqual(set(opened), {(user.pw_uid, user.pw_gid)})
+        self.assertEqual(rights, [0, 0])
+
     def receiver_proof(self):
         with self.switching():
             status, out, err = self.run_program("retire-receiver", NONCE, "standalone")

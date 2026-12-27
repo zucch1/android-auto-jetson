@@ -1870,7 +1870,10 @@ core::Result<void> AudioRouter::submit(const protocol::MessageView& message,
                 while (!queue.empty() && queue.back().awaiting) {
                     refused += queue.back().content_frames;
                     queue.pop_back();
+                    ++impl_->report.stats.chunks_undecoded;
                 }
+                // This packet is the caller's to count, as after any refusal.
+                --impl_->report.stats.chunks_undecoded;
                 impl_->unhold_sources(index, refused);
                 return decoded.error();
             }

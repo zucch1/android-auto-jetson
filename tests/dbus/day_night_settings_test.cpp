@@ -16,6 +16,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <iterator>
 #include <map>
 #include <string>
@@ -488,6 +489,18 @@ TEST(RunRecord, AStalledDiskHoldsNeitherTheStartNorTheEnd) {
         ASSERT_LT(std::chrono::steady_clock::now(), until);
         std::this_thread::sleep_for(std::chrono::milliseconds{5});
     }
+}
+
+TEST(RunRecord, AStalledReadIsLeftBehind) {
+    std::promise<void> disk;
+    const auto from = std::chrono::steady_clock::now();
+    EXPECT_FALSE(aa::tools::read_within<int>(std::chrono::milliseconds{50}, [held = disk.get_future().share()] {
+        held.wait();
+        return 1;
+    }));
+    EXPECT_LT(std::chrono::steady_clock::now() - from, std::chrono::seconds{2});
+    disk.set_value();
+    EXPECT_EQ(aa::tools::read_within<int>(kAnyDisk, [] { return 2; }), 2);
 }
 
 TEST(RunRecord, AFullDiskLeavesAnOldRecordThatTheMarkerDisowns) {

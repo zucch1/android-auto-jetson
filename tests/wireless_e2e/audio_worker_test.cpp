@@ -1126,6 +1126,57 @@ TEST(WirelessAudioWorker, CatchUpLifetimeTotalsSurviveRealSinkReopen) {
     }
 }
 
+// The run record's counts when no new sink opens: the failed route counts once.
+TEST(WirelessAudioWorker, FailedReopenCountsItsRouteOnce) {
+    auto gate = std::make_shared<SinkGate>();
+    gate->fail_write_index = 1;
+    std::atomic<unsigned> opens{0};
+    audio::AudioRenderWorker audio{
+        wireless_drift_rules_config(), {},
+        [&](const audio::RouterConfig& config) -> aa::core::Result<audio::AudioRouter> {
+            if (++opens > 1) return aa::Error{aa::ErrorCode::audio_sink_unavailable};
+            return fake_router(gate)(config);
+        }};
+    ASSERT_TRUE(audio.ready());
+    const auto role = proto::ChannelRole::media_audio;
+    ASSERT_TRUE(audio.submit({{role, 1, audio::AudioRenderWorker::monotonic_now()}, pcm_50ms()}, {role, 0, 1, 7}));
+    const auto until = std::chrono::steady_clock::now() + std::chrono::seconds{3};
+    while (!audio.failure() && std::chrono::steady_clock::now() < until) {
+        std::this_thread::sleep_for(std::chrono::milliseconds{2});
+    }
+    ASSERT_TRUE(audio.failure());
+    (void)audio.finish();
+    const auto account = audio.final_account();
+    ASSERT_TRUE(account);
+    EXPECT_EQ(account->stats.frames_decoded, 2400U);
+    EXPECT_EQ(account->stats.frames_discarded, 2400U);
+    EXPECT_FALSE(account->tail_known);
+}
+
+// A packet the router refuses never plays, nor do those that waited for it.
+TEST(WirelessAudioWorker, RefusedPacketsCountAsUndecoded) {
+    auto gate = std::make_shared<SinkGate>();
+    audio::AudioRenderWorker audio{
+        wr::audio_config(audio::SinkBackend::pulse, {}, audio::kWirelessPlayoutDepth), {}, fake_router(gate)};
+    ASSERT_TRUE(audio.ready());
+    const auto role = proto::ChannelRole::system_audio;
+    const std::vector<std::byte> too_short(2, std::byte{0x11}); // waits for more input
+    const std::vector<std::byte> broken(641, std::byte{0x11});  // ends inside a sample
+    const auto at = audio::AudioRenderWorker::monotonic_now();
+    ASSERT_TRUE(audio.submit({{role, 1, at}, too_short}, {role, 0, 1, 7}));
+    ASSERT_TRUE(audio.submit({{role, 2, at}, broken}, {role, 0, 2, 7}));
+    const auto until = std::chrono::steady_clock::now() + std::chrono::seconds{3};
+    while (!audio.failure() && std::chrono::steady_clock::now() < until) {
+        std::this_thread::sleep_for(std::chrono::milliseconds{2});
+    }
+    ASSERT_TRUE(audio.failure());
+    (void)audio.finish();
+    const auto account = audio.final_account();
+    ASSERT_TRUE(account);
+    EXPECT_EQ(account->stats.frames_decoded, 0U);
+    EXPECT_EQ(account->stats.chunks_undecoded, 2U);
+}
+
 // #520: replacing a failed sink is slow. The session thread's submit() does not
 // wait for it, the ACK is held until it is done, and the new sink plays the audio.
 TEST(WirelessAudioWorker, SlowSinkReopenDoesNotBlockSubmit) {

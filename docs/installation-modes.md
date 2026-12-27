@@ -181,6 +181,11 @@ same on stderr beside its fixed line:
 **Refused.** No record at all, one that cannot be read, totals that do not add up,
 or a record of an older run.
 
+**Whom it can be trusted from.** The receiver runs as the session user, so any
+program of that user can change or delete these files. That is the same boundary as
+`video.sock` and `input.sock` ([resource-handoff.md](resource-handoff.md) §2.4). The
+record catches accidents, not that user. The check reads it with that user's rights.
+
 **A slow or full disk** never holds up a projection. The start waits for the disk
 at most 0.25 s and then goes on, and the write finishes behind it. A run also puts
 its number in `$XDG_RUNTIME_DIR/aa-last-run-*`, which is memory. When the disk

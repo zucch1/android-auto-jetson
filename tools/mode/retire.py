@@ -201,15 +201,29 @@ def streams_closed():
                 "an Android Auto program is still connected to the sound server")
 
 
-def written(path, uid):
-    """A small file of the session user, or None. Root reads it, so it must be exactly that."""
+@contextmanager
+def acting_as(user):
+    """With the file rights of this user, who controls every folder on the way to these files."""
+    before = os.geteuid(), os.getegid()
     try:
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        os.setegid(user.pw_gid)
+        os.seteuid(user.pw_uid)
+        yield
+    finally:
+        os.seteuid(before[0])
+        os.setegid(before[1])
+
+
+def written(path, user):
+    """A small file of the session user, or None."""
+    try:
+        with acting_as(user):
+            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     except FileNotFoundError:
         return None
     with open(fd, "rb") as file:
         info = os.fstat(fd)
-        require(stat.S_ISREG(info.st_mode) and info.st_uid == uid and info.st_size <= 4096,
+        require(stat.S_ISREG(info.st_mode) and info.st_uid == user.pw_uid and info.st_size <= 4096,
                 "a record of the receiver is not a small file of the session user")
         return file.read(4096).decode("ascii")
 
@@ -219,9 +233,9 @@ def last_runs():
     user = session_user()
     runs = {}
     for kind in ("wireless", "wired"):
-        record = written(ROOT / user.pw_dir.lstrip("/") / STATE / f"last-run-{kind}", user.pw_uid)
+        record = written(ROOT / user.pw_dir.lstrip("/") / STATE / f"last-run-{kind}", user)
         # In memory, so it is there even when the disk took nothing. It ends with the boot or the login.
-        started = written(ROOT / f"run/user/{user.pw_uid}/aa-last-run-{kind}", user.pw_uid)
+        started = written(ROOT / f"run/user/{user.pw_uid}/aa-last-run-{kind}", user)
         if record is None and started is None:
             continue  # this program never ran
         require(record is not None, f"the {kind} receiver's last run could not write its record")

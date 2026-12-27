@@ -6,8 +6,8 @@
 // first sound output or socket, `closed` with the totals after the last one.
 //
 // The disk can stall for seconds or be full (#90), and projection starts all
-// the same: the writes happen on StateFileWriter's thread, and open() waits for
-// the disk at most kOpenWait. A second file in the runtime directory, which is
+// the same: the disk is read and written on other threads, and open() waits for
+// it at most kOpenWait. A second file in the runtime directory, which is
 // memory, names the run that started last, so an older record left by a disk
 // that took no write is never mistaken for this run's.
 
@@ -15,12 +15,15 @@
 #include <aa/ipc/StateFile.hpp>
 #include <aa/trust/Store.hpp>
 
+#include <algorithm>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <functional>
+#include <future>
 #include <map>
 #include <memory>
 #include <optional>
@@ -69,6 +72,17 @@ struct RunTotals final {
     return std::filesystem::path{runtime} / ("aa-last-run-" + std::string{kind});
 }
 
+// What `read` returns within `wait`. nullopt: the disk is stalled, and the read
+// is left behind on its own thread.
+template <class Value>
+[[nodiscard]] std::optional<Value> read_within(std::chrono::milliseconds wait, std::function<Value()> read) {
+    auto promise = std::make_shared<std::promise<Value>>();
+    auto value = promise->get_future();
+    std::thread{[promise, read = std::move(read)] { promise->set_value(read()); }}.detach();
+    if (value.wait_for(wait) != std::future_status::ready) return std::nullopt;
+    return value.get();
+}
+
 class RunRecord final {
   public:
     static constexpr std::chrono::milliseconds kOpenWait{250};
@@ -98,6 +112,7 @@ class RunRecord final {
     }
 
     void open() {
+        const auto until = std::chrono::steady_clock::now() + kOpenWait; // reading and writing together
         if (run_.empty()) {
             std::ifstream{"/proc/sys/kernel/random/boot_id"} >> boot_;
             lost_ = lost_before();
@@ -110,7 +125,9 @@ class RunRecord final {
         std::snprintf(run, sizeof run, "%08x%08x", static_cast<unsigned>(device()), static_cast<unsigned>(device()));
         run_ = run;
         if (!marker_.empty()) std::ofstream{marker_, std::ios::trunc} << run_ << '\n';
-        writer_->set_patience(kOpenWait);
+        writer_->set_patience(std::max(std::chrono::milliseconds{0},
+                                       std::chrono::duration_cast<std::chrono::milliseconds>(
+                                           until - std::chrono::steady_clock::now())));
         if (const auto saved = writer_->save(head("open")); !saved) {
             std::fprintf(stderr, "run record: not written (%s)\n", std::string{to_string(saved.error().code())}.c_str());
         }
@@ -140,8 +157,10 @@ class RunRecord final {
     [[nodiscard]] std::uint64_t lost_before() const {
         std::string marked;
         if (!marker_.empty()) std::ifstream{marker_} >> marked;
-        const auto stored = ipc::read_state_file(writer_->file(), 4096);
-        if (!stored) return 1;
+        const auto read = read_within<core::Result<std::optional<std::string>>>(
+            kOpenWait, [file = writer_->file()] { return ipc::read_state_file(file, 4096); });
+        if (!read || !*read) return 1; // nobody knows, so at least one
+        const auto& stored = *read;
         std::map<std::string, std::string> last;
         if (stored.value()) {
             std::istringstream lines{*stored.value()};
