@@ -3,6 +3,8 @@
 Description=Android Auto reference privileged system helper
 Requires=dbus.service
 After=dbus.service
+# At shutdown the helper must close its Bluetooth profile before bluetoothd stops (#544).
+After=bluetooth.service
 
 [Service]
 Type=simple

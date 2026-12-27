@@ -134,6 +134,11 @@ if(NOT CMAKE_CROSSCOMPILING)
         "${CMAKE_SOURCE_DIR}/tests/helper/managed_bluetooth_runtime.py" "${CMAKE_BINARY_DIR}")
     set_tests_properties(system_helper_managed_bluetooth_runtime PROPERTIES
         TIMEOUT 120 RESOURCE_LOCK aa_wireless_composed LABELS "system_helper;wireless_e2e")
+    foreach(mode standalone managed)
+        add_test(NAME system_helper_stop_${mode} COMMAND "${Python3_EXECUTABLE}" -B
+            "${CMAKE_SOURCE_DIR}/tests/helper/helper_stop.py" "${CMAKE_BINARY_DIR}" ${mode})
+        set_tests_properties(system_helper_stop_${mode} PROPERTIES TIMEOUT 60)
+    endforeach()
     add_test(NAME system_helper_enrolment_retirement COMMAND "${Python3_EXECUTABLE}" -B
         "${CMAKE_SOURCE_DIR}/tests/helper/enrolment_retirement.py" "${CMAKE_BINARY_DIR}")
     set_tests_properties(system_helper_enrolment_retirement PROPERTIES TIMEOUT 300)

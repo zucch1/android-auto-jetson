@@ -342,8 +342,11 @@ user prompt. The transaction:
   active session connection and is refusing (and does not wait for held refused sockets); an older `1.9.0` helper
   (`1`, `clean`) is never mistaken for that, and after a helper restart the first check reports `unproven`
   (`helper_unavailable`) before a later check accepts the returning helper's `refusing` baseline.
-  **Remaining gaps:** stopping, crashing, or bus-error exit of `aa-system-helper`, stopping or restarting `bluetoothd`,
-  and removal of the Bluetooth adapter all still close the listening socket and retain the kernel 6.8 `rfcomm` exposure.
+  Stopping the helper unregisters the profile, but only while no phone can be connecting: when no Bluetooth device is
+  linked, or when every linked one has a connection held silently as above. It waits at most 6 s for that, while the
+  hotspot retires in parallel (#544, [Stopping the helper](system-helper.md#stopping-the-helper)).
+  **Remaining gaps:** a crash of `aa-system-helper`, a stop that reaches those 6 s, stopping or restarting `bluetoothd`,
+  and removal of the Bluetooth adapter still close the listening socket and retain the kernel 6.8 `rfcomm` exposure.
 
 ### 4.3 Audio
 

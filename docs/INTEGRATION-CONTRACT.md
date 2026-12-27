@@ -477,10 +477,14 @@ unchanged.
   same helper incarnation fenced to the retirement; an older `1.9.0` helper
   (`1`, `clean`) is never mistaken for release proof, and after a helper
   restart the first check reports `unproven` (`helper_unavailable`) before a
-  later check accepts the returning helper's `refusing` baseline. Remaining
-  kernel 6.8 `rfcomm` gaps: stopping, crashing, or bus-error exit of
-  `aa-system-helper`, stopping or restarting `bluetoothd`, and removal of the
-  Bluetooth adapter all still close the listening socket.
+  later check accepts the returning helper's `refusing` baseline. Stopping
+  `aa-system-helper` can take up to about 6 s longer while a Bluetooth device
+  is linked: it unregisters the profile only when no phone can be connecting
+  (#544, `docs/system-helper.md`). Its bus name is gone and the hotspot retires
+  during that time, so allow the unit's full `TimeoutStopSec=10` for a stop or
+  restart. Remaining kernel 6.8 `rfcomm` gaps: a crash of `aa-system-helper`, a
+  stop that reaches that limit, stopping or restarting `bluetoothd`, and removal
+  of the Bluetooth adapter still close the listening socket.
 - **Letting the phone in:** BlueZ asks infotainment's default agent before it
   accepts the phone's connection to the AA service. That agent must answer
   `AuthorizeService` for UUID `4de17a00-52cb-11e6-bdf4-0800200c9a66` on an
@@ -1178,7 +1182,7 @@ AA owns autostart of its own units. Infotainment starts independently and must n
 
 | Artifact | Scope | Purpose |
 | --- | --- | --- |
-| `packaging/systemd/aa-system-helper.service` | System (`root`, `multi-user.target`) | Runs `/usr/libexec/aa-system-helper` (`Requires=dbus.service`, `After=dbus.service`, `StateDirectory=aa-system-helper`, `LimitCORE=0`, `UnsetEnvironment=G_DBUS_DEBUG`). |
+| `packaging/systemd/aa-system-helper.service` | System (`root`, `multi-user.target`) | Runs `/usr/libexec/aa-system-helper` (`Requires=dbus.service`, `After=dbus.service`, `After=bluetooth.service`, `StateDirectory=aa-system-helper`, `LimitCORE=0`, `UnsetEnvironment=G_DBUS_DEBUG`). |
 | `packaging/systemd/aa-receiver.service` | User (`default.target`) | Starts the reference receiver in pairing-only mode with the restart policy below. |
 | `packaging/dbus/org.custom.AndroidAutoSystemHelper.conf` | System D-Bus | Reserves `org.custom.AndroidAutoSystemHelper` for `root` and denies method delivery by default until a per-UID fragment for `session.uid` is provisioned. |
 | `packaging/ap.conf.example` | System (`/etc/android-auto-receiver/ap.conf`) | AP interface, regulatory country, jurisdiction confirmation, and projection port (`5277`) template. |

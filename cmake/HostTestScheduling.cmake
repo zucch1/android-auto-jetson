@@ -42,12 +42,12 @@ get_property(host_tests DIRECTORY PROPERTY TESTS)
 #   xdg-runtime: XDG_RUNTIME_DIR must be a private 0700 directory
 set(aa_preflight_build_consumers
     "^system_helper_(bluez_lifecycle_unregister|bluez_runtime|bond_restart|composed_runtime|enrolment_retirement|managed_bluetooth_runtime)$"
-    "^system_helper_(lifecycle_[A-Za-z]+|nm_ap_private_bus|nm_startup_private_bus|private_bus|security|several_bonds)$"
+    "^system_helper_(lifecycle_[A-Za-z]+|nm_ap_private_bus|nm_startup_private_bus|private_bus|security|several_bonds|stop_managed|stop_standalone)$"
     "^system_helper_retirement_budget_(703|durable|stderr_[a-z]+)$"
     "^wireless_e2e_composed_[a-z_]+$" "^wireless_recovery_(ApOnly|R[0-9]+|ReconnectRetires)$")
 set(aa_preflight_tmpdir_consumers
     "^dummy_display_exec_"
-    "^system_helper_(composed_runtime|enrolment_retirement)$" "^system_helper_retirement_budget_(703|durable|stderr_[a-z]+)$")
+    "^system_helper_(composed_runtime|enrolment_retirement|stop_standalone)$" "^system_helper_retirement_budget_(703|durable|stderr_[a-z]+)$")
 set(aa_preflight_xdg-runtime_consumers
     "^audio_pipeline_(mic|route|sink)$" "^dummy_display_exec_(replay|worker_replay)$")
 foreach(check IN ITEMS build tmpdir xdg-runtime)
@@ -99,7 +99,7 @@ foreach(test IN LISTS host_tests)
     # them from unrelated parallel CPU load at minimal runtime cost.
     # The 14 shared helper/retirement suites live once in SystemHelper.cmake with
     # LABELS "system_helper;wireless_e2e" (no duplicate wireless_e2e_helper_* aliases).
-    if(test MATCHES "^(system_helper_retirement_budget_|system_helper_bluez_lifecycle_|system_helper_lifecycle_)" OR
+    if(test MATCHES "^(system_helper_retirement_budget_|system_helper_bluez_lifecycle_|system_helper_lifecycle_|system_helper_stop_)" OR
        test MATCHES "^wireless_e2e_composed_" OR
        (test MATCHES "^wireless_recovery_" AND NOT test MATCHES "_qa_gates(_[0-9]+)?$") OR
        test MATCHES "^(system_helper_bluez_runtime|system_helper_composed_runtime|system_helper_enrolment_retirement|system_helper_managed_bluetooth_runtime)$" OR

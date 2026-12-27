@@ -292,8 +292,8 @@ phone connects while `UnregisterProfile` closes the listening socket:
   active, no active connection/bootstrap/window/adoption is held, and incoming
   `Profile1.NewConnection` attempts are refused per connection (taken silently
   and closed after 5 s — or earlier on hangup, when a phone becomes welcome, or
-  on helper stop; bounded to 4 held sockets total and 1 per device, with
-  `org.bluez.Error.Rejected` beyond that; held sockets do not delay proof).
+  once a helper stop has unregistered the profile; bounded to 4 held sockets
+  total and 1 per device, with `org.bluez.Error.Rejected` beyond that; held sockets do not delay proof).
   When a refusing period ends (a phone becomes welcome or the helper stops) and
   at least one connection was refused, the helper logs one address-free line to
   stderr: `system-helper: wireless_refused count=<n>`.
@@ -304,10 +304,37 @@ phone connects while `UnregisterProfile` closes the listening socket:
   the helper retries `RegisterProfile` with the same path (on BlueZ 5.72 both
   success and `org.bluez.Error.AlreadyExists` prove the profile is registered),
   resolving `profile_unknown` without restarting BlueZ or the helper.
-- **Remaining gaps:** stopping, crashing, or bus-error exit of
-  `aa-system-helper`, stopping or restarting `bluetoothd`, and removal of the
-  Bluetooth adapter all still close the listening socket and retain the kernel
-  6.8 `rfcomm` exposure.
+- **Remaining gaps:** a crash of `aa-system-helper`, a stop that reaches its
+  limit (below), stopping or restarting `bluetoothd`, and removal of the
+  Bluetooth adapter still close the listening socket and retain the kernel 6.8
+  `rfcomm` exposure.
+
+### Stopping the helper
+
+Unregistering the AA profile closes its listening RFCOMM socket, and kernel 6.8
+deadlocks if a phone's connection is waiting on that socket (#535, #544). So on
+an ordinary stop, and when it exits on a bus error, the helper unregisters only
+at a safe moment, in standalone and in managed mode:
+
+1. It leaves the bus and ends any pairing, hand-off or adoption. The AP worker
+   takes the hotspot, its credentials and its firewall table down meanwhile;
+   none of that waits for the phone.
+2. It takes each new connection to the AA profile and holds it silently, with no
+   byte sent. In standalone mode its agent allows the AA service for this, and
+   still rejects hands-free and pairing.
+3. It unregisters once every device that BlueZ lists as connected has such a
+   connection open, which includes the case of no connected device. RFCOMM
+   allows one connection per channel on a link, so a held phone cannot have
+   another one waiting. Then it closes the held connections and exits.
+
+A stop with no device connected takes no extra time. A phone that retries is
+usually held within about 5 s. After 6 s the helper logs `system-helper: stop
+limit reached with a Bluetooth device still linked; ...`, unregisters anyway and
+exits. That happens on every stop while a device that does not use Android Auto,
+such as a second phone, is connected. The limit is below the unit's
+`TimeoutStopSec=10`, which also covers the AP worker's last cleanup. The unit is
+ordered after `bluetooth.service`, so that at shutdown the helper stops before
+`bluetoothd`.
 
 In managed mode (`1.9.0` / `1.10.0`) the BlueZ backend registers no `Agent1`,
 never writes `Discoverable`/`Pairable` (`quiet()` is a no-op), starts without
