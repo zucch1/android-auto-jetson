@@ -73,7 +73,8 @@ cleanup then runs asynchronously [V]. A completed wireless eligibility path has 
   - Every grant call names the incarnation it expects. A call for another incarnation fails `Error.StaleIncarnation`
     and changes nothing.
 - **G2 Revoke closes admission at once.** Acquiring and using a resource need a live grant. After a revoke, the only
-  work allowed is retirement of the closing hold: AP teardown, profile unregister, focus loss, stream close. Every
+  work allowed is retirement of the closing hold: AP teardown, Bluetooth retirement (closing connections and refusing,
+  #535), focus loss, stream close. Every
   in-flight operation stays fenced by (incarnation, registration, grant, operation number) until it is quiescent. A
   late completion changes no state, and starts its own effect's cleanup.
 - **G3 Proof.** A resource is `released` only on proof of backend cleanup for this incarnation (§2.3). Until then it
@@ -336,9 +337,11 @@ user prompt. The transaction:
   and refuses every subsequent `Profile1.NewConnection` per connection (`org.bluez.Error.Rejected`, with no credentials
   sent, no session started and no presence reported) while no `bluetooth` grant is live or for any phone other than the
   one named in `StartSession`. Release proof (`GetBluetoothBaselineV1` = `3`, `refusing`) confirms the helper holds no
-  connection and is refusing; an older `1.9.0` helper or a restarted helper is not mistaken for that.
-  **Remaining gap:** stopping `aa-system-helper` itself still unregisters the profile and closes its D-Bus connection
-  to `bluetoothd`, so a helper stop while a phone connects retains the kernel 6.8 `rfcomm` exposure.
+  connection and is refusing; an older `1.9.0` helper (`1`, `clean`) is never mistaken for that, and after a helper
+  restart the first check reports `unproven` (`helper_unavailable`) before a later check accepts the returning helper's
+  `refusing` baseline.
+  **Remaining gaps:** stopping, crashing, or bus-error exit of `aa-system-helper`, stopping or restarting `bluetoothd`,
+  and removal of the Bluetooth adapter all still close the listening socket and retain the kernel 6.8 `rfcomm` exposure.
 
 ### 4.3 Audio
 
@@ -502,7 +505,7 @@ receiver methods takes the next receiver minor when it lands. Rows marked "helpe
 | 4 | `StartSession`, `ListAttachedPhones`, `PhonesChanged`; no arbitration or auto-start in managed | receiver | A known USB phone plugged in during a wireless wait does not start |
 | 5 | Screen gate on both transports; start without a video consumer; two consumers | receiver | Hide and show, and kill the UI 10 times: same AAP session, no transport or audio reset, no decode or input while hidden, fresh frames on return. A disconnected but live UI, and a crash with GPU work pending: the new attachment waits for the confirmation |
 | 6 | `wifi` grant, `release_ap`, proof, `GetBaselineV1` | receiver, helper | Revoke at 1, 5 and 30 min: time to proof; uplink return; re-grant bootstrap |
-| 7 | Bluetooth managed: no agent or quiet, named observation, adoption, `LookupPhone` | receiver, helper | An infotainment-paired A26 adopted; a second bonded device present; profile unregister during a session |
+| 7 | Bluetooth managed: no agent or quiet, named observation, adoption, `LookupPhone` | receiver, helper | An infotainment-paired A26 adopted; a second bonded device present; `bluetooth` revoke during a session (profile stays registered and refuses the phone, #535) |
 | 8 | Audio bench, then the audio document, then the audio implementation | receiver, audio ABI | The bench criteria of §4.3 |
 | 9 | `ReleaseAll`, `ResumeGrants`, sleep | receiver | Suspend and resume with a live session; consecutive sleep and abort cycles; a delayed old `ResumeGrants`; a receiver restart under the barrier |
 | 10 | Allow managed in production | — | Full managed run with infotainment |

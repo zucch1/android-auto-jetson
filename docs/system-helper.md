@@ -294,11 +294,14 @@ phone connects while `UnregisterProfile` closes the listening socket:
   Managed `1.31.0` receivers accept only `(0, 3)` as proof, so an older `1.9.0`
   helper returning `(0, 1)` (`clean`) is never mistaken for refusing proof.
 - Ambiguous `RegisterProfile` timeouts in managed mode do not call
-  `UnregisterProfile` for rollback; `profile_unknown` stays set (`unavailable`)
-  until confirmed BlueZ owner loss.
-- **Remaining gap:** stopping `aa-system-helper` itself still unregisters the
-  profile and closes its D-Bus connection to `bluetoothd`, leaving that single
-  exposure window on kernel 6.8.
+  `UnregisterProfile` for rollback; instead, while `profile_unknown` is set,
+  the helper retries `RegisterProfile` with the same path (on BlueZ 5.72 both
+  success and `org.bluez.Error.AlreadyExists` prove the profile is registered),
+  resolving `profile_unknown` without restarting BlueZ or the helper.
+- **Remaining gaps:** stopping, crashing, or bus-error exit of
+  `aa-system-helper`, stopping or restarting `bluetoothd`, and removal of the
+  Bluetooth adapter all still close the listening socket and retain the kernel
+  6.8 `rfcomm` exposure.
 
 In managed mode (`1.9.0` / `1.10.0`) the BlueZ backend registers no `Agent1`,
 never writes `Discoverable`/`Pairable` (`quiet()` is a no-op), starts without

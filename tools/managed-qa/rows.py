@@ -551,11 +551,12 @@ def row7(row, bench):
     number = grantor.resources()["bluetooth.grant"]
     began = time.monotonic()
     grantor.must(f"revoke bluetooth {number} {RELEASE_MS} user", Failed)
-    with row.judging("unregister"):
+    with row.judging("refuse"):
         wait_for(lambda: in_time(grantor.must(f"get-grant bluetooth {number}")["state"], began), RELEASE_MS / 1000 + 5,
-                 "proof that the Bluetooth profile is unregistered", Failed)
-    row.passed("unregister", "released with proof during a session")
-    time.sleep(SETTLE)
+                 "proof that Bluetooth is retired and refusing", Failed)
+        mark = len(bench.receiver.lines)
+        quiet(bench, mark, SESSION, SETTLE)
+    row.passed("refuse", "released with refusing proof during a session; phone stayed refused")
     links = before_revoke, bench.hands_free_state()
     if before_revoke != "up" or links[1] == "unknown":
         row.blocked("hands_free", "hands-free was {} before the revoke and {} after".format(*links))
@@ -868,7 +869,7 @@ def rows(options):
                                ("again", "a new grant starts a new session"))}, row6),
         "7": ("infotainment's Bluetooth phone", 2, "the phone and a second device paired with the Jetson", {
             "adopted": "an infotainment-paired phone is adopted and projects",
-            "unregister": "the profile is unregistered during a session",
+            "refuse": "revoking bluetooth keeps the profile registered and refuses the phone",
             "hands_free": "the phone's own Bluetooth link is left alone",
             "others": "bonds of other devices are left alone"}, row7),
     }

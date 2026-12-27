@@ -65,6 +65,7 @@ class MockBluez(ProfileSockets):
         self.profile_senders: dict[str, str] = {}
         self.fail_register: set[str] = set()
         self.late_register: set[str] = set()
+        self.timeout_register: set[str] = set()
         self.register_attempts = {AA: 0, HFP: 0}
         self.unregister_attempts = 0
         self.default_agent = False
@@ -177,6 +178,9 @@ class MockBluez(ProfileSockets):
                 self.helper = sender
                 self.register_attempts[uuid] += 1
                 if uuid in self.profile:
+                    if uuid in self.timeout_register:
+                        invocation.return_dbus_error("org.bluez.Error.Timeout", "fixture RegisterProfile retry timeout")
+                        return
                     previous = self.profile_senders[uuid]
                     alive = self.bus.call_sync("org.freedesktop.DBus", "/org/freedesktop/DBus",
                         "org.freedesktop.DBus", "NameHasOwner", GLib.Variant("(s)", (previous,)),
@@ -417,6 +421,8 @@ class MockBluez(ProfileSockets):
             case "allow-register-hfp": self.fail_register.discard(HFP)
             case "late-register-hfp": self.late_register.add(HFP)
             case "late-register-aa": self.late_register.add(AA)
+            case "timeout-register-aa": self.timeout_register.add(AA)
+            case "allow-timeout-register-aa": self.timeout_register.discard(AA)
             case "fail-unregister": self.fail_unregister = True
             case "allow-unregister": self.fail_unregister = False
             case "slow-inventory": self.slow_inventory = True

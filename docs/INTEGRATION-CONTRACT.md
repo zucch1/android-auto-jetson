@@ -81,7 +81,7 @@ Receiver `1.28.0` (#392) answers a settings setter within about 250 ms when the 
 
 Receiver `1.29.0` (#431) keeps Android Auto's typing and screens unlocked while the car moves, and adds the runtime setting `driving_limits` to turn the phone's own limits back on. See [Driving limits](#driving-limits). Release note for `1.29.0`: `speed_mm_s` in `PushLocation` no longer reaches the phone unless `driving_limits` is `on`, and `GetRuntimeSettings` has a row whose `transport` is `both`. No D-Bus member is added.
 
-Receiver `1.31.0` (#535, with helper `1.10.0`) keeps the Android Auto Bluetooth RFCOMM profile registered in managed mode after its first grant and refuses connections per connection while no `bluetooth` grant is live, instead of calling `UnregisterProfile` on revoke, session end, receiver end or registration loss (avoiding the kernel 6.8 `rfcomm` deadlock when a phone connects as the listening socket closes). Release note for `1.31.0`: a `bluetooth` release is proven when helper `1.10.0` confirms `GetBluetoothBaselineV1` = `3` (`refusing`: no connection held and refusing), after `Execute(12)` (`retire_bluetooth`); an older `1.9.0` helper (`1`, `clean`) or a restarted helper is not mistaken for release proof. Infotainment relies on the resource state, not on the profile being unregistered. No receiver D-Bus member is added; standalone is unchanged. (`1.30.0` is reserved for #534.)
+Receiver `1.31.0` (#535, with helper `1.10.0`) keeps the Android Auto Bluetooth RFCOMM profile registered in managed mode after its first grant and refuses connections per connection while no `bluetooth` grant is live, instead of calling `UnregisterProfile` on revoke, session end, receiver end or registration loss (avoiding the kernel 6.8 `rfcomm` deadlock when a phone connects as the listening socket closes). Release note for `1.31.0`: a `bluetooth` release is proven when helper `1.10.0` confirms `GetBluetoothBaselineV1` = `3` (`refusing`: no connection held and refusing), after `Execute(12)` (`retire_bluetooth`); an older `1.9.0` helper (`1`, `clean`) is never mistaken for release proof, and after a helper restart the first check reports `unproven` before a later check accepts the returning helper's `refusing` baseline. Infotainment relies on the resource state, not on the profile being unregistered. No receiver D-Bus member is added; standalone is unchanged. (`1.30.0` is reserved for #534.)
 - The **patch** version fixes behavior or wording without changing wire shape.
 
 ### Receiver Methods
@@ -456,10 +456,13 @@ unchanged.
   presence) until a new live `bluetooth` grant names a phone. Release proof
   requires `GetBluetoothBaselineV1` = `3` (`refusing`: no connection, window,
   bootstrap or adoption held, and refusing) from the same helper incarnation
-  fenced to the retirement; an older `1.9.0` helper (`1`, `clean`) or a
-  restarted helper is not mistaken for release proof. Stopping the helper
-  process itself still unregisters the profile / closes its D-Bus connection,
-  leaving that single remaining kernel 6.8 `rfcomm` gap.
+  fenced to the retirement; an older `1.9.0` helper (`1`, `clean`) is never
+  mistaken for release proof, and after a helper restart the first check reports
+  `unproven` (`helper_unavailable`) before a later check accepts the returning
+  helper's `refusing` baseline. Remaining kernel 6.8 `rfcomm` gaps: stopping,
+  crashing, or bus-error exit of `aa-system-helper`, stopping or restarting
+  `bluetoothd`, and removal of the Bluetooth adapter all still close the
+  listening socket.
 - **Adoption and lookup:** After infotainment's own user prompt, the active
   consumer calls `AdoptBondedPhone(address, adapter)` (exact uppercase MACs,
   live `bluetooth` grant required). The 4-step transaction (`prepared`,

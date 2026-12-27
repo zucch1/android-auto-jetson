@@ -313,12 +313,16 @@ def main() -> None:
             assert control(consumer, "LookupPhone", GLib.Variant("(ss)", (PHONE2, ADAPTER))).unpack()[0] == 0
 
             # 6. Ambiguous RegisterProfile timeout in managed mode (#535):
-            #    must NOT call UnregisterProfile for rollback and must remain unproven (unavailable)
-            #    until confirmed BlueZ owner loss clears profile_unknown.
+            #    must NOT call UnregisterProfile for rollback; while retries still time out,
+            #    bluetooth stays unproven and refuses grants. Once BlueZ responds on the SAME
+            #    BlueZ owner, retrying RegisterProfile with the same path receives AlreadyExists,
+            #    resolves profile_unknown -> refusing (3) -> idle, and a new grant works with zero
+            #    UnregisterProfile calls and no BlueZ/helper restart.
             assert command(mock, "release-name") == "ok"
             assert command(mock, "acquire-name") == "ok"
             wait(lambda: command(receiver, "bt-baseline") == "baseline 3")
             assert command(mock, "late-register-aa") == "ok"
+            assert command(mock, "timeout-register-aa") == "ok"
             assert command(receiver, "begin-bt") != "0"
             state = json.loads(command(mock, "state"))
             assert len(state["profile"]) == 1
@@ -328,14 +332,25 @@ def main() -> None:
             wait(lambda: get_resources(consumer)["bluetooth.state"] == "unproven")
             rejected(consumer, "GrantResource",
                      GLib.Variant("(tstta{ss})", (INCARNATION, "bluetooth", 0, 0, {})))
-            # Confirmed BlueZ owner loss clears profile_unknown -> baseline becomes refusing (3) -> idle.
-            assert command(mock, "release-name") == "ok"
-            assert command(mock, "acquire-name") == "ok"
+            # BlueZ responds again on the same owner: retry gets AlreadyExists -> registered & refusing -> idle.
+            assert command(mock, "allow-timeout-register-aa") == "ok"
             wait(lambda: get_resources(consumer)["bluetooth.state"] == "idle")
             state = json.loads(command(mock, "state"))
-            assert state["profile"] == []
+            assert len(state["profile"]) == 1
             assert state["unregister_attempts"] == 0
             assert command(receiver, "bt-baseline") == "baseline 3"
+            # A new grant works immediately on the same BlueZ owner with zero UnregisterProfile calls.
+            grant_after_late = control(
+                consumer, "GrantResource",
+                GLib.Variant("(tstta{ss})", (INCARNATION, "bluetooth", 0, 0, {}))).unpack()[0]
+            assert grant_after_late > 0
+            assert command(receiver, "begin-bt") == "0"
+            assert get_resources(consumer)["bluetooth.state"] == "active"
+            control(consumer, "RevokeResource",
+                    GLib.Variant("(tstus)", (INCARNATION, "bluetooth", grant_after_late, 5000, "user")))
+            assert command(receiver, "end-bt") == "0"
+            wait(lambda: get_resources(consumer)["bluetooth.state"] == "idle")
+            assert json.loads(command(mock, "state"))["unregister_attempts"] == 0
 
             # 7. Receiver crash between stored and committed (r4923244097):
             #    approved-phones.json persists adoption_pending=1; on restart recovery retracts it.

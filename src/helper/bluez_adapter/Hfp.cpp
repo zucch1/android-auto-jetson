@@ -45,9 +45,12 @@ bool BluezBackend::Impl::register_profiles() {
         // and rollback also fails/times out, the hold stays unproven until UnregisterProfile
         // succeeds or returns DoesNotExist (or confirmed BlueZ owner loss).
         // In managed mode (#535), never call UnregisterProfile on rollback: closing the listening
-        // socket while a phone connects deadlocks kernel 6.8 rfcomm. Only a definite non-timeout
-        // remote D-Bus error proves BlueZ did not register the profile; timeouts leave
-        // profile_unknown=true until confirmed BlueZ owner loss.
+        // socket while a phone connects deadlocks kernel 6.8 rfcomm. Instead, while profile_unknown
+        // is set, retry RegisterProfile with the same path: BlueZ 5.72 answers AlreadyExists for
+        // the same sender and path if the earlier call was applied, so both success and
+        // AlreadyExists prove the profile is registered. Other non-timeout remote D-Bus errors
+        // prove BlueZ did not register it; timeouts keep profile_unknown=true until a retry
+        // resolves it or BlueZ owner loss clears it.
         profile_unknown = true;
         GError* error = nullptr;
         auto* reply = bus && !owner.empty()
@@ -58,16 +61,26 @@ bool BluezBackend::Impl::register_profiles() {
             : nullptr;
         if (!reply) {
             if (managed_mode) {
+                bool already_exists = false;
                 bool remote_rejection = false;
                 if (error && g_dbus_error_is_remote_error(error)) {
                     if (auto* remote = g_dbus_error_get_remote_error(error)) {
-                        remote_rejection = std::string_view{remote} != "org.bluez.Error.Timeout" &&
-                                           std::string_view{remote} != "org.freedesktop.DBus.Error.NoReply" &&
-                                           std::string_view{remote} != "org.freedesktop.DBus.Error.Timeout";
+                        const std::string_view name{remote};
+                        already_exists = name == "org.bluez.Error.AlreadyExists";
+                        remote_rejection = !already_exists &&
+                                           name != "org.bluez.Error.Timeout" &&
+                                           name != "org.freedesktop.DBus.Error.NoReply" &&
+                                           name != "org.freedesktop.DBus.Error.Timeout";
                         g_free(remote);
                     }
                 }
                 g_clear_error(&error);
+                if (already_exists) {
+                    profile.active = true;
+                    profile_unknown = false;
+                    added.push_back(&profile);
+                    continue;
+                }
                 if (remote_rejection) profile_unknown = false;
                 return false;
             }

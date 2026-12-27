@@ -17,6 +17,7 @@ thread_local OwnerMode owner_mode = OwnerMode::passthrough;
 thread_local std::string fake_owner_name;
 thread_local bool intercept_bluez = false;
 thread_local bool fail_register_timeout = false;
+thread_local bool register_already_exists = false;
 thread_local bool fail_unregister_timeout = false;
 thread_local unsigned register_calls{}, unregister_calls{};
 thread_local gint64 clock_offset{};
@@ -120,6 +121,13 @@ GVariant* wrap_call_sync(GDBusConnection* connection, const gchar* bus_name, con
                 g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_TIMED_OUT, "Timeout was reached");
                 return nullptr;
             }
+            if (register_already_exists) {
+                if (error) {
+                    *error = g_dbus_error_new_for_dbus_error(
+                        "org.bluez.Error.AlreadyExists", "Profile already exists");
+                }
+                return nullptr;
+            }
             return g_variant_new("()");
         }
         if (std::string_view{interface_name} == "org.bluez.ProfileManager1" &&
@@ -148,6 +156,7 @@ protected:
         fake_owner_name.clear();
         intercept_bluez = false;
         fail_register_timeout = false;
+        register_already_exists = false;
         fail_unregister_timeout = false;
         register_calls = unregister_calls = 0;
         clock_offset = 0;
@@ -286,6 +295,24 @@ TEST_F(BluezStartup, GetNameOwnerTimeoutPreservesRegisteredAndAmbiguousProfileHo
     auto ambig_recovered = backend.apply(aa::helper::Action::profile_status, 0);
     ASSERT_TRUE(ambig_recovered.has_value());
     EXPECT_EQ(ambig_recovered.value(), aa::helper::State::unavailable);
+
+    // 2b. Retrying RegisterProfile on the same BlueZ owner receives AlreadyExists (late first
+    //     registration applied by BlueZ 5.72) -> resolves profile_unknown to refusing with zero
+    //     UnregisterProfile calls, and a subsequent grant succeeds on the same owner.
+    fail_register_timeout = false;
+    register_already_exists = true;
+    auto retry_retire = backend.apply(aa::helper::Action::retire_bluetooth, 0);
+    ASSERT_TRUE(retry_retire.has_value());
+    EXPECT_EQ(retry_retire.value(), aa::helper::State::inactive);
+    EXPECT_EQ(register_calls, 3U);
+    EXPECT_EQ(unregister_calls, 0U);
+    EXPECT_EQ(backend.bluetooth_baseline(), aa::helper::BluetoothBaseline::refusing);
+    auto regrant = backend.apply(aa::helper::Action::register_profile, 0);
+    ASSERT_TRUE(regrant.has_value());
+    EXPECT_EQ(regrant.value(), aa::helper::State::active);
+    EXPECT_EQ(register_calls, 3U);
+    EXPECT_EQ(unregister_calls, 0U);
+    register_already_exists = false;
 
     // 3. Only an explicit NameHasNoOwner proves org.bluez is absent and clears the hold.
     owner_mode = OwnerMode::absent;

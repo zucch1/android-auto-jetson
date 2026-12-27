@@ -231,6 +231,12 @@ void BluezBackend::Impl::pump() {
     if (now() >= next_check) {
         const bool alive = current_owner();
         if (alive && profile_requested && (!registered || (!managed_mode && !agent_registered))) (void)ensure();
+        if (alive && managed_mode && profile_unknown && !registered) {
+            std::vector<Device> devices;
+            if (inventory(devices) && adapters.size() == 1 && register_profiles()) {
+                profile_requested = true;
+            }
+        }
         if (alive && !managed_mode && quiet_pending) quiet_pending = !quiet();
         if (alive && allowed && now() >= window) {
             close_admission();
@@ -255,7 +261,6 @@ bool BluezBackend::Impl::ensure() {
     std::vector<Device> devices;
     if (!inventory(devices) || adapters.size() != 1) return false;
     if (managed_mode) {
-        if (profile_unknown) return false;
         return register_profiles();
     }
     if ((!pairing_enabled || !allowed) && !quiet()) return false;
@@ -538,6 +543,12 @@ core::Result<State> BluezBackend::apply(Action action, std::uint32_t channel) {
         if (!impl_->managed_mode) return Error{ErrorCode::helper_rejected};
         cleanup();
         if (!impl_->current_owner()) return Error{ErrorCode::helper_unavailable};
+        if (impl_->profile_unknown && !impl_->registered) {
+            std::vector<Impl::Device> devices;
+            if (impl_->inventory(devices) && impl_->adapters.size() == 1 && impl_->register_profiles()) {
+                impl_->profile_requested = true;
+            }
+        }
         return State::inactive;
     }
     case Action::profile_status:

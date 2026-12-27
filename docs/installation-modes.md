@@ -97,8 +97,10 @@ retire-infotainment  NONCE infotainment adapter-quiet agent-absent uplink-retire
 
 The first column names the executable and is excluded from stdout. Apply §2.3
 of the resource handoff design. In particular AP inactivity includes no pending
-acquire under the pinned owner, quarantine blocks proof, and profile absence
-requires acknowledged unregister or verified absence under the current owner.
+acquire under the pinned owner, quarantine blocks proof, and Bluetooth
+retirement requires either the managed helper's `refusing` baseline (no
+connection held and refusing per connection, #535) or verified profile absence
+under the current owner (standalone or stopped helper).
 Retirement includes cancellation or drain of output, and all pending GPU work.
 Never substitute a static success hook for backend evidence on hardware.
 Only the disposable host test supplies simulated owners. Real proof adapters
