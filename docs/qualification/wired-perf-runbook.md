@@ -1201,6 +1201,15 @@ stage and removes them. A log that goes silent is therefore still judged as
 media: the display hung, crashed or stopped painting, the receiver stopped
 sending, or the link died.
 
+If the logs are on a disk anyway, the collector looks for the stall itself. At
+each sample it checks in `/proc` whether the display is inside `write()` on its
+log, and keeps those samples in `display_log_blocked_ns`. When that holds for
+every sample since the last logged presentation, and the receiver's streams
+advance throughout, the run ends as `host_interference:display_log_blocked`
+instead of `media_stalled`. It still fails, because nobody saw whether the
+display kept painting. A display log that is silent for any other reason stays
+`media_stalled`.
+
 - Before launch, `/dev/shm` must be a tmpfs and both its free space and the
   target's available memory must hold 256 MiB plus 200 KiB per second of stage
   (about 1.6 GiB for two hours, which writes about 0.6 GB). Otherwise the stage is

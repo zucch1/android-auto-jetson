@@ -415,6 +415,8 @@ def build_result(capture: dict, *, duration_requested: str | None, now: str,
         raise ContractError("crashes must be nonnegative")
     samples = evidence.samples
     progress = ProjectionProgress.replay(samples, _load_logged_progress(capture))
+    if capture.get("display_survived") is True:
+        progress.judge_display_log(samples, capture.get("display_log_blocked_ns"))
     window = (Window(progress.started_ns, progress.last_ns)
               if progress.started_ns is not None else None)
     reduced = reduce_capture(evidence, window)
@@ -745,6 +747,12 @@ def build_result(capture: dict, *, duration_requested: str | None, now: str,
         "provenance equivalence is provisional; post-package equivalence is todo 43",
     ]
     for gap in progress.interferences:
+        if gap["reason"] == "display_log_blocked":
+            notes.append(
+                f"the display could not write its log for the last {gap['gap_seconds']:.1f} s while the "
+                "receiver kept sending: host interference, not a media stall. Whether the display "
+                "kept painting is unknown, so the run still fails")
+            continue
         notes.append(
             f"collector sampling gap of {gap['gap_seconds']:.1f} s ending at t={gap['t_ns'] / 1e9:.1f} s "
             "is host interference, not a receiver verdict; gaps over 10 s fail coverage:sampling, "
