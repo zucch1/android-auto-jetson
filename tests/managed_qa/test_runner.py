@@ -198,6 +198,27 @@ class Rows(RowFixture):
         self.assertEqual(code, 3)
         self.assert_clean()
 
+    def test_row_2_judges_the_proof_programs(self):
+        self.phone.unlink()  # no standalone session here
+        proofs = self.dir / "proofs.py"
+        self.patch(bench, PROOFS=proofs)
+        # No shipped program counts as present: a host test must not start an installed one.
+        self.patch(rows, command=lambda *argv, **_: subprocess.CompletedProcess(argv, 1, "", ""))
+        answers = "print(sys.argv[2] + ': clear'); sys.exit()\n"
+        quiet = "sys.exit('no mode switch is in progress')\n"
+        left = "print('a: clear'); print('b: not clear: a table is left'); sys.exit(1)\n"
+        for name, check, proof, code, refused, helper in (
+                ("clear", answers, quiet, 3, "PASS", "PASS"), ("left", left, quiet, 3, "PASS", "BLOCKED"),
+                ("silent", "sys.exit()\n", quiet, 3, "PASS", "BLOCKED"),
+                ("eager", answers, "print('proven')\n", 1, "FAIL", "PASS")):
+            with self.subTest(name):
+                proofs.write_text(f"import sys\nif sys.argv[1] == '--check':\n    {check}{proof}")
+                self.assertEqual(self.run_rows("2", out=name), code)
+                self.assertEqual([self.status("2", one) for one in ("proof_refused", "proof_helper", "switch")],
+                                 [refused, helper, "BLOCKED"])
+                self.assertEqual("a table is left" in json.dumps(self.result), name == "left")
+                self.assert_clean(name)
+
     def test_row_4_a_session_nobody_asked_for(self):
         self.check("4", "autostart", "no_start")
 

@@ -64,7 +64,7 @@ first run: if the Jetson does not wake up, someone must press its power button.
 
 | Row | Transport | Who is needed |
 |---|---|---|
-| 2 installation modes | USB | nobody; the switch itself is always BLOCKED, see the limits |
+| 2 installation modes | USB | nobody; the switch itself and `proof_receiver` are always BLOCKED, see the limits |
 | 4 no start by itself | both | USB: someone to pull the cable, or `--unplug`; Wi-Fi: also to switch the phone's Bluetooth |
 | 5 hide, show, 10 crashes | both | nobody once music and a moving picture are on |
 | 6 Wi-Fi revoked | Wi-Fi | nobody |
@@ -120,8 +120,12 @@ prints any that still fails, for you to run by hand. After a reboot, only the Wi
 
 ## Limits
 
-- Row 2's mode switch, power loss and rollback need the programs `retire-helper`, `retire-receiver` and
-  `retire-infotainment`, which do not exist yet, plus a provisioned managed installation and a reboot.
+- Row 2's mode switch, power loss and rollback need infotainment's `retire-infotainment`, a receiver that records its
+  sound and dropped pictures, a provisioned managed installation and a reboot. Until then row 2 runs
+  `tools/mode/retire.py --check` with `sudo` after the standalone session, which only reads, and shows which claims of
+  `retire-helper` and `retire-receiver` are clear ([what each one reads](../installation-modes.md#what-each-claim-rests-on)).
+  A claim that is not clear is BLOCKED, because something else on the Jetson can also be the cause. A phone left in
+  accessory mode after the session is one: unplug it and rerun with `--rows 2`.
 - In #496 the runner reports a decoder failure. It does not break a real decoder.
 - A managed wireless StartSession is one 15 s attempt. When the phone is too slow (`phone_handoff`), the runner asks
   again, up to three times, and notes it in the result. An attempt that ends in `ap_activation` or `bluetooth_link`

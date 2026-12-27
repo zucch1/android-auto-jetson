@@ -31,7 +31,7 @@ EXECUTABLES = {
 LIBRARIES = {f"{LIB}/libaasdk.so.0", f"{LIB}/libaap_protobuf.so.0", f"{LIB}/libaareceiver-consumer.a"}
 FILES = EXECUTABLES | LIBRARIES | {
     USER_UNIT, "usr/lib/systemd/system/aa-system-helper.service", POLICY,
-    UDEV_RULE, f"{LIB}/mode.py", f"{DOC}/installation-modes.md",
+    UDEV_RULE, f"{LIB}/mode.py", f"{LIB}/retire.py", f"{DOC}/installation-modes.md",
 } | {f"{DOC}/{doc}" for doc in (
     "changelog.gz", "copyright", "THIRD_PARTY_NOTICES.md", "debian-package.md", "HOST_BUILD.md",
     "decode-probe.md", "wired-enrolment.md", "wireless-handoff.md", "system-helper.md",

@@ -26,7 +26,8 @@ continuity waits on row 8. Do not enable standalone playout for that check.
 
 Build the `aa_mode_admission` target and run `ctest -R '^installation_mode$'`
 in the host build directory. The test uses a private installation tree,
-fake owners and a simulated reboot. It exercises both directions, concurrent
+fake owners and a simulated reboot. The two proof programs run there against
+fake system tools, with each claim failing in turn. It exercises both directions, concurrent
 admission, partial replies, interrupted publication between states, rollback
 and replacement of each executable. It neither changes units nor grants
 hardware access.
@@ -51,9 +52,9 @@ record blocks startup. Never edit or remove it to recover.
 With AA stopped on the test image, provision once as root from the installed
 package. The package pins SHA-256 for the final helper and both receiver
 executables. The following command verifies the set, copies the launcher
-into the configuration directory and writes persistent ExecStart overrides
-under /etc/systemd for the system helper and user receiver. Provisioning sets
-both drop-in directories to 0755 and the files to 0644 regardless of umask.
+and Android Auto's two proof programs into the configuration directory and
+writes persistent ExecStart overrides under /etc/systemd for the system helper
+and user receiver. Provisioning sets both drop-in directories to 0755 and the files to 0644 regardless of umask.
 Provisioning and switching require all directories on the user override path
 to be readable and searchable by every permission class. They reject extended
 POSIX access ACLs on that path because a named entry could deny the session
@@ -84,8 +85,10 @@ hooks run. They must fence further work until handoff and provide fresh proof
 for the outgoing installation. Service exit, elapsed time and reboot are never
 proof.
 
-The test image supplies three trusted root-owned executables alongside
-`mode.conf`. Each receives a random attempt nonce and the destination mode.
+Three trusted root-owned executables stand alongside `mode.conf`. Provisioning
+installs `retire-helper` and `retire-receiver` from `tools/mode/retire.py`.
+Infotainment installs `retire-infotainment`. Each receives a random attempt
+nonce and the destination mode.
 It must exit zero within 30 seconds and return exactly one newline-terminated
 line, with NONCE replaced by its first argument.
 
@@ -98,19 +101,98 @@ retire-infotainment  NONCE infotainment adapter-quiet agent-absent uplink-retire
 The first column names the executable and is excluded from stdout. Apply §2.3
 of the resource handoff design. In particular AP inactivity includes no pending
 acquire under the pinned owner, quarantine blocks proof, and Bluetooth
-retirement requires either the managed helper's `refusing` baseline (no
-connection held and refusing per connection, #535) or verified profile absence
-under the current owner (standalone or stopped helper).
+retirement requires verified profile absence under the current BlueZ owner. The
+managed helper's `refusing` baseline (#535) cannot serve here: a running helper
+holds the lock, so it is always stopped during a switch.
 Retirement includes cancellation or drain of output, and all pending GPU work.
 Never substitute a static success hook for backend evidence on hardware.
-Only the disposable host test supplies simulated owners. Real proof adapters
-are pending the later resource rows and infotainment integration.
+Only the disposable host test supplies simulated owners.
+
+**A switch cannot complete yet, in either direction.** `retire-receiver` always
+refuses (see [what is not provable](#not-provable-yet)) and infotainment has
+no `retire-infotainment`. Do not start one outside a disposable image: it would
+stay in `switching`, where nothing starts and going back needs the same proofs.
+
+### What each claim rests on
+
+The checks are the same in both directions. Both programs first require that
+`mode.conf` says `switching` and that somebody holds the installation's lock
+exclusively, and check it again at the end. So no Android Auto program from the
+package runs or can start until the handoff. That is the fence, not a proof.
+They change nothing on the machine, so a rerun starts from nothing. All tools
+of a program share one 20 s budget. Anything missing, unreadable or ambiguous
+is a refusal, with one reason on stderr.
+
+| Claim | What is read |
+|---|---|
+| `ap-inactive` | NetworkManager lists no active connection with the hotspot's UUID, which includes one still starting or stopping. The interface from `ap.conf` exists and no radio is in AP mode (`iw`). NetworkManager has the same bus owner before and after. |
+| `credentials-closed` | Nobody owns the helper's bus name, so no helper holds a lease or a password. NetworkManager keeps no connection with the hotspot's UUID, unsaved ones included. That connection is the only copy outside the helper, and each hotspot start draws a new password. No `ap.credentials.new` is left from an interrupted change. |
+| `firewall-removed` | `nft` lists no `aa_receiver_ap` table in any family. |
+| `bootstrap-closed` | The kernel's RFCOMM list has no socket on channel 8, the Android Auto service, in any state. A hands-free link on another channel does not matter. |
+| `profile-absent` | No adapter of the current BlueZ owner offers the Android Auto UUID. The phone's own list of services does not count. BlueZ has the same bus owner before and after. |
+| `streams-closed` | The session user's PipeWire (`pw-dump`) has no client and no stream of an `aa-*` program. |
+| `audio-accounted` | **Not provable yet.** |
+| `focus-retired` | The phone link is gone, so no focus message is due (§2.3): no USB device is in accessory mode, and no TCP socket is left on the projection port except in `TIME_WAIT`. A phone can stay in accessory mode after the receiver ends. Unplug it. |
+| `video-input-retired` | No `video.sock` or `input.sock` exists in the kernel's socket table, listening or accepted, so nothing can be forwarded. **The count of what was dropped is not provable yet.** |
+
+`retire-helper --check` and `retire-receiver --check` print every claim without
+a switch. Run them as root after stopping the services, before switching. They
+never print a proof.
+
+If the helper was killed, its hotspot connection normally ends with it, but the firewall
+table stays, and no helper can start during `switching` to remove it. When
+`ap-inactive` is clear, remove the table by hand with
+`nft delete table inet aa_receiver_ap` and retry the switch.
+
+### Not provable yet
+
+§2.3 wants every queued sound frame accounted for, and queued pictures and
+input dropped and counted. The receiver has these numbers only in memory, and
+they are gone when it stops. Closed streams and sockets say nothing about them.
+
+The smallest change that would prove both claims is one record per receiver
+run, in the receiver's state directory. The process that owns the
+phone session writes it durably with `open` and the boot ID before it opens
+its sound output or sockets. After the sound output has finished and the
+sockets are closed it replaces it with `closed` and the totals: sound frames
+decoded, handed over, trimmed and discarded, and pictures and input dropped.
+`retire-receiver` would then require a `closed` record whose sound frames add
+up. The sound counters exist already (`RouterStats`, `audio_stop_discarded`). The
+picture and input counts need collecting on both transports.
+
+A killed receiver leaves `open`, and no later run can close it during
+`switching`. §4.3 allows such a tail to be recorded as `unknown`. Whether a
+switch may accept `unknown` once the streams are proven closed is the owner's
+decision.
+
+### What retire-infotainment must prove
+
+Infotainment writes this program. It gets the same call, limits and exact output rule
+as the other two, and must check the same fence. In both directions it proves
+that infotainment, too, has let go. Its own process having ended proves nothing.
+
+| Claim | What it must show | How |
+|---|---|---|
+| `adapter-quiet` | No discovery, pairing or connection attempt of infotainment is running, and the adapter is neither discoverable nor pairable. | `Discovering`, `Discoverable` and `Pairable` of every `org.bluez.Adapter1`, under one BlueZ owner before and after. BlueZ does not list pending pairings or connection attempts: infotainment has to record that it ended its own. |
+| `agent-absent` | Infotainment has no BlueZ agent registered. | BlueZ offers no list of agents. Either infotainment records a successful `UnregisterAgent` for the current BlueZ owner, or the bus connection that registered it is recorded and `NameHasOwner` says it is gone. |
+| `uplink-retired` | Infotainment's Wi-Fi connection is down, nothing is activating, and it will not come back by itself. | NetworkManager under one owner before and after: no active or activating connection on the hotspot's interface, and the device's `Autoconnect` off. |
+| `output-drained` | Everything infotainment sent to the sound output was played or cancelled, and its streams are closed. | A record of the drain or cancel result with its totals, written before the streams close, plus no infotainment client or stream in the session's PipeWire. |
+| `gpu-retired` | Its decoder and all submitted GPU work finished, and buffers it got from Android Auto are released. | A record written after the decoder is closed and the last GPU fence has signalled, plus no process with the decoder or GPU device open for it. |
+
+A record must name the boot, the run it belongs to and the bus owner it was
+made under. An open, old or missing record is a refusal. Infotainment must also
+keep its own services from starting work until `mode.conf` names a mode again,
+because the Android Auto lock does not cover them.
+
+### Switching
 
 Run as root on a provisioned test image with those owners available.
 
 ```sh
 set -e
 mode=/etc/android-auto-receiver/mode.py
+/etc/android-auto-receiver/retire-helper --check
+/etc/android-auto-receiver/retire-receiver --check
 /usr/bin/python3 -I "$mode" switch --test-managed-mode managed org.example.Infotainment
 /usr/bin/python3 -I "$mode" launch --test-managed-mode wired
 /usr/bin/python3 -I "$mode" switch --test-managed-mode standalone

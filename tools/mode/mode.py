@@ -71,14 +71,14 @@ def read(path, *, session=False):
     return path.read_bytes().decode("ascii")
 
 
-def publish(path, value):
+def publish(path, value, permissions=0o644):
     directory(path.parent)
     with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as stream:
         tmp = Path(stream.name)
         try:
             stream.write(value.encode("ascii"))
             stream.flush()
-            os.fchmod(stream.fileno(), 0o644)
+            os.fchmod(stream.fileno(), permissions)
             os.fsync(stream.fileno())
             os.replace(tmp, path)
             fd = os.open(path.parent, os.O_DIRECTORY)
@@ -158,10 +158,14 @@ def provision(flag):
     with lease(True), checked_images():
         require(current() == "standalone\n", "return to standalone before provisioning")
         config = ROOT / CONFIG
+        # Android Auto's two proofs, beside this file in the package. Infotainment installs its own.
+        proofs = Path(__file__).with_name("retire.py").read_text()
         # Write the boot fence first, including on a repeated provision.
         publish(config / "provisioned-boot", (ROOT / "proc/sys/kernel/random/boot_id").read_text())
         publish(config / "mode.conf", "standalone\n")
         publish(config / "mode.py", Path(__file__).read_text())
+        for owner in ("helper", "receiver"):
+            publish(config / ("retire-" + owner), "#!/usr/bin/python3 -I\n" + proofs, 0o755)
         for path, content in overrides():
             directory(path.parent.parent)
             path.parent.mkdir(mode=0o755, exist_ok=True)

@@ -27,6 +27,7 @@ from judging import Blocked, Failed
 INSTALLED = Path("/etc/android-auto-receiver")
 RUN = Path("/run/aa-managed-qa")  # where aa-qa-helper reads its policy
 USB = Path("/sys/bus/usb/devices")
+PROOFS = Path(__file__).resolve().parents[1] / "mode/retire.py"
 HFP_TOOL = Path(__file__).resolve().parents[1] / "wireless-qa/aa-hfp-link-test-only.sh"
 # Kernel process names (15 characters) that must not be there: another receiver,
 # display or bench, or a build that would disturb the run.
@@ -760,6 +761,11 @@ class Bench:
     def uplink_up(self):
         self.root("nmcli", "device", "set", self.interface, "autoconnect", "yes")
         command("sudo", "-n", "nmcli", "-w", "5", "connection", "up", "uuid", self.uplink_uuid)
+
+    @staticmethod
+    def proof(*arguments, root=()):
+        """One of mode.py's proof programs, straight from its source. It only reads."""
+        return command(*root, "/usr/bin/python3", "-I", "-B", PROOFS, *arguments, timeout=40)
 
     def hotspot(self):
         return re.search(r"type AP\b", command("iw", "dev").stdout) is not None

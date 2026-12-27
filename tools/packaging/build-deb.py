@@ -40,6 +40,7 @@ DATA = {
         "usr/share/dbus-1/system.d/org.custom.AndroidAutoSystemHelper.conf",
     "tools/usb-policy/70-android-auto-receiver.rules":
         "usr/lib/udev/rules.d/70-android-auto-receiver.rules",
+    "tools/mode/retire.py": f"{LIB}/retire.py",
     "packaging/ap.conf.example": f"{DOC}/examples/ap.conf.example",
     "packaging/debian/copyright": f"{DOC}/copyright",
     "THIRD_PARTY_NOTICES.md": f"{DOC}/THIRD_PARTY_NOTICES.md",
