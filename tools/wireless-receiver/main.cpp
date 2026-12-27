@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include <aa/config/InstallationMode.hpp>
+#ifdef AA_MANAGED_QA
+#include "../managed-qa/Admission.hpp"
+#endif
 #include "IdrGate.hpp"
 #include "Options.hpp"
 #include "Runtime.hpp"
@@ -415,7 +418,12 @@ int run_managed(const Options& options, trust::ApprovedPhoneStore& store, helper
     policy.apply = &live_apply;
     ManagedWifi wifi{helper};
     ManagedBluetooth bluetooth{helper};
+#ifdef AA_MANAGED_QA
+    // Nothing polls the helper in a USB run, so a revoke must not wait for its proof.
+    ManagedResourceHooks resource_hooks{qa::radio ? &wifi : nullptr, qa::radio ? &bluetooth : nullptr};
+#else
     ManagedResourceHooks resource_hooks{&wifi, &bluetooth};
+#endif
     // Managed wired approval (#455): in managed mode the directory also holds
     // the wired candidate the enrolment probe refused. It shares `phones` (and
     // with it the store binding); standalone keeps `phones` alone.
@@ -441,8 +449,27 @@ int run_managed(const Options& options, trust::ApprovedPhoneStore& store, helper
     const RefusalReporter refusals{margins, bus.value()};
 
     std::error_code path_error;
+#ifdef AA_MANAGED_QA
+    // Row 10 decides what opens the media listeners in managed mode:
+    // SetProjectionMode refuses it there, and nothing else does yet (#269).
+    if (!policy.check_ready()) return 3;
+    policy.ready = true;
+    policy.wireless = qa::radio;
+    // A fresh process has no earlier screen or audio work to retire (row 8 and
+    // row 10 own the real reports). A USB run also has no radio backend; a
+    // radio run gets those two proofs from the helper.
+    auto& core = *bus.value().service().resource_grants();
+    for (auto kind : ipc::kAllResources) {
+        if (qa::radio && (kind == ipc::ResourceKind::wifi || kind == ipc::ResourceKind::bluetooth)) continue;
+        const auto fence = core.pending_retire_fence(kind);
+        if (!fence || !core.report_baseline_clean(*fence)) return 3;
+    }
+    const auto wired_executable = std::filesystem::read_symlink("/proc/self/exe", path_error)
+                                      .parent_path() / "aa-qa-worker";
+#else
     const auto wired_executable = std::filesystem::read_symlink("/proc/self/exe", path_error)
                                       .parent_path() / "aa-wired-receiver";
+#endif
     const bool wired_available = !path_error && ::access(wired_executable.c_str(), X_OK) == 0;
     if (!wired_available) {
         // Reported once: wired projection is unavailable for this run.
@@ -570,6 +597,9 @@ int run_managed(const Options& options, trust::ApprovedPhoneStore& store, helper
         },
         [&] { wired.request_idr(); },
         [&](const WirelessKeep& keep, const std::optional<trust::TransportIdentity>& named) {
+#ifdef AA_MANAGED_QA
+            if (!qa::radio) return 3;
+#endif
             if (!sockets) return 3;
             return run_wireless_projection(options, receiver, helper, bus.value(), named,
                                            deadline, sockets->video, sockets->input, keep,
@@ -666,8 +696,13 @@ int run_managed(const Options& options, trust::ApprovedPhoneStore& store, helper
     log_line("{\"event\":\"ready\",\"state\":\"pairing_only\"}");
     while (running.load() && Runtime::Clock::now() < deadline) {
         if (auto* grants = bus.value().service().resource_grants()) {
+#ifdef AA_MANAGED_QA
+            if (qa::radio)
+#endif
+            {
             wifi.poll(*grants);
             bluetooth.poll(*grants);
+            }
         }
         const auto remaining = std::chrono::ceil<std::chrono::milliseconds>(
             deadline - Runtime::Clock::now()).count();
@@ -713,7 +748,12 @@ int receiver_main(int argc, char **argv) {
         report("trust store", loaded.error().code());
         return 3;
     }
-#if defined(AA_WIRELESS_ALLOW_HELPER_BUS_ADDRESS) && AA_WIRELESS_ALLOW_HELPER_BUS_ADDRESS
+#ifdef AA_MANAGED_QA
+    if (!options->pairing_only || !std::getenv("DBUS_SESSION_BUS_ADDRESS")) return 2;
+    // A USB run asks for the helper on the bench's own bus, where there is none.
+    auto helper = qa::radio ? helper::BusClient::system(store)
+                            : helper::BusClient::private_bus(std::getenv("DBUS_SESSION_BUS_ADDRESS"), store);
+#elif defined(AA_WIRELESS_ALLOW_HELPER_BUS_ADDRESS) && AA_WIRELESS_ALLOW_HELPER_BUS_ADDRESS
     const auto* same_uid_fixture = std::getenv("AA_WIRELESS_TEST_SAME_UID_HELPER");
     const auto open_private_helper =
         same_uid_fixture && std::strcmp(same_uid_fixture, "1") == 0
@@ -732,6 +772,9 @@ int receiver_main(int argc, char **argv) {
     using namespace std::chrono_literals;
     // Leave one second of the startup budget for the final status RPC.
     const auto retry_until = Runtime::Clock::now() + 4s;
+#ifdef AA_MANAGED_QA
+    if (qa::radio)
+#endif
     for (auto delay = 50ms;; delay = std::min(delay * 2, 500ms)) {
         const auto status = helper.value()->status(aa::helper::Action::ap_status);
         if (status)
@@ -765,8 +808,12 @@ int receiver_main(int argc, char **argv) {
     aa::app::WirelessReceiver receiver{
         {store, clock, diagnostics}, *helper.value(), aa::app::WirelessLink::Config{}};
     if (options->pairing_only) {
+#ifdef AA_MANAGED_QA
+        const auto policy = ipc::resource_mode_from_admission(config::mode::Admission::test, qa::kConsumer);
+#else
         // Installation admission still permits only standalone projection until row 10.
         const auto policy = ipc::resource_mode_from_admission(config::mode::Admission::standalone);
+#endif
         return run_managed(*options, store, *helper.value(), receiver, ids, phones, deadline, output, *policy);
     }
     std::optional<aa::trust::TransportIdentity> identity;
@@ -806,7 +853,11 @@ int receiver_main(int argc, char **argv) {
 } // namespace aa::wireless_receiver
 
 int main(int argc, char **argv) {
+#ifdef AA_MANAGED_QA
+    if (!aa::qa::start(argc, argv)) return 2;
+#else
     if (!aa::config::standalone_start(argc, argv, "AA-mode-v1:wireless")) return 2;
+#endif
     aa::diagnostics::StdoutLogScope logging{aa::wireless_receiver::running};
     const int code = aa::wireless_receiver::receiver_main(argc, argv);
     const auto error = logging.log.finish();

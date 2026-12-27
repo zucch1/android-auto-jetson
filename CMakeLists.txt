@@ -253,6 +253,7 @@ include(cmake/WiredRecovery.cmake)
 include(cmake/WiredPerf.cmake)
 # All targets created by the project-owned modules above live in this directory;
 # staged GoogleTest/AASDK targets live in their own directories and are excluded.
+include(cmake/ManagedQA.cmake)
 aa_harden_project_targets()
 if(NOT CMAKE_CROSSCOMPILING)
     foreach(suite coverage capture thermal_policy)

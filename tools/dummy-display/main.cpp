@@ -41,6 +41,10 @@
 #include <QShortcut>
 #include <QQuickWindow>
 #include <QTimer>
+#ifdef AA_MANAGED_QA
+#include "../managed-qa/Admission.hpp"
+#include <sys/socket.h>
+#endif
 #ifdef AA_DISPLAY_ZERO_COPY
 #include "ZeroCopyDisplay.hpp"
 #include <aa/consumer/gpu/DecoderPrewarm.hpp>
@@ -239,6 +243,10 @@ aa::display::testcontrol::Status probe_status(
     status.render_height = probe.height();
     return status;
 }
+
+#ifdef AA_MANAGED_QA
+int qa_input_token_fd = -1;
+#endif
 
 constexpr const char* kUsage =
     "usage: aa-dummy-display [--video-socket PATH] [--input-socket PATH]\n"
@@ -453,7 +461,20 @@ int display_main(int argc, char** argv) {
     // proven complete on a normal runner stop (#90 review 4).
     const auto quit_on_signal = aa::display::signal_quit::install();
     aa::ipc::InputSender sender{};
+#ifdef AA_MANAGED_QA
+    // The grantor sends the token of each screen open, as infotainmentd would.
+    if (!test_autostart || test_location || qa_input_token_fd < 0) return 2;
+    QTimer input_tokens;
+    QObject::connect(&input_tokens, &QTimer::timeout, [&] {
+        std::uint64_t token{};
+        while (::recv(qa_input_token_fd, &token, sizeof(token), MSG_DONTWAIT) == sizeof(token)) {
+            sender.attach(aa::ipc::InputSocketPath{input_socket}, aa::ipc::current_uid(), token);
+        }
+    });
+    input_tokens.start(20);
+#else
     sender.attach(aa::ipc::InputSocketPath{input_socket}, aa::ipc::current_uid());
+#endif
 
     aa::display::DisplayConfig config{};
     config.consumer_name = aa::ipc::BusName{"org.custom.DummyDisplay1"};
@@ -465,6 +486,9 @@ int display_main(int argc, char** argv) {
         config.viewport = aa::display::offer_viewport(kInputViewport, screen->size() * screen->devicePixelRatio());
     }
     config.caps = video_profiles.front();
+#ifdef AA_MANAGED_QA
+    config.screen_only = true;
+#endif
     // Endpoint, decode and presentation telemetry is written by a background
     // thread: a slow stdout write must never stall the GUI thread that pumps,
     // decodes and paints (a stalled GUI thread shows up as a frozen display).
@@ -1001,7 +1025,9 @@ int display_main(int argc, char** argv) {
         contract_phones_list = false;
         contract_pairing_outcomes = false;
         contract_projection_mode = false;
-        if (const auto caps = client->get_capabilities(); caps.has_value()) {
+        // A screen beside another consumer uses none of the consumer-only calls:
+        // the receiver refuses each one and reports access_denied.
+        if (const auto caps = client->get_capabilities(); caps.has_value() && !config.screen_only) {
             const auto has_cap = [&caps](const char* key) {
                 const auto it = caps.value().find(key);
                 return it != caps.value().end() && it->second == "true";
@@ -1549,7 +1575,12 @@ int display_main(int argc, char** argv) {
 }
 
 int main(int argc, char** argv) {
+#ifdef AA_MANAGED_QA
+    if (!aa::qa::start(argc, argv)) return 2;
+    qa_input_token_fd = aa::qa::take_fd(argc, argv, "--test-input-token-fd=").value_or(-1);
+#else
     if (!aa::config::standalone_start(argc, argv, nullptr)) return 2;
+#endif
     // Before any GStreamer/NVIDIA probe: JSON moves to a private descriptor and
     // fd 1 becomes /dev/null; the run ends with _Exit (tools/json_stdout.hpp).
     aa::tools::StdoutIsolation isolation;
