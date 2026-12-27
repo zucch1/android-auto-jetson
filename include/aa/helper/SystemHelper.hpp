@@ -12,12 +12,12 @@ namespace aa::helper {
 enum class Action : std::uint32_t {
     acquire_ap = 1, open_pairing, release_ap, ap_status, usb_status,
     modem_status, register_profile, unregister_profile, reconnect, close_pairing,
-    profile_status
+    profile_status, retire_bluetooth
 };
 // GetBaselineV1 never treats an absent backend or the initial inactive state as proof.
 enum class ApBaseline : std::uint64_t { pending, clean, quarantine, unavailable, busy };
-// GetBluetoothBaselineV1 (1.9.0): read-only managed Bluetooth proof.
-enum class BluetoothBaseline : std::uint64_t { pending, clean, unavailable };
+// GetBluetoothBaselineV1 (1.9.0; 1.10.0 adds refusing=3): read-only managed Bluetooth proof.
+enum class BluetoothBaseline : std::uint64_t { pending, clean, unavailable, refusing };
 enum class State : std::uint32_t { inactive, active, unavailable };
 // AP channels the helper may operate: non-DFS UNII-1. The exact channel is the
 // operator's ap.conf choice; the receiver must request that same channel.

@@ -135,7 +135,7 @@ Each part has one proof owner. Anything ambiguous stays `unproven` until resolve
 | Resource | Owner | Proof of cleanup, for this incarnation |
 |---|---|---|
 | `wifi` | helper | No acquire pending, the AA AP profile inactive under the pinned NetworkManager owner, no credential release outstanding, firewall table removed. A known quarantine is `unproven:quarantine` and blocks the uplink restore (§4.1). |
-| `bluetooth` | helper | No bootstrap authority open, and the AA profile unregistered with an acknowledged reply. If the profile was never registered or its BlueZ owner vanished, proof is its verified absence on the current owner. |
+| `bluetooth` | helper | No bootstrap authority, active connection, reconnect window or adoption open, and the helper confirms it is refusing connections on the current BlueZ owner (`GetBluetoothBaselineV1` = `refusing`, #535). In managed mode the AA profile stays registered after its first grant and connections are refused per connection instead of calling `UnregisterProfile`. |
 | `audio` | infotainment, receiver | Infotainment reports its output drained or cancelled. The receiver proves its own fences: streams closed, every queued frame accounted for (§4.3), focus loss sent if the phone link is up. A link already gone needs no focus message. |
 | `screen` | infotainment, receiver | The receiver: gate closed (§4.4), queued units and input dropped and counted, no unit forwarded since. Infotainment: decoder and GPU released in its own process. |
 
@@ -263,8 +263,9 @@ The infotainment repository already runs two processes [V]: `infotainmentd` (per
      `switching`, visible to the operator.
 - **Managed guarantees:**
   - no `pulsesink`;
-  - no agent, `Pairable` or `Discoverable` change ever, and no profile change outside a `bluetooth` grant or the
-    retirement of its closing hold, including on cleanup and when BlueZ's owner reappears;
+  - no agent, `Pairable` or `Discoverable` change ever; the AA profile is registered only on a live `bluetooth` grant
+    (and kept registered thereafter, refusing per connection without a live grant, #535), never registered on startup
+    or BlueZ owner restart, and never unregistered on revoke, session end, receiver end or registration loss;
   - no AA pairing window;
   - every hardware effect goes through one gate: acquire and use need a live grant; retirement is the only other
     effect allowed (G2).
@@ -328,8 +329,16 @@ user prompt. The transaction:
 - Removing a bond stays infotainment's. Order: `ForgetPhone` first, then infotainment's `RemoveDevice`.
 - `LookupPhone(address, adapter)` returns the `phone_id` of a phone AA already approved, so infotainment can attach
   its list to AA's cache without AA giving out addresses.
-- Revoking `bluetooth` unregisters the AA profile and ends any bootstrap. Whether an established wireless session
-  survives the unregister has not been measured [A]: completion surviving RFCOMM close proves only the narrower case.
+- Revoking `bluetooth`, ending a session, ending the receiver and registration loss do not unregister the AA profile
+  in managed mode (#535): closing the RFCOMM listening socket while a phone is connecting deadlocks kernel 6.8
+  `rfcomm` and hangs `bluetoothd` until reboot. Instead, the helper registers the profile on the first live grant
+  (and again only if BlueZ drops it), closes any active RFCOMM connection and bootstrap window on revoke or cleanup,
+  and refuses every subsequent `Profile1.NewConnection` per connection (`org.bluez.Error.Rejected`, with no credentials
+  sent, no session started and no presence reported) while no `bluetooth` grant is live or for any phone other than the
+  one named in `StartSession`. Release proof (`GetBluetoothBaselineV1` = `3`, `refusing`) confirms the helper holds no
+  connection and is refusing; an older `1.9.0` helper or a restarted helper is not mistaken for that.
+  **Remaining gap:** stopping `aa-system-helper` itself still unregisters the profile and closes its D-Bus connection
+  to `bluetoothd`, so a helper stop while a phone connects retains the kernel 6.8 `rfcomm` exposure.
 
 ### 4.3 Audio
 

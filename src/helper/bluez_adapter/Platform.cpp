@@ -221,6 +221,7 @@ void BluezBackend::Impl::reset() {
     allowed.reset(); window = {}; pairing_enabled = false; comparison_accepted = false; acknowledged = false;
     observations.clear(); adapters.clear(); lost_link.reset();
     registered = false; profile_unknown = false; agent_registered = false;
+    bluetooth_grant_active = false;
     if (managed_mode) profile_requested = false;
 }
 void BluezBackend::Impl::pump() {
@@ -253,7 +254,10 @@ bool BluezBackend::Impl::ensure() {
     if (registered && (managed_mode || agent_registered)) return true;
     std::vector<Device> devices;
     if (!inventory(devices) || adapters.size() != 1) return false;
-    if (managed_mode) return register_profiles();
+    if (managed_mode) {
+        if (profile_unknown) return false;
+        return register_profiles();
+    }
     if ((!pairing_enabled || !allowed) && !quiet()) return false;
     if (!agent_registered) {
         auto* reply = call("/org/bluez", "org.bluez.AgentManager1", "RegisterAgent", g_variant_new("(os)", kAgentPath, "DisplayYesNo"));
@@ -356,8 +360,10 @@ void BluezBackend::cleanup() noexcept {
     impl_->observations.clear();
     impl_->close_window();
     if (impl_->managed_mode) {
-        impl_->profile_requested = false;
-        if (impl_->registered || impl_->profile_unknown) (void)impl_->unregister_profiles();
+        // Keep the AA profile registered and refuse per connection (#535):
+        // unregistering closes the listening RFCOMM socket and can deadlock
+        // kernel 6.8 rfcomm while a phone is connecting.
+        impl_->bluetooth_grant_active = false;
     }
 }
 void BluezBackend::retire_lease() noexcept { impl_->lost_link.reset(); impl_->close_window(); }
@@ -366,9 +372,17 @@ BluetoothBaseline BluezBackend::bluetooth_baseline() {
     if (impl_->adoption && impl_->now() >= impl_->adoption->expires) impl_->clear_adoption();
     if (!impl_->bus || g_dbus_connection_is_closed(impl_->bus)) return BluetoothBaseline::unavailable;
     if (!impl_->current_owner()) return BluetoothBaseline::unavailable;
-    // Ambiguous RegisterProfile/rollback failure is never clean until UnregisterProfile
-    // succeeds or returns DoesNotExist on the verified current owner (or owner changes).
+    // Ambiguous RegisterProfile/rollback failure is never proven until cleared
+    // (UnregisterProfile in standalone, or confirmed BlueZ owner loss).
     if (impl_->profile_unknown) return BluetoothBaseline::unavailable;
+    if (impl_->managed_mode) {
+        if (impl_->bluetooth_grant_active) return BluetoothBaseline::pending;
+        if (impl_->allowed || impl_->connected || impl_->connection >= 0 || impl_->adoption ||
+            (impl_->bootstrap && (impl_->bootstrap->live() || impl_->bootstrap->awaiting_confirmation()))) {
+            return BluetoothBaseline::pending;
+        }
+        return BluetoothBaseline::refusing;
+    }
     if (impl_->registered || impl_->profile_requested) return BluetoothBaseline::pending;
     if (impl_->allowed || impl_->connected || impl_->connection >= 0 || impl_->adoption ||
         (impl_->bootstrap && (impl_->bootstrap->live() || impl_->bootstrap->awaiting_confirmation()))) {
@@ -501,23 +515,37 @@ core::Result<State> BluezBackend::apply(Action action, std::uint32_t channel) {
         impl_->profile_requested = true;
         if (impl_->ensure()) {
             impl_->profile_requested = true;
+            if (impl_->managed_mode) impl_->bluetooth_grant_active = true;
             return State::active;
         }
-        if (impl_->managed_mode) impl_->profile_requested = false;
+        if (impl_->managed_mode) {
+            impl_->bluetooth_grant_active = false;
+            if (!impl_->registered) impl_->profile_requested = false;
+        }
         return Error{ErrorCode::helper_unavailable};
     case Action::close_pairing:
         cleanup();
         return impl_->quiet_pending ? core::Result<State>{Error{ErrorCode::helper_unavailable}} : core::Result<State>{State::inactive};
     case Action::unregister_profile: {
+        if (impl_->managed_mode) return Error{ErrorCode::helper_rejected};
         impl_->profile_requested = false;
         cleanup();
         if (!impl_->current_owner()) return Error{ErrorCode::helper_unavailable};
         if (!impl_->unregister_profiles()) return Error{ErrorCode::helper_unavailable};
         return State::inactive;
     }
+    case Action::retire_bluetooth: {
+        if (!impl_->managed_mode) return Error{ErrorCode::helper_rejected};
+        cleanup();
+        if (!impl_->current_owner()) return Error{ErrorCode::helper_unavailable};
+        return State::inactive;
+    }
     case Action::profile_status:
         impl_->drain_events();
         if (!impl_->current_owner() || impl_->profile_unknown) return State::unavailable;
+        if (impl_->managed_mode) {
+            return (impl_->registered && impl_->bluetooth_grant_active) ? State::active : State::inactive;
+        }
         return impl_->registered ? State::active : State::inactive;
     default: { UnavailableBackend unavailable; return unavailable.apply(action, channel); }
     }

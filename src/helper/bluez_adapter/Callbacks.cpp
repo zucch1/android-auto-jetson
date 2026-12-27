@@ -29,7 +29,10 @@ void BluezBackend::Impl::method(GDBusConnection*, const gchar* sender, const gch
         (!profile && std::string_view{path} != kAgentPath)) { reject(); return; }
     if (profile && method == "Release") {
         self.close_connection(); self.registered = false; self.profile_unknown = false;
-        if (self.managed_mode) self.profile_requested = false;
+        if (self.managed_mode) {
+            self.profile_requested = false;
+            self.bluetooth_grant_active = false;
+        }
         g_dbus_method_invocation_return_value(invocation, nullptr); return;
     }
     if (!profile && (method == "Release" || method == "Cancel")) {
@@ -50,7 +53,9 @@ void BluezBackend::Impl::method(GDBusConnection*, const gchar* sender, const gch
             if (!self.bootstrap || !self.bootstrap->complete()) self.close_connection();
             g_dbus_method_invocation_return_value(invocation, nullptr); return;
         }
-        if (method != "NewConnection" || !self.registered || !self.permitted(device, false) ||
+        if (method != "NewConnection" || !self.registered ||
+            (self.managed_mode && !self.bluetooth_grant_active) ||
+            !self.permitted(device, false) ||
             self.connection >= 0 || (self.bootstrap && self.bootstrap->live())) { reject(); return; }
         self.connection = socket_fd(invocation);
         if (self.connection < 0) { reject(); return; }

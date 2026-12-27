@@ -246,25 +246,36 @@ TEST_F(BluezStartup, GetNameOwnerTimeoutPreservesRegisteredAndAmbiguousProfileHo
     ASSERT_TRUE(status_during_timeout.has_value());
     EXPECT_EQ(status_during_timeout.value(), aa::helper::State::unavailable);
 
-    // When GetNameOwner recovers with the same owner, the profile hold is still active
-    // and UnregisterProfile is actually sent rather than skipped.
+    // When GetNameOwner recovers with the same owner, the profile hold is still active.
+    // Managed mode rejects unregister_profile and retires via retire_bluetooth without calling
+    // UnregisterProfile (#535).
     owner_mode = OwnerMode::fake_owner;
     auto status_after_timeout = backend.apply(aa::helper::Action::profile_status, 0);
     ASSERT_TRUE(status_after_timeout.has_value());
     EXPECT_EQ(status_after_timeout.value(), aa::helper::State::active);
 
     auto unreg = backend.apply(aa::helper::Action::unregister_profile, 0);
-    ASSERT_TRUE(unreg.has_value());
-    EXPECT_EQ(unreg.value(), aa::helper::State::inactive);
-    EXPECT_EQ(unregister_calls, 1U);
+    EXPECT_FALSE(unreg.has_value());
+    EXPECT_EQ(unregister_calls, 0U);
 
-    // 2. Ambiguous RegisterProfile timeout + failed rollback survives a GetNameOwner timeout.
+    auto retired = backend.apply(aa::helper::Action::retire_bluetooth, 0);
+    ASSERT_TRUE(retired.has_value());
+    EXPECT_EQ(retired.value(), aa::helper::State::inactive);
+    EXPECT_EQ(unregister_calls, 0U);
+    EXPECT_EQ(backend.bluetooth_baseline(), aa::helper::BluetoothBaseline::refusing);
+
+    // 2. Ambiguous RegisterProfile timeout on a fresh BlueZ owner leaves profile_unknown set
+    //    without calling UnregisterProfile in managed mode, and survives a GetNameOwner timeout.
+    owner_mode = OwnerMode::absent;
+    (void)backend.apply(aa::helper::Action::profile_status, 0);
+    owner_mode = OwnerMode::fake_owner;
+    fake_owner_name = ":1.102";
     fail_register_timeout = true;
-    fail_unregister_timeout = true;
     auto ambig = backend.apply(aa::helper::Action::register_profile, 0);
     EXPECT_FALSE(ambig.has_value());
     EXPECT_EQ(register_calls, 2U);
-    EXPECT_EQ(unregister_calls, 2U);
+    EXPECT_EQ(unregister_calls, 0U);
+    EXPECT_EQ(backend.bluetooth_baseline(), aa::helper::BluetoothBaseline::unavailable);
 
     owner_mode = OwnerMode::timeout;
     auto ambig_timeout = backend.apply(aa::helper::Action::profile_status, 0);
@@ -287,5 +298,7 @@ TEST_F(BluezStartup, GetNameOwnerTimeoutPreservesRegisteredAndAmbiguousProfileHo
     auto clean_status = backend.apply(aa::helper::Action::profile_status, 0);
     ASSERT_TRUE(clean_status.has_value());
     EXPECT_EQ(clean_status.value(), aa::helper::State::inactive);
+    EXPECT_EQ(backend.bluetooth_baseline(), aa::helper::BluetoothBaseline::refusing);
+    EXPECT_EQ(unregister_calls, 0U);
 }
 }

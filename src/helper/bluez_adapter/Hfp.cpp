@@ -44,16 +44,41 @@ bool BluezBackend::Impl::register_profiles() {
         // Mark ambiguous before sending: if RegisterProfile times out after BlueZ applied it
         // and rollback also fails/times out, the hold stays unproven until UnregisterProfile
         // succeeds or returns DoesNotExist (or confirmed BlueZ owner loss).
+        // In managed mode (#535), never call UnregisterProfile on rollback: closing the listening
+        // socket while a phone connects deadlocks kernel 6.8 rfcomm. Only a definite non-timeout
+        // remote D-Bus error proves BlueZ did not register the profile; timeouts leave
+        // profile_unknown=true until confirmed BlueZ owner loss.
         profile_unknown = true;
-        auto* reply = call("/org/bluez", "org.bluez.ProfileManager1", "RegisterProfile",
-            g_variant_new("(os@a{sv})", profile.path, profile.uuid, g_variant_builder_end(&options)));
+        GError* error = nullptr;
+        auto* reply = bus && !owner.empty()
+            ? g_dbus_connection_call_sync(bus, owner.c_str(), "/org/bluez",
+                  "org.bluez.ProfileManager1", "RegisterProfile",
+                  g_variant_new("(os@a{sv})", profile.path, profile.uuid, g_variant_builder_end(&options)),
+                  nullptr, G_DBUS_CALL_FLAGS_NO_AUTO_START, 150, nullptr, &error)
+            : nullptr;
         if (!reply) {
+            if (managed_mode) {
+                bool remote_rejection = false;
+                if (error && g_dbus_error_is_remote_error(error)) {
+                    if (auto* remote = g_dbus_error_get_remote_error(error)) {
+                        remote_rejection = std::string_view{remote} != "org.bluez.Error.Timeout" &&
+                                           std::string_view{remote} != "org.freedesktop.DBus.Error.NoReply" &&
+                                           std::string_view{remote} != "org.freedesktop.DBus.Error.Timeout";
+                        g_free(remote);
+                    }
+                }
+                g_clear_error(&error);
+                if (remote_rejection) profile_unknown = false;
+                return false;
+            }
+            g_clear_error(&error);
             if (unregister(profile.path)) profile_unknown = false;
             for (const auto* previous : added) {
                 if (unregister(previous->path)) previous->active = false;
             }
             return false;
         }
+        g_clear_error(&error);
         g_variant_unref(reply);
         profile.active = true;
         profile_unknown = false;

@@ -31,7 +31,7 @@ private:
 };
 bool valid_action(std::uint32_t value) {
     return value >= static_cast<std::uint32_t>(Action::acquire_ap) &&
-           value <= static_cast<std::uint32_t>(Action::profile_status);
+           value <= static_cast<std::uint32_t>(Action::retire_bluetooth);
 }
 }
 struct BusService::Impl {

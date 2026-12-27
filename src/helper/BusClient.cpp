@@ -198,7 +198,7 @@ core::Result<BluetoothBaseline> BusClient::bluetooth_baseline() {
     if (!lock.try_lock_until(until)) return Error{ErrorCode::timeout};
     const auto result = impl_->rpc("GetBluetoothBaselineV1", "", {}, until);
     if (!result) return result.error();
-    if (result.value() > static_cast<std::uint64_t>(BluetoothBaseline::unavailable))
+    if (result.value() > static_cast<std::uint64_t>(BluetoothBaseline::refusing))
         return Error{ErrorCode::helper_protocol_mismatch};
     // A unique sender can still reply after losing the well-known name.
     const auto owner = impl_->bus.get_name_owner(ipc::BusName{kBusName});
@@ -217,6 +217,16 @@ core::Result<State> BusClient::unregister_profile() {
     std::unique_lock lock{impl_->mutex, std::defer_lock};
     if (!lock.try_lock_until(until) || Clock::now() >= until) return Error{ErrorCode::timeout};
     return impl_->execute({Action::unregister_profile, 0, 0}, until);
+}
+core::Result<State> BusClient::retire_bluetooth() {
+    const auto until = Clock::now() + std::chrono::milliseconds(1000);
+    std::unique_lock lock{impl_->mutex, std::defer_lock};
+    if (!lock.try_lock_until(until) || Clock::now() >= until) return Error{ErrorCode::timeout};
+    return impl_->execute({Action::retire_bluetooth, 0, 0}, until);
+}
+std::string BusClient::helper_owner() const {
+    const std::lock_guard lock{impl_->mutex};
+    return impl_->helper_owner;
 }
 core::Result<void> BusClient::release_ap(Source source) {
     const auto until = Clock::now() + std::chrono::milliseconds(750);

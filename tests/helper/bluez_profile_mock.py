@@ -54,13 +54,19 @@ class ProfileSockets:
             index = fds.append(regular.fileno() if "regular" in words else local.fileno())
         if "bad-index" in words:
             index += 1
+        device = OTHER if "wrong" in words else (ADAPTER + "/dev_02_00_00_00_01_00" if "extra0" in words else DEVICE)
         try:
             bus.call_with_unix_fd_list_sync(self.helper, path, "org.bluez.Profile1", "NewConnection",
-                GLib.Variant("(oha{sv})", (OTHER if "wrong" in words else DEVICE, index, {})),
+                GLib.Variant("(oha{sv})", (device, index, {})),
                 None, FLAGS, 2000, None if "missing-fd" in words else fds, None)
         except GLib.Error:
             # An error reply makes bluetoothd drop its reference (new_conn_reply).
             local.close()
+            # A refused connection must never have received any handoff/credential bytes.
+            try:
+                assert candidate.recv(1) == b"", "unexpected bytes sent on refused NewConnection"
+            except TimeoutError:
+                pass
             candidate.close()
             raise
         for stale in (previous, previous_daemon):

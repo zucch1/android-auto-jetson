@@ -24,14 +24,14 @@ public:
 
     ipc::RetireOutcome begin_retire(const Fence&, std::string_view) override {
         // May run inside a TCP checkpoint. Unwind the wireless link and stop
-        // handoff before unregistering the BlueZ AA profile.
+        // handoff before retiring the helper's Bluetooth admission (#535).
         next_probe_ = {};
         return ipc::RetireOutcome::pending;
     }
 
     void retire_late_effect(const Fence& fence) override {
-        // An old completion must never unregister a newer profile hold.
-        if (use_ == fence) unregister_needed_ = true;
+        // An old completion must never retire a newer grant hold.
+        if (use_ == fence) retire_needed_ = true;
     }
 
     [[nodiscard]] bool in_use() const { return use_.has_value(); }
@@ -48,14 +48,14 @@ public:
         if (baseline.value() == Baseline::pending) {
             return Error{ErrorCode::timeout};
         }
-        if (baseline.value() != Baseline::clean) {
+        if (baseline.value() != Baseline::refusing) {
             lost(grants, "helper_unavailable");
             return Error{ErrorCode::helper_unavailable};
         }
         const auto fence = grants.begin_acquire(bluetooth, Clock::now());
         if (!fence) return fence.error();
         use_ = fence.value();
-        unregister_needed_ = true;
+        retire_needed_ = true;
         const auto registered = helper_.register_profile();
         if (!registered) {
             lost(grants, "helper_unavailable");
@@ -65,6 +65,7 @@ public:
             lost(grants, "hardware_lost");
             return Error{ErrorCode::helper_unavailable};
         }
+        active_owner_ = helper_.helper_owner();
         if (!grants.confirm_acquired(*use_, Clock::now()))
             return Error{ErrorCode::session_illegal_transition};
         return {};
@@ -111,45 +112,59 @@ public:
         if (probe_.valid()) {
             if (probe_.wait_for(std::chrono::seconds{0}) != std::future_status::ready) return;
             const auto result = probe_.get();
-            if (!result) unregister_needed_ = true;
-            if (fence != probing_ || (unregister_needed_ && result)) return;
+            if (result.owner_changed) active_owner_.clear();
+            if (!result.baseline) retire_needed_ = true;
+            if (fence != probing_ || (retire_needed_ && result.baseline)) return;
             if (!fence) {
-                if (result == Baseline::pending) {
+                if (result.baseline == Baseline::pending) {
                     next_probe_ = now + std::chrono::milliseconds{200};
                     return;
                 }
-                if (result != Baseline::clean && !use_)
+                if (result.baseline != Baseline::refusing && !use_)
                     lost(grants, "helper_unavailable");
                 return;
             }
-            if (!result) {
+            if (!result.baseline) {
                 (void)grants.report_proof(*fence, false, "helper_unavailable", now);
-            } else if (result == Baseline::clean) {
-                if (grants.report_proof(*fence, true, {}, now)) use_.reset();
-            } else if (result != Baseline::pending) {
+            } else if (result.baseline == Baseline::refusing) {
+                if (grants.report_proof(*fence, true, {}, now)) {
+                    use_.reset();
+                    active_owner_.clear();
+                }
+            } else if (result.baseline != Baseline::pending) {
                 (void)grants.report_proof(*fence, false, "helper_unavailable", now);
             }
             return;
         }
         if (now < next_probe_ || (!fence && use_)) return;
         next_probe_ = now + (fence ? std::chrono::milliseconds{200} : std::chrono::milliseconds{2000});
-        const bool need_unregister = unregister_needed_;
-        unregister_needed_ = false;
+        const bool need_retire = retire_needed_;
+        const auto expected_owner = active_owner_;
+        retire_needed_ = false;
         probing_ = fence;
-        probe_ = std::async(std::launch::async, [this, need_unregister]() -> std::optional<Baseline> {
-            if (need_unregister && !helper_.unregister_profile()) return std::nullopt;
+        probe_ = std::async(std::launch::async, [this, need_retire, expected_owner]() -> ProbeResult {
+            if (need_retire && !helper_.retire_bluetooth()) return {std::nullopt, false};
             const auto proof = helper_.bluetooth_baseline();
-            return proof ? proof.value() : Baseline::unavailable;
+            if (!proof) return {Baseline::unavailable, false};
+            if (!expected_owner.empty() && helper_.helper_owner() != expected_owner) {
+                return {Baseline::unavailable, true};
+            }
+            return {proof.value(), false};
         });
     }
 
 private:
+    struct ProbeResult {
+        // nullopt means retire_bluetooth itself failed and must be retried.
+        std::optional<Baseline> baseline;
+        bool owner_changed{};
+    };
     helper::BusClient& helper_;
     std::optional<Fence> use_, probing_;
-    bool unregister_needed_{};
+    std::string active_owner_;
+    bool retire_needed_{};
     Clock::time_point next_probe_{}, next_status_{};
-    // nullopt means unregister_profile itself failed and must be retried.
-    std::future<std::optional<Baseline>> probe_;
+    std::future<ProbeResult> probe_;
     std::future<core::Result<helper::State>> status_;
 };
 

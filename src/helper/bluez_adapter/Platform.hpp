@@ -38,6 +38,7 @@ struct BluezBackend::Impl {
     std::string owner;
     bool managed_mode{false};
     bool profile_requested{true};
+    bool bluetooth_grant_active{false};
     bool registered{}, profile_unknown{}, agent_registered{};
     std::vector<std::string> adapters;
     std::map<std::uint64_t, Observation> observations;

@@ -66,6 +66,7 @@ class MockBluez(ProfileSockets):
         self.fail_register: set[str] = set()
         self.late_register: set[str] = set()
         self.register_attempts = {AA: 0, HFP: 0}
+        self.unregister_attempts = 0
         self.default_agent = False
         self.comparison_result = "pending"
         xml = """<node>
@@ -145,6 +146,8 @@ class MockBluez(ProfileSockets):
                method: str, args: GLib.Variant, invocation: Gio.DBusMethodInvocation) -> None:
         match method:
             case "GetManagedObjects":
+                if not self.helper:
+                    self.helper = sender
                 if self.fail_inventory:
                     invocation.return_dbus_error("org.bluez.Error.Failed", "fixture inventory failure")
                     return
@@ -216,6 +219,7 @@ class MockBluez(ProfileSockets):
                     finish()
                 return
             case "UnregisterProfile":
+                self.unregister_attempts += 1
                 if self.fail_unregister:
                     invocation.return_dbus_error("org.bluez.Error.Timeout", "fixture UnregisterProfile failure")
                     return
@@ -361,6 +365,7 @@ class MockBluez(ProfileSockets):
                     "bonded": self.present and self.paired and self.bonded,
                     "paired": self.present and self.paired,
                     "register_attempts": self.register_attempts,
+                    "unregister_attempts": self.unregister_attempts,
                     "remove_attempts": self.remove_attempts, "extras": len(self.extras)})
             case "just-works":
                 # A pairing that shows no number: BlueZ asks the agent to authorize it without
