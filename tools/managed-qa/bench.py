@@ -385,6 +385,7 @@ class Bench:
             raise Blocked(f"{RUN} is left over from another run; finish it with: managed_qa.py restore --out OUT")
         policy, self.interface, self.channel = read_policy()
         self.find_phone()
+        self.authorize_phone()
         # Before the helper's own steps, so the uplink returns after the hotspot has gone.
         before = self.uplink()
         self.uplink_uuid = before["uuid"] if before["association"] else ""
@@ -684,7 +685,7 @@ class Bench:
             if not re.fullmatch(r"/org/bluez/hci\d+/dev_[0-9A-F_]+", path):
                 continue
             device = {"path": path, "address": path.rsplit("/dev_", 1)[1].replace("_", ":")}
-            for name in ("Alias", "Paired", "Bonded", "Connected"):
+            for name in ("Alias", "Paired", "Bonded", "Connected", "Trusted"):
                 value = command("busctl", "get-property", "org.bluez", path, "org.bluez.Device1", name).stdout.strip()
                 # busctl escapes quotes: s "Somebody\'s phone"
                 device[name] = value == "b true" if value.startswith("b ") else re.sub(r"\\([\"'\\])", r"\1",
@@ -703,6 +704,15 @@ class Bench:
                                "Address").stdout.strip()[3:-1]
         if not self.device["Bonded"] or not MAC.fullmatch(self.adapter):
             raise Blocked("the named phone is not paired and bonded with this Jetson")
+
+    def authorize_phone(self):
+        """Infotainment's Bluetooth agent lets its phone open the Android Auto service. Here BlueZ's trust stands in."""
+        if self.device["Trusted"]:
+            return
+        trust = ("busctl", "set-property", "org.bluez", self.device["path"], "org.bluez.Device1", "Trusted", "b")
+        self.undo.add((*trust, "false"))
+        if command(*trust, "true").returncode != 0:
+            raise Blocked("BlueZ would not trust the phone, so it would refuse its Android Auto connection")
 
     def device_now(self):
         return next((one for one in self.bluez() if one["path"] == self.device["path"]), {"Connected": False})

@@ -16,6 +16,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import shlex
 import signal
 import sys
 
@@ -196,7 +197,9 @@ def run(options, make_bench=benches.Bench):
     finally:
         for number in SIGNALS:
             signal.signal(number, signal.SIG_IGN)
-        problems = undo.run()
+        # The commands may name the phone; restore.json keeps them as they are.
+        names = (shlex.quote(options.phone_name), options.phone_name)
+        problems = [benches.redact(problem, names) for problem in undo.run()]
         for number, handler in before.items():
             signal.signal(number, handler)
     return report(options, judged, problems, refused)

@@ -76,6 +76,14 @@ first run: if the Jetson does not wake up, someone must press its power button.
 For #455 the runner starts with an empty private phone list. The phone's real approval is neither read nor removed.
 The receiver probes every USB device with a serial number, not only the phone, so unplug what you can.
 
+Over Wi-Fi BlueZ asks an agent before it lets the phone open the Android Auto service. Infotainment's agent answers
+that (resource-handoff.md §4.2); the runner instead marks the phone as trusted for the run. Without either, every attempt
+expires in `phone_handoff`, and bluetoothd logs `Authentication attempt without agent`.
+
+If `bluetoothctl` or `busctl` stops answering after a run, look at `sudo cat /proc/$(pidof bluetoothd)/stack`. On L4T
+39.2 the kernel can deadlock when the Android Auto service goes away while the phone is connecting to it. Only a reboot
+clears that.
+
 Over Wi-Fi the bench helper starts without any bonds of its own. The runner therefore adopts the paired phone, as
 infotainment will, into its private list and uses that in the later rows.
 

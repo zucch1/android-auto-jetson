@@ -109,8 +109,12 @@ def start_wireless(bench, phone, error):
 
 
 def wifi_back(bench, error=Blocked):
-    wait_for(lambda: bench.grantor.resources()["wifi.state"] == "granted", WAIT, "the ended session's Wi-Fi proof",
-             error)
+    """After a wireless session. A failed attempt also ends the Wi-Fi grant, so that is lent again."""
+    def settled():
+        state = bench.grantor.resources()["wifi.state"]
+        return state in ("granted", "idle") and state
+    if wait_for(settled, WAIT, "the ended session's Wi-Fi proof", error) == "idle":
+        lend(bench, "wifi")
 
 
 def show(bench, error=Blocked):

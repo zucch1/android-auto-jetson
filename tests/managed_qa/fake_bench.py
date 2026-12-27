@@ -187,7 +187,8 @@ def wireless(s):
             s["slow"] -= 1
             s["attempt"], s["selected"] = 0, 0
             say({"event": "wireless_admission_expired", "reason": "attempt_deadline", "phase": phase})
-            if "wifi_stuck" not in FAULTS:
+            if "wifi_stuck" not in FAULTS:  # a failed attempt ends the grant too
+                s["wifi_grant"] = 0
                 radio_free(s)
         return
     if lasted > 0.3 and HANDS_FREE.exists() and not BLUETOOTH_OFF.exists() and bonded("AA:BB:CC:DD:EE:01"):
@@ -198,6 +199,7 @@ def wireless(s):
     elif lasted > ATTEMPT:
         s["attempt"], s["selected"] = 0, 0
         say({"event": "wireless_admission_expired", "reason": "no_bluetooth_link", "phase": "bluetooth_link"})
+        s["wifi_grant"] = 0
         radio_free(s)
 
 
@@ -421,7 +423,7 @@ def tool(words):
     elif NAME == "busctl":
         phone = words[2].endswith("_01")
         print({"Address": 's "AA:BB:CC:DD:EE:FF"', "Alias": "s \"Test\\'s phone\"" if phone else 's "Other"',
-               "Connected": f"b {str(phone and not BLUETOOTH_OFF.exists()).lower()}"}.get(words[4], "b true"))
+               "Trusted": "b false", "Connected": f"b {str(phone and not BLUETOOTH_OFF.exists()).lower()}"}.get(words[4], "b true"))
     elif line.startswith("nmcli -t"):
         up = is_there("uplink") == 0
         print("GENERAL.STATE:100 (connected)\nGENERAL.CON-UUID:u-1\nIP4.ADDRESS[1]:192.0.2.5/24\n"

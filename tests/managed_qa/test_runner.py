@@ -139,6 +139,8 @@ class Fixture(unittest.TestCase):
         calls = self.log.read_text().splitlines()
         self.assertEqual(calls.count("pw-cli destroy 42"),
                          sum(call.startswith("pw-cli create-node") for call in calls))
+        self.assertEqual(sum(call.endswith("Trusted b false") for call in calls),
+                         sum(call.endswith("Trusted b true") for call in calls))
         ours = [entry for entry in Path("/proc").glob("[0-9]*/environ") if entry.parent.name != str(os.getpid()) and
                 self.owned(entry)]
         self.assertEqual(ours, [])
