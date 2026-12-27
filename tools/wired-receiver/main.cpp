@@ -1372,10 +1372,8 @@ int receiver_session(int argc, char **argv, ResumableControl &resumable) {
             std::vector<aa::ipc::InputEvent> releases;
             const auto dropped =
                 input_queue.set_gate(visible, open_token, !visible ? &releases : nullptr);
-            if (!visible && !session.outbound_in_progress()) {
-                for (const auto &release : releases) {
-                    (void)session.submit_input(release);
-                }
+            if (!visible && !releases.empty()) {
+                screen_gate.defer_releases(std::move(releases));
             }
             if (!visible) {
                 g_managed_idr.store(false);
@@ -1665,6 +1663,8 @@ int receiver_session(int argc, char **argv, ResumableControl &resumable) {
                 control.bind_phone(link->phone);
                 link->transport->set_io_checkpoint(io_checkpoint);
                 session.attach_transport(link->transport.get());
+                input_queue.reset_link();
+                screen_gate.clear_pending_releases();
                 if (!bind_link_cipher(link->phone)) {
                     return aa::Error{aa::ErrorCode::transport_unauthorized_peer};
                 }

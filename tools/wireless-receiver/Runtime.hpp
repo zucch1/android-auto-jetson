@@ -115,10 +115,8 @@ struct Runtime final {
             std::vector<ipc::InputEvent> releases;
             const auto input_dropped = queued_input.set_gate(
                 visible, bus.service().screen_open_token(), !visible ? &releases : nullptr);
-            if (!visible && recovery_session && !recovery_session->outbound_in_progress()) {
-                for (const auto& release : releases) {
-                    (void)recovery_session->submit_input(release);
-                }
+            if (!visible && !releases.empty()) {
+                screen.defer_releases(std::move(releases));
             }
             log_line_nonblocking(std::string{"{\"event\":\"screen_gate\",\"input_dropped\":"} +
                                  std::to_string(input_dropped) + "}");
@@ -326,10 +324,8 @@ struct Runtime final {
                 std::vector<ipc::InputEvent> releases;
                 const auto input_dropped =
                     queued_input.set_visible(visible, !visible ? &releases : nullptr);
-                if (!visible && !recovery_session->outbound_in_progress()) {
-                    for (const auto& release : releases) {
-                        (void)recovery_session->submit_input(release);
-                    }
+                if (!visible && !releases.empty()) {
+                    screen.defer_releases(std::move(releases));
                 }
                 log_line_nonblocking(std::string{"{\"event\":\"screen_gate\",\"input_dropped\":"} +
                                      std::to_string(input_dropped) + "}");
@@ -516,6 +512,8 @@ struct Runtime final {
                     } else {
                         queued_input.push(event.value());
                     }
+                } else {
+                    queued_input.count_drop();
                 }
             }
         } else {
@@ -532,6 +530,7 @@ struct Runtime final {
         baseline_pending_until_.reset();
         const bool managed = bus.service().resource_grants() != nullptr;
         queued_input.set_visible(!managed);
+        screen.clear_pending_releases();
         if (managed) {
             if (managed_video) managed_video->retire_active();
             close_input_endpoint();
@@ -748,7 +747,13 @@ struct Runtime final {
                 if (receiver.active() && live.consumer == owner &&
                     live.projection == ipc::ProjectionState::projecting) {
                     const auto sent = receiver.session()->submit_input(*event);
-                    if (!sent) { report("input forwarding", sent.error().code()); break; }
+                    if (!sent) {
+                        queued_input.count_drop();
+                        report("input forwarding", sent.error().code());
+                        break;
+                    }
+                } else {
+                    queued_input.count_drop();
                 }
             }
             // TcpTransport::poll_receive() is intentionally unsupported, so

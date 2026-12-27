@@ -1045,7 +1045,12 @@ core::Result<void> WiredSession::submit_input(const ipc::InputEvent &event) {
         case ipc::TestVideoUiCommand::night: return Error{ErrorCode::channel_unsupported_capability};
         }
     }
-    if (video != av_sinks_.end() && !video->second->input_focus_allowed()) {
+    const auto *touch = std::get_if<ipc::TouchEvent>(&event);
+    const auto *key = std::get_if<ipc::KeyEvent>(&event);
+    const bool is_release =
+        (touch != nullptr && touch->action == ipc::TouchAction::up) ||
+        (key != nullptr && !key->pressed);
+    if (video != av_sinks_.end() && !video->second->input_focus_allowed() && !is_release) {
         return Error{ErrorCode::channel_unsupported_capability};
     }
     if (!input_service_.has_value()) {

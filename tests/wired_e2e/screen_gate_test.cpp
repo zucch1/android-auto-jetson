@@ -1595,6 +1595,10 @@ TEST(ScreenGate, InputQueueUnreleasedKeysNeverBlockTapsOrRepeats) {
         for (int k = 0; k < 63; ++k) {
             const InputEvent press{KeyEvent{200 + k, true}};
             queue.push(press);
+            if (k >= 16) {
+                const InputEvent evicted{KeyEvent{200 + k - 16, false}};
+                ASSERT_EQ(queue.pop(), std::optional<InputEvent>{evicted});
+            }
             ASSERT_EQ(queue.pop(), std::optional<InputEvent>{press});
         }
         for (std::uint32_t t = 0; t < 1000; ++t) {
@@ -1776,6 +1780,228 @@ TEST(ScreenGate, InputQueueRefusedTouchDownDropsSubsequentMovesUntilUp) {
     EXPECT_EQ(queue.pop(), std::optional<InputEvent>{fresh_move});
     EXPECT_EQ(queue.pop(), std::optional<InputEvent>{fresh_up});
     EXPECT_EQ(queue.dropped(), 7u);
+}
+
+TEST(ScreenGate, InputQueueSeventeenthHeldKeyEvictsOldestWithKeyUp) {
+    using aa::ipc::InputEvent;
+    using aa::ipc::KeyEvent;
+
+    aa::tools::ScreenInputQueue queue;
+    for (int k = 0; k < 16; ++k) {
+        const InputEvent press{KeyEvent{100 + k, true}};
+        queue.push(press);
+        ASSERT_EQ(queue.pop(), std::optional<InputEvent>{press});
+    }
+    const InputEvent seventeenth{KeyEvent{116, true}};
+    const InputEvent evicted_up{KeyEvent{100, false}};
+    queue.push(seventeenth);
+    EXPECT_EQ(queue.pop(), std::optional<InputEvent>{evicted_up});
+    EXPECT_EQ(queue.pop(), std::optional<InputEvent>{seventeenth});
+    EXPECT_FALSE(queue.pop().has_value());
+    EXPECT_EQ(queue.dropped(), 0u);
+}
+
+TEST(ScreenGate, InputQueueResetLinkAndCountDropPreserveGateAndCount) {
+    using aa::ipc::InputEvent;
+    using aa::ipc::KeyEvent;
+    using aa::ipc::TouchAction;
+    using aa::ipc::TouchEvent;
+
+    aa::tools::ScreenInputQueue queue;
+    constexpr std::uint64_t kToken = 0x123456789ABCDEF0ULL;
+    (void)queue.set_gate(true, kToken);
+    const auto before = queue.snapshot();
+
+    queue.push_for_epoch(InputEvent{TouchEvent{10, 20, TouchAction::down}}, before.epoch);
+    ASSERT_TRUE(queue.pop().has_value());
+    queue.push_for_epoch(InputEvent{TouchEvent{30, 40, TouchAction::move}}, before.epoch);
+    queue.push_for_epoch(InputEvent{KeyEvent{23, true}}, before.epoch);
+
+    queue.reset_link();
+    EXPECT_EQ(queue.snapshot(), before);
+    EXPECT_FALSE(queue.pop().has_value());
+    EXPECT_EQ(queue.dropped(), 2u);
+
+    std::vector<InputEvent> releases;
+    EXPECT_EQ(queue.set_gate(false, 0, &releases), 2u);
+    EXPECT_TRUE(releases.empty());
+
+    queue.count_drop();
+    queue.count_drop();
+    EXPECT_EQ(queue.dropped(), 4u);
+}
+
+TEST(ScreenGate, HideWithReentrantSendReleasesFingerAndKeyBeforeNativeFocus) {
+    using aa::ipc::InputEvent;
+    using aa::ipc::KeyEvent;
+    using aa::ipc::TouchAction;
+    using aa::ipc::TouchEvent;
+
+    aa::session::test::MapTrustStore trust;
+    const aa::trust::PhoneIdentity phone{"reentrant-hide-release"};
+    trust.set(phone, aa::trust::Decision::approved);
+    aa::session::test::ManualClock clock;
+    wiredtest::CaptureSink capture;
+    aa::diagnostics::Diagnostics diagnostics{capture};
+    wiredtest::ScriptedTransport transport;
+    VideoOutlet outlet{[](const std::string&) {}};
+    aa::app::WiredSessionConfig config;
+    config.lifecycle.link = aa::session::LinkKind::wireless;
+    config.input_enabled = true;
+    config.input = aa::input::CapabilityDescriptor::bench_defaults();
+    aa::app::WiredSession session{{trust, clock, diagnostics}, config};
+    ASSERT_TRUE(session.configure(wiredtest::golden_services()));
+    ASSERT_TRUE(session.register_av_sink(p::ChannelRole::video, outlet));
+    session.attach_transport(&transport);
+    auto owned = std::make_unique<wiredtest::FakeHandshakeCipher>();
+    auto* cipher = owned.get();
+    session.attach_cipher(std::move(owned));
+    ASSERT_TRUE(session.apply(aa::session::Event::start_discovery));
+    ASSERT_TRUE(session.phone_discovered(phone));
+    ASSERT_TRUE(session.apply(aa::session::Event::transport_ready));
+    wiredtest::walk_auth(session, transport);
+    ASSERT_TRUE(session.authenticated());
+    ASSERT_TRUE(session.announce_services());
+
+    const auto receive = [&](std::uint8_t channel, std::vector<std::byte> payload) {
+        auto frames = tr::encode_message({channel, tr::MessageKind::specific, std::move(payload)},
+                                         tr::Encryption::encrypted, cipher);
+        ASSERT_TRUE(frames);
+        for (auto& frame : frames.value()) transport.push_inbound(std::move(frame));
+        ASSERT_TRUE(session.poll_transport());
+    };
+
+    aa::tools::ScreenGate gate{true};
+    aa::tools::ScreenInputQueue queue;
+    const auto set_input = [&](bool visible) {
+        std::vector<InputEvent> releases;
+        (void)queue.set_visible(visible, !visible ? &releases : nullptr);
+        if (!visible && !releases.empty()) {
+            gate.defer_releases(std::move(releases));
+        }
+    };
+    ASSERT_TRUE(gate.service(1, session, outlet, set_input));
+    ASSERT_NO_FATAL_FAILURE(receive(99, p::encode(p::AvSinkSetup{p::AvSinkCodec::h264}).value()));
+    ASSERT_NO_FATAL_FAILURE(receive(99, p::encode(p::AvSinkStart{-7, 0}).value()));
+    ASSERT_TRUE(session.apply(aa::session::Event::negotiation_succeeded));
+    auto pair = videotest::make_pair({});
+    ASSERT_TRUE(pair.has_value());
+    outlet.install(std::move(pair.value().producer));
+    ASSERT_TRUE(gate.service(2, session, outlet, set_input));
+    ASSERT_TRUE(gate.visible());
+
+    // Deliver both a touch-down and a key-down to the phone.
+    const InputEvent down{TouchEvent{100, 120, TouchAction::down}};
+    const InputEvent key_down{KeyEvent{66, true}};
+    queue.push(down);
+    queue.push(key_down);
+    ASSERT_TRUE(session.submit_input(*queue.pop()));
+    ASSERT_TRUE(session.submit_input(*queue.pop()));
+    const auto sends_before = session.input_sends();
+    const auto frames_before = transport.sent_count();
+
+    // Simulate TcpIo::wait running ScreenGate::service inside every write.
+    unsigned reentries = 0;
+    transport.on_send = [&]() -> aa::core::Result<void> {
+        ++reentries;
+        return gate.service(3, session, outlet, set_input);
+    };
+    ASSERT_TRUE(gate.service(3, session, outlet, set_input));
+    transport.on_send = {};
+
+    EXPECT_GT(reentries, 0u);
+    EXPECT_TRUE(gate.closed_at(3));
+    EXPECT_EQ(session.input_sends(), sends_before + 2u);
+    EXPECT_EQ(transport.sent_count(), frames_before + 3u);
+    // Final frame on the wire must be video native focus (channel 99), after input (channel 104).
+    EXPECT_EQ(transport.last_sent()[0], static_cast<std::byte>(99));
+}
+
+TEST(ScreenGate, HideDuringFingerDownSendDeliversTouchUpBeforeNativeFocus) {
+    using aa::ipc::InputEvent;
+    using aa::ipc::TouchAction;
+    using aa::ipc::TouchEvent;
+
+    aa::session::test::MapTrustStore trust;
+    const aa::trust::PhoneIdentity phone{"hide-during-down-send"};
+    trust.set(phone, aa::trust::Decision::approved);
+    aa::session::test::ManualClock clock;
+    wiredtest::CaptureSink capture;
+    aa::diagnostics::Diagnostics diagnostics{capture};
+    wiredtest::ScriptedTransport transport;
+    VideoOutlet outlet{[](const std::string&) {}};
+    aa::app::WiredSessionConfig config;
+    config.lifecycle.link = aa::session::LinkKind::wireless;
+    config.input_enabled = true;
+    config.input = aa::input::CapabilityDescriptor::bench_defaults();
+    aa::app::WiredSession session{{trust, clock, diagnostics}, config};
+    ASSERT_TRUE(session.configure(wiredtest::golden_services()));
+    ASSERT_TRUE(session.register_av_sink(p::ChannelRole::video, outlet));
+    session.attach_transport(&transport);
+    auto owned = std::make_unique<wiredtest::FakeHandshakeCipher>();
+    auto* cipher = owned.get();
+    session.attach_cipher(std::move(owned));
+    ASSERT_TRUE(session.apply(aa::session::Event::start_discovery));
+    ASSERT_TRUE(session.phone_discovered(phone));
+    ASSERT_TRUE(session.apply(aa::session::Event::transport_ready));
+    wiredtest::walk_auth(session, transport);
+    ASSERT_TRUE(session.authenticated());
+    ASSERT_TRUE(session.announce_services());
+
+    const auto receive = [&](std::uint8_t channel, std::vector<std::byte> payload) {
+        auto frames = tr::encode_message({channel, tr::MessageKind::specific, std::move(payload)},
+                                         tr::Encryption::encrypted, cipher);
+        ASSERT_TRUE(frames);
+        for (auto& frame : frames.value()) transport.push_inbound(std::move(frame));
+        ASSERT_TRUE(session.poll_transport());
+    };
+
+    aa::tools::ScreenGate gate{true};
+    aa::tools::ScreenInputQueue queue;
+    const auto set_input = [&](bool visible) {
+        std::vector<InputEvent> releases;
+        (void)queue.set_visible(visible, !visible ? &releases : nullptr);
+        if (!visible && !releases.empty()) {
+            gate.defer_releases(std::move(releases));
+        }
+    };
+    ASSERT_TRUE(gate.service(1, session, outlet, set_input));
+    ASSERT_NO_FATAL_FAILURE(receive(99, p::encode(p::AvSinkSetup{p::AvSinkCodec::h264}).value()));
+    ASSERT_NO_FATAL_FAILURE(receive(99, p::encode(p::AvSinkStart{-7, 0}).value()));
+    ASSERT_TRUE(session.apply(aa::session::Event::negotiation_succeeded));
+    auto pair = videotest::make_pair({});
+    ASSERT_TRUE(pair.has_value());
+    outlet.install(std::move(pair.value().producer));
+    ASSERT_TRUE(gate.service(2, session, outlet, set_input));
+    ASSERT_TRUE(gate.visible());
+
+    const InputEvent down{TouchEvent{100, 120, TouchAction::down}};
+    queue.push(down);
+    const auto popped = queue.pop();
+    ASSERT_TRUE(popped.has_value());
+
+    // Hide arrives inside the finger-down write itself.
+    bool hid_during_send = false;
+    transport.on_send = [&]() -> aa::core::Result<void> {
+        if (!hid_during_send) {
+            hid_during_send = true;
+            return gate.service(3, session, outlet, set_input);
+        }
+        return {};
+    };
+    ASSERT_TRUE(session.submit_input(*popped));
+    transport.on_send = {};
+    ASSERT_TRUE(hid_during_send);
+    EXPECT_FALSE(gate.visible());
+    EXPECT_FALSE(gate.closed_at(3));
+
+    const auto sends_after_down = session.input_sends();
+    const auto frames_after_down = transport.sent_count();
+    ASSERT_TRUE(gate.service(3, session, outlet, set_input));
+    EXPECT_TRUE(gate.closed_at(3));
+    EXPECT_EQ(session.input_sends(), sends_after_down + 1u);
+    EXPECT_EQ(transport.sent_count(), frames_after_down + 2u);
+    EXPECT_EQ(transport.last_sent()[0], static_cast<std::byte>(99));
 }
 
 TEST(ScreenGate, InputQueueMultiTouchPreservesAllAcceptedReleasesInOrder) {

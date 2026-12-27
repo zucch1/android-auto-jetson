@@ -55,23 +55,23 @@ class ScreenInputQueue final {
             }
         }
         dropped_ += queue_.size();
-        queue_.clear();
-        non_move_queued_ = 0;
-        touch_held_ = false;
-        last_touch_x_ = 0;
-        last_touch_y_ = 0;
-        held_keys_.clear();
-        touch_suppressed_ = false;
-        suppressed_keys_.clear();
-        delivered_touch_held_ = false;
-        delivered_touch_x_ = 0;
-        delivered_touch_y_ = 0;
-        delivered_keys_.clear();
+        clear_queue_and_held_locked();
         return dropped_;
     }
     std::uint64_t set_visible(bool visible,
                               std::vector<ipc::InputEvent> *delivered_releases = nullptr) {
         return set_gate(visible, 0, delivered_releases);
+    }
+    // New link on the same screen gate: drop queued events and held state from
+    // the retired link while keeping gate visibility, epoch, and open token.
+    void reset_link() {
+        std::lock_guard lock(mutex_);
+        dropped_ += queue_.size();
+        clear_queue_and_held_locked();
+    }
+    void count_drop() {
+        std::lock_guard lock(mutex_);
+        ++dropped_;
     }
     [[nodiscard]] std::uint64_t dropped() const {
         std::lock_guard lock(mutex_);
@@ -149,6 +149,21 @@ class ScreenInputQueue final {
             keys.erase(keys.begin());
         }
         keys.push_back(keycode);
+    }
+
+    void clear_queue_and_held_locked() {
+        queue_.clear();
+        non_move_queued_ = 0;
+        touch_held_ = false;
+        last_touch_x_ = 0;
+        last_touch_y_ = 0;
+        held_keys_.clear();
+        touch_suppressed_ = false;
+        suppressed_keys_.clear();
+        delivered_touch_held_ = false;
+        delivered_touch_x_ = 0;
+        delivered_touch_y_ = 0;
+        delivered_keys_.clear();
     }
 
     [[nodiscard]] bool evict_oldest_move_locked() {
@@ -295,9 +310,14 @@ class ScreenInputQueue final {
         if (key->pressed) {
             erase_key(suppressed_keys_, key->keycode);
             const bool already_held = contains_key(held_keys_, key->keycode);
-            const std::size_t new_reserve =
-                (already_held || held_keys_.size() >= kMaxHeldKeys) ? 0u : 1u;
-            if (non_move_queued_ + held_keys_.size() + new_reserve + kTouchReserve + 1u >
+            const bool evicting_oldest = !already_held && held_keys_.size() >= kMaxHeldKeys;
+            // Evicting the oldest held key queues its key-up plus the new press
+            // (2 queued, 0 net reserve change). A brand-new held key queues 1
+            // and reserves 1 (2 total). A repeat queues 1 and reserves 0.
+            const std::size_t events_to_queue = evicting_oldest ? 2u : 1u;
+            const std::size_t new_reserve = (!already_held && !evicting_oldest) ? 1u : 0u;
+            if (non_move_queued_ + held_keys_.size() + new_reserve + kTouchReserve +
+                    events_to_queue >
                 kMaxQueued) {
                 ++dropped_;
                 if (!already_held) {
@@ -305,15 +325,23 @@ class ScreenInputQueue final {
                 }
                 return;
             }
-            if (queue_.size() >= kMaxQueued && !evict_oldest_move_locked()) {
-                ++dropped_;
-                if (!already_held) {
-                    insert_key_bounded(suppressed_keys_, key->keycode, kMaxQueued);
+            while (queue_.size() + events_to_queue > kMaxQueued) {
+                if (!evict_oldest_move_locked()) {
+                    ++dropped_;
+                    if (!already_held) {
+                        insert_key_bounded(suppressed_keys_, key->keycode, kMaxQueued);
+                    }
+                    return;
                 }
-                return;
             }
-            if (!already_held) {
-                insert_key_bounded(held_keys_, key->keycode, kMaxHeldKeys);
+            if (evicting_oldest) {
+                const auto oldest = held_keys_.front();
+                held_keys_.erase(held_keys_.begin());
+                queue_.push_back(ipc::KeyEvent{oldest, false});
+                ++non_move_queued_;
+                held_keys_.push_back(key->keycode);
+            } else if (!already_held) {
+                held_keys_.push_back(key->keycode);
             }
             queue_.push_back(event);
             ++non_move_queued_;
@@ -456,9 +484,13 @@ public:
     // True once the gate has locally closed AND sent native focus on the wire
     // for this exact odd close generation.
     [[nodiscard]] bool closed_at(std::uint64_t generation) const noexcept {
-        return !visible_ && !native_pending_ && generation != 0 && (generation % 2 == 1) &&
-               generation_ == generation;
+        return !visible_ && !native_pending_ && pending_releases_.empty() && generation != 0 &&
+               (generation % 2 == 1) && generation_ == generation;
     }
+    void defer_releases(std::vector<ipc::InputEvent> releases) {
+        pending_releases_.insert(pending_releases_.end(), releases.begin(), releases.end());
+    }
+    void clear_pending_releases() noexcept { pending_releases_.clear(); }
 
     template<class SetInput>
     core::Result<void> service(std::uint64_t generation, app::WiredSession& session,
@@ -468,7 +500,8 @@ public:
             generation_ = generation; // First explicit show on an already visible screen.
             return {};
         }
-        if (generation == generation_ && show == visible_ && !native_pending_) {
+        if (generation == generation_ && show == visible_ && !native_pending_ &&
+            pending_releases_.empty()) {
             // The phone can stop its encoder in native focus. On a return
             // before AV START, wait until the new stream accepts IDR nudges.
             if (!idr_pending_ || !session.video_projecting() ||
@@ -492,6 +525,14 @@ public:
             return {};
         }
         if (video.idr_dispatching()) return {};
+        if (!pending_releases_.empty()) {
+            // Move out before sending so a re-entrant I/O checkpoint inside
+            // submit_input() cannot send any release twice.
+            auto releases = std::exchange(pending_releases_, {});
+            for (const auto& release : releases) {
+                (void)session.submit_input(release);
+            }
+        }
         if (std::exchange(native_pending_, false)) {
             if (auto result = session.set_screen_visible(false); !result && !show) return result;
         }
@@ -512,6 +553,7 @@ private:
     bool visible_{true};
     bool native_pending_{};
     bool idr_pending_{};
+    std::vector<ipc::InputEvent> pending_releases_{};
 };
 
 } // namespace aa::tools
