@@ -519,6 +519,8 @@ def main(argv: list[str]) -> int:
     parser.add_argument("--provenance")
     parser.add_argument("--display-env")
     parser.add_argument("--interval", type=int, default=5)
+    parser.add_argument("--comparison-only", action="store_true",
+                        help="run only the 1800 s comparison stage, leaving 7200 s qualification outstanding")
     parser.add_argument("--quiet-seconds", type=float, default=300)
     parser.add_argument("--maintenance-wait-s", type=seconds_option("--maintenance-wait-s"),
                         default=aa_host_preflight.DEFAULT_MAINTENANCE_WAIT_S,
@@ -590,11 +592,12 @@ def _preflight(args: argparse.Namespace, seconds: int, stop: StopFlag) -> tuple[
 
 
 def _chain(args: argparse.Namespace, stop: StopFlag, children: list[subprocess.Popen]) -> int:
+    stages = STAGES[:1] if getattr(args, "comparison_only", False) else STAGES
     if not wait_quiet(args.quiet_seconds, args.out / "pre-soak-idle.jsonl", sleep=stop.sleep) or stop:
-        _not_run(args, STAGES, "chain interrupted before the first stage")
+        _not_run(args, stages, "chain interrupted before the first stage")
         return 128 + (stop.signum or signal.SIGTERM)
     print("PRE-SOAK IDLE PASS", flush=True)
-    for index, seconds in enumerate(STAGES):
+    for index, seconds in enumerate(stages):
         name = f"stage-{seconds}s"
         blocked_here, launched, record, why = False, False, {}, []
         if stop:
@@ -625,7 +628,7 @@ def _chain(args: argparse.Namespace, stop: StopFlag, children: list[subprocess.P
             if blocked_here:
                 _not_run(args, (seconds,), f"{name} BLOCKED by the host preflight: "
                          + "; ".join(record["reasons"]))
-            _not_run(args, STAGES[index + 1:], f"{name} did not pass (rc {code})")
+            _not_run(args, stages[index + 1:], f"{name} did not pass (rc {code})")
         # Checked after any marker write: a stop that came while the block markers
         # were written still wins, and its marker replaces them with both reasons.
         if stop:  # sticky: an interruption wins the exit code, whatever else also happened
@@ -634,15 +637,15 @@ def _chain(args: argparse.Namespace, stop: StopFlag, children: list[subprocess.P
             _not_run(args, (seconds,), "; ".join(
                 [f"{name} interrupted ({signal.Signals(stop.signum).name}); its stage was stopped"
                  " or not started", *why]))
-            _not_run(args, STAGES[index + 1:], f"{name} was interrupted")
+            _not_run(args, stages[index + 1:], f"{name} was interrupted")
             return 128 + stop.signum
         if code != 0:
             return code
     # The single point where the chain completes: never with a stop pending.
     if stop:
-        last = f"stage-{STAGES[-1]}s"
+        last = f"stage-{stages[-1]}s"
         _retire_interrupted(args, last, [], 0, stop)
-        _not_run(args, STAGES[-1:], f"{last} interrupted ({signal.Signals(stop.signum).name}) "
+        _not_run(args, stages[-1:], f"{last} interrupted ({signal.Signals(stop.signum).name}) "
                  "before the chain completed; its result was demoted")
         return 128 + stop.signum
     print("CHAIN COMPLETE", flush=True)

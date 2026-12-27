@@ -57,7 +57,7 @@ if(NOT CMAKE_CROSSCOMPILING)
     # presentation pacing join (aa_video_pacing), and the #186 per-transport audio gate and named
     # video setups.
     foreach(suite v3_av_contract cutoff_poll catch_up_loss moving_map soak_chain host_preflight
-                  video_pacing audio_gate video_setup)
+                  video_pacing audio_gate video_setup live_matrix)
         add_test(NAME wired_perf_${suite} COMMAND "${Python3_EXECUTABLE}" -B
             "${CMAKE_SOURCE_DIR}/tests/perf/test_${suite}.py")
         set_tests_properties(wired_perf_${suite} PROPERTIES TIMEOUT 180)

@@ -41,6 +41,15 @@ SETUPS = {setup.name: setup for setup in (
 )}
 
 
+# Explicit comparison paths never inherit the automatic path or a fallback offer.
+LIVE_PROFILES = {"720p30": "1280x720@30:h264", "1080p30": "1920x1080@30:h264",
+                 "1080p60": "1920x1080@60:h264"}
+for row, profile in LIVE_PROFILES.items():
+    for path in ("software", "nvdec_cpu", "gpu_upload", "gpu_zero_copy"):
+        name = f"{row}-{path}"
+        SETUPS[name] = VideoSetup(name, profile, offer=profile, video_path=path)
+
+
 def profile_name(event: dict) -> str:
     """The profile of a receiver ``video_profile`` record, as the setups spell it."""
     return f"{event.get('width')}x{event.get('height')}@{event.get('fps')}:{event.get('codec')}"
@@ -90,3 +99,8 @@ def gap(record: object, name: str) -> str | None:
     if setup.video_path is not None and seen["presented_paths"] != [setup.video_path]:
         return "path"
     return None
+
+
+if __name__ == "__main__":
+    import sys
+    sys.exit(0 if sys.argv[1:] and sys.argv[1] in SETUPS else 2)

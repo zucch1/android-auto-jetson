@@ -13,7 +13,7 @@
 #   --phone-serial SERIAL (or AA_PHONE_SERIAL): a passing
 #   tools/wired-qa/aa_drive_smoke.py result from that same phone, attached on
 #   --port, for the same binaries and video setup (#137).
-#   Optional --video-setup gpu-1080p60 (default: default), as in that smoke.
+#   Optional --video-setup NAME (default: default), as in that smoke.
 #   Every live stage drives the moving-map workload and needs --media-uri URI
 #   and --media-component PKG/ACTIVITY (the player the cleanup stops and
 #   verifies; optional --media-type, --geo-uri): media for the whole stage,
@@ -180,9 +180,9 @@ while (($# > 0)); do
         --video-pacing) VIDEO_PACING=1; shift ;;
         --video-setup)
             require_value "$@"
-            # The names in tools/perf/aa_video_setup.py; both values are safe in the remote command.
-            if [[ ! "$2" =~ ^(default|gpu-1080p60)$ ]]; then
-                echo "usage error: --video-setup must be default or gpu-1080p60" >&2
+            # Use the same allowlist as the collector before interpolating into ssh.
+            if ! "$PY" -B "$TOOL_DIR/aa_video_setup.py" "$2"; then
+                echo "usage error: unknown --video-setup" >&2
                 exit 2
             fi
             VIDEO_SETUP="$2"; video_setup_args=()

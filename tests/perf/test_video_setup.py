@@ -139,8 +139,8 @@ def test_the_chain_passes_the_setup_to_each_stage() -> None:
 
 
 def test_the_launcher_gates_on_the_setup_and_forwards_it() -> None:
-    launcher = (ROOT / "tools/perf/aa-projection-perf.sh").read_text(encoding="utf-8")
-    assert f"^({'|'.join(video_setup.SETUPS)})$" in launcher, "the launcher's names drifted"
+    for name in video_setup.SETUPS:
+        subprocess.run([sys.executable, "-B", str(ROOT / "tools/perf/aa_video_setup.py"), name], check=True)
     with tempfile.TemporaryDirectory(prefix="video-setup-") as directory:
         root = Path(directory)
         stub_dir, log = launcher_fixture.stub_ssh(root)

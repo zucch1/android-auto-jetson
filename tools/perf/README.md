@@ -29,6 +29,8 @@ tools/perf/
   aa_soak_chain.py                 the 1800 s + 7200 s soak chain
   aa_synthetic_matrix.py           #85's synthetic matrix: a generated clip on every
                                    video path of the test display, no phone
+  aa_live_matrix.py                #85's wired live matrix: runs drive smoke + 1800 s
+                                   comparison per video path on the Jetson with a phone
   aa_remote_stop.sh                stops a collector run on the target and confirms
                                    its cleanup (phone restore fallback)
   audio-write-completed.schema.json receiver audio_write_completed event schema
@@ -440,7 +442,7 @@ ctest --preset host-dev -R 'wired_perf|wired_drive_smoke|wireless_qa_transport' 
 
 `cmake/WiredPerf.cmake` registers the full host perf/soak CTest suite (30+
 entries), including `wired_perf_{schema,nominal,budget_fail,duration,contract,collector,media_timing,readiness}`
-alongside `wired_perf_{receiver_timing,startup_repair,measurement_freeze,av_sync,display_sources,stall_dropouts,log_integrity_parser,display_disconnect,frozen,active_window,collector_frozen,display_exit_after_complete,collector_gaps,v3_av_contract,cutoff_poll,catch_up_loss,moving_map,soak_chain,host_preflight,video_pacing,audio_gate}`,
+alongside `wired_perf_{receiver_timing,startup_repair,measurement_freeze,av_sync,display_sources,stall_dropouts,log_integrity_parser,display_disconnect,frozen,active_window,collector_frozen,display_exit_after_complete,collector_gaps,v3_av_contract,cutoff_poll,catch_up_loss,moving_map,soak_chain,host_preflight,video_pacing,audio_gate,video_setup,live_matrix}`,
 `wired_perf_remote_stop_{launcher,fallback,production_budget}`,
 `wired_drive_smoke_{1..4}`, `wireless_qa_transport_{1..4}`, and the suites
 described below. No live hardware is required.

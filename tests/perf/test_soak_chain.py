@@ -80,6 +80,15 @@ def test_both_stages_run_with_the_moving_map_workload_and_the_soak_phone() -> No
         assert chain.STAGES == (1800, 7200)
 
 
+def test_comparison_stops_after_the_same_1800s_stage() -> None:
+    with tempfile.TemporaryDirectory(prefix="soak-chain-") as directory:
+        root = Path(directory)
+        code, output = run(root, "--comparison-only", "--video-setup", "720p30-nvdec_cpu")
+        assert code == 0, output
+        command, = calls(root)
+        assert "--duration 1800s" in command and "--video-setup 720p30-nvdec_cpu" in command
+
+
 def test_a_failed_stage_stops_the_chain() -> None:
     with tempfile.TemporaryDirectory(prefix="soak-chain-") as directory:
         root = Path(directory)
