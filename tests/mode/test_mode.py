@@ -7,6 +7,7 @@ import io
 import json
 import os
 from pathlib import Path
+import pwd
 import re
 import signal
 import stat
@@ -366,6 +367,13 @@ class Proofs(Installation):
         self.put("proc/net/unix", "Num       RefCount Protocol Flags    Type St Inode Path\n"
                                   "0: 00000003 00000000 00000000 0001 03 46231\n"
                                   "0: 00000002 00000000 00010000 0001 01 100 /run/user/1000/bus\n")
+        user = pwd.getpwuid(os.getuid())
+        self.records = {kind: (Path(user.pw_dir.lstrip("/")) / retire.STATE / f"last-run-{kind}",
+                               Path(f"run/user/{user.pw_uid}/aa-last-run-{kind}")) for kind in ("wireless", "wired")}
+        for record, started in self.records.values():
+            (m.ROOT / record).unlink(missing_ok=True)
+            (m.ROOT / started).unlink(missing_ok=True)
+        self.record("wireless")
         (m.ROOT / "var/lib/aa-system-helper").mkdir(parents=True, exist_ok=True)
         (m.ROOT / "var/lib/aa-system-helper/ap.credentials.new").unlink(missing_ok=True)
 
@@ -374,6 +382,18 @@ class Proofs(Installation):
 
     def silent(self, key):
         (self.answers / key).unlink()
+
+    def record(self, kind, started="a" * 16, **changes):
+        """The last run's record as RunRecord.hpp writes it. By default all sound adds up."""
+        fields = {"version": 1, "state": "closed", "boot": "b" * 36, "run": "a" * 16, "lost_runs": 0,
+                  "sound_tail": "played", **dict.fromkeys(retire.COUNTS, 0), "sound_decoded": 1000,
+                  "sound_stretched": 5, "sound_handed_over": 900, "sound_trimmed": 50, "sound_compressed": 15,
+                  "sound_discarded": 40, "pictures_dropped": 3, **changes}
+        if fields["state"] == "open":
+            fields = dict(list(fields.items())[:5])
+        self.put(self.records[kind][0], "".join(f"{key} {value}\n" for key, value in fields.items()))
+        if started:
+            self.put(self.records[kind][1], started + "\n")
 
     def run_program(self, name, *args):
         out, err = io.StringIO(), io.StringIO()
@@ -449,6 +469,19 @@ class Proofs(Installation):
             ("video-input-retired", "still open", put("proc/net/unix", unix + "video.sock\n")),
             ("video-input-retired", "still open", put("proc/net/unix", unix + "input.sock\n")),
             ("video-input-retired", "unknown layout", put("proc/net/unix", "other\n")),
+            ("audio-accounted", "contradict", lambda: self.record("wireless", sound_discarded=39)),
+            ("audio-accounted", "contradict", lambda: self.record("wired", sound_decoded=0)),
+            ("audio-accounted", "no receiver run", lambda: [(m.ROOT / one).unlink() for one in self.records["wireless"]]),
+            ("audio-accounted", "could not write its record", lambda: (m.ROOT / self.records["wireless"][0]).unlink()),
+            ("audio-accounted", "of an older run", lambda: self.record("wireless", started="c" * 16)),
+            ("audio-accounted", "of an older run", lambda: self.record("wired", started="")
+                or self.put(self.records["wired"][1], "")),
+            ("audio-accounted", "unknown layout", lambda: self.record("wireless", input_dropped=-1)),
+            ("audio-accounted", "unknown layout", lambda: self.record("wireless", version=2)),
+            ("audio-accounted", "could not be read", put(self.records["wireless"][0], "")),
+            ("audio-accounted", "could not be read", put(self.records["wireless"][0], f"state closed\n{PHONE}\n")),
+            ("audio-accounted", "not a small file", put(self.records["wireless"][0], "x" * 5000)),
+            ("audio-accounted", "could not be read", self.linked_record),
         ))
 
     def test_the_helper_line_is_the_one_a_switch_accepts(self):
@@ -471,17 +504,50 @@ class Proofs(Installation):
                     self.assertTrue(err.startswith(f"retire-{role}: {claim}: "), err)
                     self.assertIn(reason, err)
                 self.quiet()
-                self.assertEqual(self.run_program("retire-helper", NONCE, "managed")[0], 0)
+                self.assertEqual(self.run_program("retire-" + role, NONCE, "managed")[0], 0)
 
-    def test_the_receiver_is_never_proven_without_its_record(self):
+    def linked_record(self):
+        record = m.ROOT / self.records["wireless"][0]
+        record.rename(record.with_name("elsewhere"))
+        record.symlink_to("elsewhere")
+
+    def receiver_proof(self):
         with self.switching():
             status, out, err = self.run_program("retire-receiver", NONCE, "standalone")
-        self.assertEqual((status, out), (1, ""))
-        self.assertIn("audio-accounted: the receiver leaves no record", err)
+        self.assertEqual((status, out), (0, f"{NONCE} receiver {m.PROOFS['receiver']}\n"), err)
+        return err
+
+    def test_the_receiver_line_is_the_one_a_switch_accepts(self):
+        for kinds in (("wireless",), ("wireless", "wired")):
+            for kind in kinds:
+                self.record(kind)
+            for _ in range(2):  # a rerun reads the same
+                self.assertEqual(self.receiver_proof(), "")
+        self.record("wireless", started="")  # after a reboot
+        self.assertEqual(self.receiver_proof(), "")
+
+    def test_what_a_killed_run_lost_is_said_and_not_refused(self):
+        for kind, changes, sound, drops in (
+                ("wired", {"state": "open"}, "the sound of the wired receiver's last run", True),
+                ("wireless", {"lost_runs": 2}, "the sound of 2 earlier wireless run(s)", True),
+                ("wireless", {"sound_tail": "unknown"}, "an output that failed", False)):
+            with self.subTest(changes):
+                self.quiet()
+                self.record(kind, **changes)
+                for _ in range(2):
+                    lines = self.receiver_proof().splitlines()
+                    self.assertEqual(len(lines), 1 + drops, lines)
+                    self.assertIn("audio-accounted: unknown: ", lines[0])
+                    self.assertIn(sound, lines[0])
+                status, out, _ = self.run_program("retire-receiver", "--check")
+                self.assertEqual((status, out.count(": clear"), out.count("; unknown: ")), (0, 4, 1 + drops))
+
+    def test_a_killed_run_is_not_unknown_while_something_is_open(self):
+        self.record("wireless", state="open")
+        self.put("proc/net/unix", "Num RefCount Protocol Flags Type St Inode Path\n"
+                                  "0: 2 0 10000 5 01 7 /run/user/1000/android-auto-receiver/video.sock\n")
         status, out, _ = self.run_program("retire-receiver", "--check")
-        self.assertEqual(status, 1)
-        self.assertEqual([line.split(":")[1].strip() for line in out.splitlines()],
-                         ["clear", "not clear", "clear", "not clear"])
+        self.assertEqual((status, out.count("socket is still open"), out.count("unknown")), (1, 2, 0))
 
     def test_a_kernel_without_rfcomm_has_no_bootstrap(self):
         (m.ROOT / "sys/kernel/debug/bluetooth/rfcomm").unlink()
@@ -555,6 +621,9 @@ class Proofs(Installation):
                              ("nm/Files.cpp", '"ap.credentials.new"'),
                              ("bluez_adapter/Platform.hpp", f'kAaUuid = "{retire.AA_PROFILE}"')):
             self.assertIn(wanted, (helper / path).read_text())
+        record = (helper.parents[1] / "tools/RunRecord.hpp").read_text()
+        for name in ("version 1", "lost_runs", "sound_tail", "last-run-", "aa-last-run-", *retire.COUNTS):
+            self.assertIn(name, record)
         self.assertRegex((helper / "bluez_adapter/Hfp.cpp").read_text(),
                          re.escape('kAaUuid, "Android Auto", ' + retire.AA_CHANNEL + ","))
 

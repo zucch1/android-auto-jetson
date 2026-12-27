@@ -7,6 +7,7 @@
 #include <aa/ipc/StateFile.hpp>
 
 #include "fakes.hpp"
+#include "../../tools/RunRecord.hpp"
 #include "../trust/syscall_faults.hpp"
 
 #include <algorithm>
@@ -19,6 +20,7 @@
 #include <map>
 #include <string>
 #include <system_error>
+#include <thread>
 #include <tuple>
 #include <utility>
 #include <variant>
@@ -378,6 +380,133 @@ TEST(StateFileWriter, ANewerPendingSaveClearsAnUnreportedFailure) {
     ASSERT_TRUE(writer.save("two"));
     EXPECT_EQ(writer.state(), aa::ipc::SaveState::pending);
     EXPECT_FALSE(writer.take_failure());
+}
+
+using aa::tools::RecordedRun;
+using aa::tools::RunRecord;
+
+std::string field(const std::string& text, const std::string& name) {
+    const auto at = text.find("\n" + name + " ");
+    if (at == std::string::npos) return {};
+    const auto from = at + name.size() + 2;
+    return text.substr(from, text.find('\n', from) - from);
+}
+
+struct RecordFiles final {
+    TempDir dir;
+    std::filesystem::path store{dir.path / "approved-phones.json"};
+    std::filesystem::path marker{dir.path / "started"};
+    [[nodiscard]] std::string record(const char* kind = "wired") const {
+        return read(dir.path / (std::string{"last-run-"} + kind));
+    }
+};
+
+TEST(RunRecord, OpenBeforeTheRunAndClosedWithItsTotalsAfter) {
+    for (const auto* kind : {"wired", "wireless"}) {
+        SCOPED_TRACE(kind);
+        RecordFiles files;
+        {
+            RunRecord record{files.store, kind, kAnyDisk, files.marker};
+            RecordedRun run{record};
+            const auto until = std::chrono::steady_clock::now() + kAnyDisk;
+            while (files.record(kind).empty()) { // open() itself waits only a moment
+                ASSERT_LT(std::chrono::steady_clock::now(), until);
+                std::this_thread::sleep_for(std::chrono::milliseconds{5});
+            }
+            EXPECT_EQ(field(files.record(kind), "state"), "open");
+            EXPECT_EQ(field(files.record(kind), "run") + "\n", read(files.marker));
+            aa::audio::AudioAccount sound;
+            sound.stats.frames_decoded = 100;
+            sound.stats.frames_retained = 90;
+            sound.stats.frames_discarded = 10;
+            run.totals.add_sound(sound);
+            run.totals.add_sound(sound); // the next projection of the same process
+            run.totals.pictures_dropped = 7;
+            run.totals.input_dropped = 3;
+        }
+        const auto text = files.record(kind);
+        EXPECT_EQ(field(text, "state"), "closed");
+        EXPECT_EQ(field(text, "run") + "\n", read(files.marker));
+        EXPECT_EQ(field(text, "sound_tail"), "played");
+        EXPECT_EQ(field(text, "sound_decoded"), "200");
+        EXPECT_EQ(field(text, "sound_handed_over"), "180");
+        EXPECT_EQ(field(text, "sound_discarded"), "20");
+        EXPECT_EQ(field(text, "pictures_dropped"), "7");
+        EXPECT_EQ(field(text, "input_dropped"), "3");
+        EXPECT_EQ(field(text, "lost_runs"), "0");
+    }
+}
+
+TEST(RunRecord, ARunWithoutItsTotalsStaysOpenAndTheNextOnesCountIt) {
+    RecordFiles files;
+    const auto unfinished = [&] { // as a killed process leaves it
+        RunRecord record{files.store, "wired", kAnyDisk, files.marker};
+        RecordedRun run{record};
+        run.totals.add_sound(std::nullopt);
+    };
+    const auto whole = [&] {
+        RunRecord record{files.store, "wired", kAnyDisk, files.marker};
+        const RecordedRun run{record};
+    };
+    whole();
+    EXPECT_EQ(field(files.record(), "lost_runs"), "0");
+    unfinished();
+    EXPECT_EQ(field(files.record(), "state"), "open");
+    unfinished();
+    whole();
+    whole();
+    EXPECT_EQ(field(files.record(), "state"), "closed");
+    EXPECT_EQ(field(files.record(), "lost_runs"), "2");
+    // Of another boot: nothing of it can still be queued.
+    auto text = files.record();
+    text.replace(text.find("boot ") + 5, 36, std::string(36, 'a'));
+    write(files.dir.path / "last-run-wired", text);
+    std::filesystem::remove(files.marker);
+    whole();
+    EXPECT_EQ(field(files.record(), "lost_runs"), "0");
+}
+
+TEST(RunRecord, AStalledDiskHoldsNeitherTheStartNorTheEnd) {
+    RecordFiles files;
+    { RunRecord record{files.store, "wired", kAnyDisk, files.marker}; const RecordedRun run{record}; }
+    const auto before = files.record();
+    faults::ScopedStall stall;
+    const auto from = std::chrono::steady_clock::now();
+    {
+        RunRecord record{files.store, "wired", std::chrono::milliseconds{50}, files.marker};
+        const RecordedRun run{record};
+    }
+    EXPECT_LT(std::chrono::steady_clock::now() - from, std::chrono::seconds{2});
+    // The old record is still there, and the marker tells it from this run's.
+    EXPECT_EQ(files.record(), before);
+    EXPECT_NE(field(before, "run") + "\n", read(files.marker));
+    // The writer that was left behind ends with the disk; wait for its file.
+    stall.release();
+    const auto until = std::chrono::steady_clock::now() + kAnyDisk;
+    while (field(files.record(), "run") + "\n" != read(files.marker) ||
+           field(files.record(), "state") != "closed") {
+        ASSERT_LT(std::chrono::steady_clock::now(), until);
+        std::this_thread::sleep_for(std::chrono::milliseconds{5});
+    }
+}
+
+TEST(RunRecord, AFullDiskLeavesAnOldRecordThatTheMarkerDisowns) {
+    RecordFiles files;
+    const auto whole = [&] {
+        RunRecord record{files.store, "wired", kAnyDisk, files.marker};
+        const RecordedRun run{record};
+    };
+    whole();
+    const auto before = files.record();
+    {
+        const faults::ScopedFault full{faults::Fault::temp_fsync};
+        whole();
+    }
+    EXPECT_EQ(files.record(), before);
+    EXPECT_NE(field(before, "run") + "\n", read(files.marker));
+    whole();
+    EXPECT_EQ(field(files.record(), "run") + "\n", read(files.marker));
+    EXPECT_EQ(field(files.record(), "lost_runs"), "1");
 }
 
 TEST(DayNightSettings, UnwritableFileChangesNothing) {

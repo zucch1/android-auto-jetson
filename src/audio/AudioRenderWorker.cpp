@@ -522,6 +522,7 @@ AudioRenderWorker::submit(const protocol::MessageView& message, channels::AvDeli
     }
     if (!reopening && bypass_since_ && bypass_epoch_ == session_epoch_) {
         ++bypass_dropped_;
+        ++chunks_undecoded_;
         note_unacked_locked(*role);
         completed_.push_back(id);
         auto observation = credit_event(channels::AvCreditEvent::granted, id);
@@ -908,6 +909,11 @@ core::Result<void> AudioRenderWorker::finish() {
 std::optional<RouterReport> AudioRenderWorker::final_report() const {
     std::lock_guard lock(mutex_);
     return final_report_;
+}
+
+std::optional<AudioAccount> AudioRenderWorker::final_account() const {
+    std::lock_guard lock(mutex_);
+    return final_account_;
 }
 
 channels::AvObservation
@@ -1829,6 +1835,9 @@ void AudioRenderWorker::run(RouterConfig config, const OpenRouter& open) {
         std::lock_guard lock(mutex_);
         router_ = nullptr;
         final_report_ = local_router.report();
+        final_account_ = AudioAccount{accumulate_router_stats(lifetime, final_report_->stats),
+                                      !failure_ && sink_reopens == 0};
+        final_account_->stats.chunks_undecoded += chunks_undecoded_;
         stopped_ = true;
         cv_.notify_all();
     }

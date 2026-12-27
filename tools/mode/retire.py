@@ -14,6 +14,7 @@ import os
 from pathlib import Path
 import pwd
 import re
+import stat
 import subprocess
 import sys
 import time
@@ -28,17 +29,16 @@ AP_UUID = "589c713e-9d8b-452a-9e53-f1f4289ee035"     # src/helper/nm/Platform.hp
 AP_TABLE = "aa_receiver_ap"                          # src/helper/nm/Commands.cpp
 AA_PROFILE = "4de17a00-52cb-11e6-bdf4-0800200c9a66"  # src/helper/bluez_adapter/Platform.hpp
 AA_CHANNEL = "8"                                     # src/helper/bluez_adapter/Hfp.cpp
+STATE = ".local/state/android-auto-receiver"          # the receiver unit's %S/android-auto-receiver
 SOCKETS = ("/android-auto-receiver/video.sock", "/android-auto-receiver/input.sock")
+COUNTS = ("sound_decoded", "sound_stretched", "sound_handed_over", "sound_trimmed", "sound_compressed",
+          "sound_discarded", "sound_packets_undecoded", "pictures_dropped", "input_dropped")
 TIME_WAIT = "06"  # both sides closed the connection
 deadline = float("inf")
 
 
 class Unproven(Exception):
     """A plain reason. It never quotes a tool, whose output can name a phone or a network."""
-
-
-class NoRecord(Unproven):
-    """No look at the machine can settle this one: the receiver would have to write it down."""
 
 
 def require(ok, why):
@@ -180,8 +180,12 @@ def profile_absent():
 
 
 # ---- retire-receiver -----------------------------------------------------------
+def session_user():
+    return pwd.getpwuid(int(text(CONFIG + "/session.uid")))
+
+
 def streams_closed():
-    user = pwd.getpwuid(int(text(CONFIG + "/session.uid")))
+    user = session_user()
     objects = json.loads(tool("setpriv", f"--reuid={user.pw_uid}", f"--regid={user.pw_gid}", "--clear-groups",
                               "pw-dump", XDG_RUNTIME_DIR=f"/run/user/{user.pw_uid}"))
     require(any(one["type"] == "PipeWire:Interface:Core" for one in objects), "PipeWire's state could not be read")
@@ -197,8 +201,64 @@ def streams_closed():
                 "an Android Auto program is still connected to the sound server")
 
 
+def written(path, uid):
+    """A small file of the session user, or None. Root reads it, so it must be exactly that."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        return None
+    with open(fd, "rb") as file:
+        info = os.fstat(fd)
+        require(stat.S_ISREG(info.st_mode) and info.st_uid == uid and info.st_size <= 4096,
+                "a record of the receiver is not a small file of the session user")
+        return file.read(4096).decode("ascii")
+
+
+def last_runs():
+    """What each receiver program wrote about its last run (tools/RunRecord.hpp)."""
+    user = session_user()
+    runs = {}
+    for kind in ("wireless", "wired"):
+        record = written(ROOT / user.pw_dir.lstrip("/") / STATE / f"last-run-{kind}", user.pw_uid)
+        # In memory, so it is there even when the disk took nothing. It ends with the boot or the login.
+        started = written(ROOT / f"run/user/{user.pw_uid}/aa-last-run-{kind}", user.pw_uid)
+        if record is None and started is None:
+            continue  # this program never ran
+        require(record is not None, f"the {kind} receiver's last run could not write its record")
+        lines = [line.split(" ") for line in record.splitlines()]
+        run = dict(lines)
+        numbers = ["lost_runs", *(COUNTS if run["state"] == "closed" else ())]
+        require(len(run) == len(lines) and run["version"] == "1" and run["state"] in ("open", "closed") and
+                re.fullmatch(r"[0-9a-f-]{36}", run["boot"]) and re.fullmatch(r"[0-9a-f]{16}", run["run"]) and
+                (run["state"] == "open" or run["sound_tail"] in ("played", "unknown")) and
+                all(re.fullmatch(r"[0-9]{1,20}", run[name]) for name in numbers),
+                f"the {kind} receiver's record has an unknown layout")
+        require(started is None or started.strip() == run["run"],
+                f"the {kind} receiver's record is of an older run; its last one could not write")
+        runs[kind] = {**run, **{name: int(run[name]) for name in numbers}}
+    require(runs, "no receiver run has left a record; start the receiver once and stop it")
+    return runs
+
+
+def unknown(runs, what):
+    """What nobody can know any more. It is said, and may pass only when nothing of a run can still be going on."""
+    lost = [f"the {what} of the {kind} receiver's last run" for kind, run in runs.items() if run["state"] == "open"]
+    if lost:
+        streams_closed()
+        sockets_closed()
+    return lost + [f"the {what} of {run['lost_runs']} earlier {kind} run(s) of its boot"
+                   for kind, run in runs.items() if run["lost_runs"]]
+
+
 def audio_accounted():
-    raise NoRecord("the receiver leaves no record of what became of the sound it had queued")
+    runs = last_runs()
+    for kind, run in runs.items():
+        require(run["state"] == "open" or
+                run["sound_decoded"] + run["sound_stretched"] == run["sound_handed_over"] + run["sound_trimmed"] +
+                run["sound_compressed"] + run["sound_discarded"],
+                f"the {kind} receiver's sound totals contradict each other")
+    return unknown(runs, "sound") + [f"the last sound the {kind} receiver gave to an output that failed"
+                                     for kind, run in runs.items() if run.get("sound_tail") == "unknown"]
 
 
 def focus_retired():
@@ -214,10 +274,14 @@ def focus_retired():
                     "a connection on the projection port is still open or closing")
 
 
-def video_input_retired():
+def sockets_closed():
     for row in table("proc/net/unix", "Num"):
         require(len(row) < 8 or not row[7].endswith(SOCKETS), "the video or input socket is still open")
-    raise NoRecord("the sockets are closed, but the receiver leaves no record of the pictures and touches it dropped")
+
+
+def video_input_retired():
+    sockets_closed()
+    return unknown(last_runs(), "dropped pictures and touches")
 
 
 CLAIMS = {
@@ -230,35 +294,36 @@ CLAIMS = {
 
 
 def survey(role):
-    """Each claim with the reason it is not proven, or None."""
+    """For each claim the reason it is not proven, or None, and what stays unknown although it is."""
     found = {}
     for claim, look in CLAIMS[role].items():
         try:
-            look()
-            found[claim] = None
+            found[claim] = None, look() or []
         except Unproven as why:
-            found[claim] = why
+            found[claim] = why, []
         except (OSError, ValueError, LookupError, TypeError, AttributeError):
-            found[claim] = Unproven("its evidence could not be read")
+            found[claim] = "its evidence could not be read", []
     return found
 
 
 def prove(role, nonce, target):
     require(re.fullmatch("[0-9a-f]{64}", nonce) and target in ("managed", "standalone"), "wrong arguments")
     fenced()
-    missing = [(claim, why) for claim, why in survey(role).items() if why]
-    if missing:  # name first what an operator can put right
-        claim, why = min(missing, key=lambda one: isinstance(one[1], NoRecord))
-        raise Unproven(f"{claim}: {why}")
+    found = survey(role)
+    for claim, (why, _) in found.items():
+        require(not why, f"{claim}: {why}")
     fenced()
+    for claim, (_, lost) in found.items():  # beside the proof, whose line is fixed
+        for one in lost:
+            print(f"retire-{role}: {claim}: unknown: {one}", file=sys.stderr)
     print(nonce, role, *CLAIMS[role])
 
 
 def check(role):
     found = survey(role)
-    for claim, why in found.items():
-        print(f"{claim}: {f'not clear: {why}' if why else 'clear'}")
-    return int(any(found.values()))
+    for claim, (why, lost) in found.items():
+        print(f"{claim}: {f'not clear: {why}' if why else '; '.join(['clear', *('unknown: ' + one for one in lost)])}")
+    return int(any(why for why, _ in found.values()))
 
 
 def main(name, *args):

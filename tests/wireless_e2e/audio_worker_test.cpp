@@ -437,6 +437,7 @@ TEST(WirelessAudioWorker, StallBypassTriggersAndReopensOnWriteError) {
     std::size_t acks_at_bypass = 0;
     std::size_t acks_after_resume = 0;
     std::size_t ack_baseline = 0;
+    std::optional<audio::AudioAccount> account;
 
     {
         StdoutCapture capture;
@@ -483,9 +484,19 @@ TEST(WirelessAudioWorker, StallBypassTriggersAndReopensOnWriteError) {
         }
         audio.stop();
         finish_ok = audio.finish().has_value();
+        account = audio.final_account();
         logging.log.finish();
         output = capture.stop();
     }
+
+    // Four packets of 2400 frames were accepted. Each was decoded, by either
+    // route, or counted as never decoded; the failed write's frames are discarded.
+    ASSERT_TRUE(account);
+    const auto& sound = account->stats;
+    EXPECT_EQ(sound.frames_decoded + 2400U * sound.chunks_undecoded, 4U * 2400U);
+    EXPECT_GE(sound.frames_discarded, 240U);
+    EXPECT_EQ(sound.frames_decoded, sound.frames_retained + sound.frames_trimmed + sound.frames_discarded);
+    EXPECT_FALSE(account->tail_known) << "the first sink failed";
 
     EXPECT_TRUE(ready_ok);
     EXPECT_TRUE(entered_ok);

@@ -2620,7 +2620,15 @@ TEST(WirelessAudioRuntime, AckSendDropRetiresRecoverablyWhileOwnerCancelCleanAnd
         StdoutCapture c;
         wr::Runtime rt{wrx, *helper.value(), bus.value(), vserv.value(), iserv.value(),
                        media, wid, Clock::now() - 1ms, std::nullopt, {}, std::nullopt};
+        aa::tools::RunTotals totals;
+        totals.input_dropped = 1;  // of an earlier projection of this process
+        rt.totals = &totals;
+        rt.queued_input.push(ipc::KeyEvent{3, true});
         EXPECT_EQ(rt.run(), 0);
+        EXPECT_TRUE(totals.complete);
+        EXPECT_TRUE(totals.tail_known);
+        EXPECT_EQ(totals.input_dropped, 2U);
+        EXPECT_EQ(totals.pictures_dropped, 0U);
         EXPECT_FALSE(rt.failed);
         EXPECT_FALSE(wr::running.load());
         const std::string clean_log = c.stop();
@@ -2638,6 +2646,8 @@ TEST(WirelessAudioRuntime, AckSendDropRetiresRecoverablyWhileOwnerCancelCleanAnd
         wr::Media bad_media{bad_worker};
         wr::Runtime rt{wrx, *helper.value(), bus.value(), vserv.value(), iserv.value(),
                        bad_media, wid, Clock::now() + 10s, std::nullopt, {}, std::nullopt};
+        aa::tools::RunTotals totals;
+        rt.totals = &totals;
         const auto role = proto::ChannelRole::media_audio;
         bad_worker.invalidate(role, 55);
         ASSERT_TRUE(bad_worker.submit({{role, 55, {-1LL}}, wiredtest::pcm_unit()}, {role, 55, 55, 1}));
@@ -2647,6 +2657,8 @@ TEST(WirelessAudioRuntime, AckSendDropRetiresRecoverablyWhileOwnerCancelCleanAnd
         EXPECT_TRUE(rt.failed);
         EXPECT_TRUE(rt.stopping);
         EXPECT_EQ(rt.run(), 1);
+        EXPECT_TRUE(totals.complete);
+        EXPECT_FALSE(totals.tail_known);
         const std::string err_log = c.stop();
         EXPECT_NE(err_log.find("\"detail\":\"audio_sink_failure\""), std::string::npos) << err_log;
         bad_worker.stop();

@@ -124,6 +124,8 @@ RouterStats accumulate_router_stats(const RouterStats& lifetime, const RouterSta
     out.frames_shed += lifetime.frames_shed;
     out.frames_compressed += lifetime.frames_compressed;
     out.frames_stretched += lifetime.frames_stretched;
+    out.frames_discarded += lifetime.frames_discarded;
+    out.chunks_undecoded += lifetime.chunks_undecoded;
     out.playout_overflows += lifetime.playout_overflows;
     out.frames_overflowed += lifetime.frames_overflowed;
     out.playout_retimes += lifetime.playout_retimes;

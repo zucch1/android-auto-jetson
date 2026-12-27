@@ -108,9 +108,8 @@ Retirement includes cancellation or drain of output, and all pending GPU work.
 Never substitute a static success hook for backend evidence on hardware.
 Only the disposable host test supplies simulated owners.
 
-**A switch cannot complete yet, in either direction.** `retire-receiver` always
-refuses (see [what is not provable](#not-provable-yet)) and infotainment has
-no `retire-infotainment`. Do not start one outside a disposable image: it would
+**A switch cannot complete yet, in either direction.** Infotainment has no
+`retire-infotainment`. Do not start one outside a disposable image: it would
 stay in `switching`, where nothing starts and going back needs the same proofs.
 
 ### What each claim rests on
@@ -131,9 +130,9 @@ is a refusal, with one reason on stderr.
 | `bootstrap-closed` | The kernel's RFCOMM list has no socket on channel 8, the Android Auto service, in any state. A hands-free link on another channel does not matter. |
 | `profile-absent` | No adapter of the current BlueZ owner offers the Android Auto UUID. The phone's own list of services does not count. BlueZ has the same bus owner before and after. |
 | `streams-closed` | The session user's PipeWire (`pw-dump`) has no client and no stream of an `aa-*` program. |
-| `audio-accounted` | **Not provable yet.** |
+| `audio-accounted` | The [run record](#the-run-record) of each receiver program that ran: `closed`, and its sound adds up. |
 | `focus-retired` | The phone link is gone, so no focus message is due (§2.3): no USB device is in accessory mode, and no TCP socket is left on the projection port except in `TIME_WAIT`. A phone can stay in accessory mode after the receiver ends. Unplug it. |
-| `video-input-retired` | No `video.sock` or `input.sock` exists in the kernel's socket table, listening or accepted, so nothing can be forwarded. **The count of what was dropped is not provable yet.** |
+| `video-input-retired` | No `video.sock` or `input.sock` exists in the kernel's socket table, listening or accepted, so nothing can be forwarded. The [run record](#the-run-record) has the number of dropped pictures and input events. |
 
 `retire-helper --check` and `retire-receiver --check` print every claim without
 a switch. Run them as root after stopping the services, before switching. They
@@ -144,26 +143,56 @@ table stays, and no helper can start during `switching` to remove it. When
 `ap-inactive` is clear, remove the table by hand with
 `nft delete table inet aa_receiver_ap` and retry the switch.
 
-### Not provable yet
+### The run record
 
 §2.3 wants every queued sound frame accounted for, and queued pictures and
-input dropped and counted. The receiver has these numbers only in memory, and
-they are gone when it stops. Closed streams and sockets say nothing about them.
+input dropped and counted. Closed streams and sockets say nothing about that,
+so each receiver program writes one small record of its last run
+(`tools/RunRecord.hpp`) next to `approved-phones.json`:
 
-The smallest change that would prove both claims is one record per receiver
-run, in the receiver's state directory. The process that owns the
-phone session writes it durably with `open` and the boot ID before it opens
-its sound output or sockets. After the sound output has finished and the
-sockets are closed it replaces it with `closed` and the totals: sound frames
-decoded, handed over, trimmed and discarded, and pictures and input dropped.
-`retire-receiver` would then require a `closed` record whose sound frames add
-up. The sound counters exist already (`RouterStats`, `audio_stop_discarded`). The
-picture and input counts need collecting on both transports.
+- `last-run-wireless`: the packaged supervisor, over its whole life, or
+  `aa-wireless-receiver --phone-id`.
+- `last-run-wired`: the supervisor's wired worker, or a standalone `aa-wired-receiver`.
 
-A killed receiver leaves `open`, and no later run can close it during
-`switching`. §4.3 allows such a tail to be recorded as `unknown`. Whether a
-switch may accept `unknown` once the streams are proven closed is the owner's
-decision.
+It says `open`, with the boot and a run number, before the first sound output
+or socket opens. After the last sound output has finished and the sockets are
+closed it says `closed`, with the totals.
+
+**Sound.** All counts are in frames, over every output the run had:
+`decoded + stretched = handed over + trimmed + compressed + discarded`.
+Each number is counted where it happens, so a frame that got lost uncounted
+breaks the sum. Packets dropped before they were decoded are counted as
+packets. Up to about 2 ms that a resampler still held at the end of a stream is
+in neither count. `handed over` means given to the sound server, not heard.
+
+**Pictures and input.** The pictures the receiver dropped, and the input events
+it did not send to the phone, including those still queued at the end.
+
+**Unknown, and said so.** Some of it nobody can know afterwards. These do not
+refuse, but `--check` prints `clear; unknown: ...`, and a real proof prints the
+same on stderr beside its fixed line:
+
+- the last run is still `open`, because it was killed or a sound output never
+  came back. This counts only once its streams and sockets are proven closed.
+- earlier runs of the same boot that left no totals. Their number is carried on
+  in the record, so a later clean run does not hide them.
+- a sound output that failed. What it had already taken may not have played.
+
+**Refused.** No record at all, one that cannot be read, totals that do not add up,
+or a record of an older run.
+
+**A slow or full disk** never holds up a projection. The start waits for the disk
+at most 0.25 s and then goes on, and the write finishes behind it. A run also puts
+its number in `$XDG_RUNTIME_DIR/aa-last-run-*`, which is memory. When the disk
+took nothing, that number does not match the older record, and the proof
+refuses. That file ends with the login or the boot: after a reboot an older
+record is taken as it is, and the run the disk never took stays unmentioned.
+At the end the program waits up to 10 s for the disk, the supervised wired worker
+0.2 s, because the supervisor kills it after 0.75 s. A worker cut off this way stays `open`.
+
+**Run `--check` before every switch.** A refusal here cannot be put right during
+`switching`, because no receiver can start to write a new record. On an
+installation where no receiver has run yet, start it once and stop it first.
 
 ### What retire-infotainment must prove
 

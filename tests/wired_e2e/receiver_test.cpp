@@ -1012,6 +1012,7 @@ TEST(WiredReceiver, VideoOutletNoConsumerDropsAreNotSent) {
         EXPECT_TRUE(log.starts_with("{\"event\":\"video_ingress\",\"frame\":" +
                                     std::to_string(index + 1) + ",\"observed_ns\":"));
         const auto tail = log.substr(ingress_end + 1);
+        EXPECT_EQ(outlet.dropped(), static_cast<std::uint64_t>(index) + 1U);
         if (index % 30 == 0) {
             EXPECT_EQ(tail, "{\"event\":\"video_dropped\",\"reason\":\"no_consumer\",\"count\":" +
                                 std::to_string(index + 1) + "}\n" +
@@ -2444,6 +2445,7 @@ struct RuntimeResult {
     int code;
     std::string output;
     std::chrono::steady_clock::duration elapsed;
+    std::string record; // last-run-wired
 };
 
 RuntimeResult run_runtime(bool recovers, int duration_ms = 0, bool quiet = false) {
@@ -2477,8 +2479,27 @@ RuntimeResult run_runtime(bool recovers, int duration_ms = 0, bool quiet = false
     const int code = wired_receiver_main(static_cast<int>(argv.size()), argv.data());
     const auto elapsed = std::chrono::steady_clock::now() - began;
     auto output = captured_receiver_stdout();
+    std::ifstream written{root / "last-run-wired"};
+    std::string record{std::istreambuf_iterator<char>{written}, {}};
     std::filesystem::remove_all(root);
-    return {code, std::move(output), elapsed};
+    return {code, std::move(output), elapsed, std::move(record)};
+}
+
+TEST(WiredReceiver, EveryEndAfterTheSoundOutputWasTriedClosesTheRunRecord) {
+    const auto clean = run_runtime(false, 20, true);
+    EXPECT_EQ(clean.code, 0) << clean.output;
+    EXPECT_TRUE(clean.record.starts_with("version 1\nstate closed\n")) << clean.record;
+    EXPECT_NE(clean.record.find("\nsound_tail played\n"), std::string::npos) << clean.record;
+    EXPECT_NE(clean.record.find("\ninput_dropped 0\n"), std::string::npos) << clean.record;
+    // The record is open here, before the output is.
+    runtime_sink_request_override = [](const auto &) -> aa::audio::detail::SinkOpenOutcome {
+        return {nullptr, {}};
+    };
+    const auto failed = run_runtime(false, 20, true);
+    runtime_sink_request_override = {};
+    EXPECT_EQ(failed.code, 3) << failed.output;
+    EXPECT_TRUE(failed.record.starts_with("version 1\nstate closed\n")) << failed.record;
+    g_running.store(true);
 }
 
 TEST(WiredReceiver, StdoutLogFailureConvertsCleanMainExitAndPreservesEarlyFailure) {

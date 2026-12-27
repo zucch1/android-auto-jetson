@@ -5,6 +5,7 @@
 #endif
 #include "../day_night_event.hpp"
 #include "../json_stdout.hpp"
+#include "../RunRecord.hpp"
 #include "../media_playout_options.hpp"
 #include "../video_capabilities.hpp"
 #include "../video_handoff.hpp"
@@ -395,6 +396,7 @@ struct ResumableControl final {
     std::atomic<bool> link_live{false};
     bool consumer_stopped{false};
     std::optional<std::chrono::steady_clock::time_point> deadline{};
+    std::optional<aa::tools::RunRecord> record{}; // one run per session
 
     // The session's link is live and a consumer stop ends it.
     bool stop_session() {
@@ -929,6 +931,16 @@ int receiver_session(int argc, char **argv, ResumableControl &resumable) {
     aa::session::SteadyClock clock{};
     aa::input::CapabilityDescriptor input = aa::input::CapabilityDescriptor::bench_defaults();
 
+    if (!resumable.record) {
+        // The supervisor kills a worker that takes 750 ms to end.
+        resumable.record.emplace(store_file, "wired",
+                                 supervisor_pid ? std::chrono::milliseconds{200}
+                                                : aa::tools::RunRecord::kExitWait,
+                                 aa::tools::installed_run_marker(store_file, "wired"));
+    }
+    // Declared before the sound output and the sockets, so it closes the record
+    // after them on every way out.
+    aa::tools::RecordedRun recorded_run{*resumable.record};
     aa::audio::RouterConfig audio_config = pcm_router_config(
         audio_backend,
         aa::core::Nanoseconds{playout.audio_playout_ms * 1'000'000LL},
@@ -1248,6 +1260,7 @@ int receiver_session(int argc, char **argv, ResumableControl &resumable) {
 #endif
     std::atomic<std::int64_t> active_ms{-1};
     std::atomic<bool> session_failed{false};
+    std::uint64_t input_unsent{0}; // session thread, then read after its join
     std::atomic<bool> admitted{managed_screen_gate};
     std::mutex gate_mutex;
     std::condition_variable gate_cv;
@@ -1820,8 +1833,12 @@ int receiver_session(int argc, char **argv, ResumableControl &resumable) {
                     break;
                 }
                 while (auto event = input_queue.pop()) {
-                    if (managed_screen_gate && !screen_gate.visible()) break;
+                    if (managed_screen_gate && !screen_gate.visible()) {
+                        ++input_unsent;
+                        break;
+                    }
                     const auto outcome = session.submit_input(*event);
+                    if (!outcome) ++input_unsent;
                     const bool ui_command = test_live_ui_config && aa::ipc::test_video_ui_command(*event);
                     if (ui_command) {
                         if (!outcome) {
@@ -2089,6 +2106,10 @@ int receiver_session(int argc, char **argv, ResumableControl &resumable) {
              ",\"input_dropped\":" + std::to_string(input_queue.dropped()) +
              // Compare with the silence limit; -1 means no ping was answered (#504).
              ",\"slowest_ping_ms\":" + std::to_string(session.slowest_ping().value_or(std::chrono::milliseconds{-1}).count()) + "}");
+    recorded_run.totals.add_sound(audio_sink.final_account());
+    recorded_run.totals.pictures_dropped = video_outlet.dropped();
+    // With what was still queued.
+    recorded_run.totals.input_dropped = input_queue.set_visible(false) + input_unsent;
     if (const auto *writer = aa::wired_receiver::active_stdout_log.load();
         writer && writer->latched_error()) {
         runtime_failed = true;

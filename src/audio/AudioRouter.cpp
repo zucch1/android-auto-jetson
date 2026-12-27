@@ -1049,6 +1049,21 @@ struct AudioRouter::Impl final {
         return frames;
     }
 
+    // Throws away what the role has pending, and counts it. A run not placed yet
+    // counts as it was decoded: its rate correction is not in the stats either.
+    void discard_pending(std::size_t role) {
+        for (const auto& run : pending[role]) {
+            report.stats.frames_discarded +=
+                run.placed ? run.frames - run.trimmed - run.consumed : run.decoded_frames;
+            if (run.awaiting) { ++report.stats.chunks_undecoded; }
+        }
+        pending[role].clear();
+    }
+
+    void discard_all_pending() {
+        for (std::size_t role = 0; role < kRoleCount; ++role) { discard_pending(role); }
+    }
+
     // Decoders whose buffered output belongs to a cancelled stream: restarted
     // before their next decode (lossless; see AudioRouter::cancel_pending).
     std::array<bool, kRoleCount> decoder_stale{};
@@ -1998,10 +2013,8 @@ core::Result<void> AudioRouter::pump() {
     }
     if (!schedule_ok) {
         // Rejected discontinuity: the batch is discarded and no timeline
-        // state, mixer state, sink state or counters change.
-        for (auto& queue : impl_->pending) {
-            queue.clear();
-        }
+        // state, mixer state, sink state or other counters change.
+        impl_->discard_all_pending();
         return Error{ErrorCode::invalid_argument};
     }
     if (scheduled.empty()) {
@@ -2055,10 +2068,8 @@ core::Result<void> AudioRouter::pump() {
     }
     if (!schedule_ok) {
         // Rejected discontinuity: the batch is discarded and no timeline
-        // state, mixer state, sink state or counters change.
-        for (auto& queue : impl_->pending) {
-            queue.clear();
-        }
+        // state, mixer state, sink state or other counters change.
+        impl_->discard_all_pending();
         return Error{ErrorCode::invalid_argument};
     }
 
@@ -2238,7 +2249,7 @@ void AudioRouter::cancel_pending(protocol::ChannelRole role) {
     const auto index = role_of(role);
     if (!index) { return; }
     std::lock_guard lock(impl_->pending_mutex);
-    impl_->pending[role_index(*index)].clear();
+    impl_->discard_pending(role_index(*index));
     impl_->reset_playout(role_index(*index));
     if (std::none_of(impl_->playout.begin(), impl_->playout.end(),
                      [](const auto& state) { return state.anchored; })) {
@@ -2326,7 +2337,7 @@ void AudioRouter::reset_session_timeline() {
     std::lock_guard lock(impl_->pending_mutex);
     if (impl_->closed) { return; }
     for (std::size_t i = 0; i < kRoleCount; ++i) {
-        impl_->pending[i].clear();
+        impl_->discard_pending(i);
         impl_->reset_playout(i);
         ++impl_->generations[i];
     }
@@ -2700,7 +2711,7 @@ core::Result<RenderStep> AudioRouter::render_step() {
         covered_end = std::max(covered_end, entry.end_frame);
     }
     if (!valid) {
-        for (auto& queue : impl_->pending) { queue.clear(); }
+        impl_->discard_all_pending();
         impl_->idle.reset();
         return Error{ErrorCode::invalid_argument};
     }
@@ -3028,7 +3039,11 @@ core::Result<RenderStep> AudioRouter::render_step() {
     std::vector<std::byte> output;
     if (oldest) {
         auto mixed = impl_->mixer.mix(MixFrame{core::Nanoseconds{scheduled_ns}, frames, pieces});
-        if (!mixed) { fail(RenderFailureReason::mixer_error, mixed.error().code()); return mixed.error(); }
+        if (!mixed) {
+            impl_->report.stats.frames_discarded += role_frames;
+            fail(RenderFailureReason::mixer_error, mixed.error().code());
+            return mixed.error();
+        }
         output.assign(mixed.value().pcm.begin(), mixed.value().pcm.end());
     } else {
         output.assign(static_cast<std::size_t>(frames) * frame_bytes, std::byte{0});
@@ -3081,7 +3096,8 @@ core::Result<RenderStep> AudioRouter::render_step() {
         lock.lock();
         diagnostic.discarded_frames = role_frames + impl_->frames_pending();
         fail(RenderFailureReason::sink_write_error, written.error().code());
-        for (auto& queue : impl_->pending) { queue.clear(); }
+        impl_->report.stats.frames_discarded += role_frames;
+        impl_->discard_all_pending();
         impl_->mark_degraded("disabled: routing write failed ("
             + std::string{to_string(written.error().code())} + "); output no longer accepting audio");
         return Error{ErrorCode::audio_sink_unavailable};
@@ -3238,9 +3254,7 @@ void AudioRouter::close(core::Milliseconds drain_timeout) noexcept {
     impl_->sink.reset();
     std::lock_guard lock(impl_->pending_mutex);
     if (impl_->report.stats.playout_target) { impl_->refresh_playout_target(impl_->now_ns()); }
-    for (auto& queue : impl_->pending) {
-        queue.clear();
-    }
+    impl_->discard_all_pending();
 }
 
 [[nodiscard]] RouterState AudioRouter::state() const noexcept {
