@@ -36,6 +36,8 @@ struct WiredCandidate final {
     std::string port;
 };
 
+inline const std::filesystem::path kUsbDevices{"/sys/bus/usb/devices"};
+
 inline std::string usb_attribute(const std::filesystem::path& device, const char* name) {
     std::ifstream file{device / name};
     std::string value;
@@ -50,10 +52,17 @@ inline std::string usb_attribute(const std::filesystem::path& device, const char
 // identity is unique among the approved phones: after a supervisor restart the
 // phone can still be in accessory mode on another port (#240 review P3-6).
 // Candidates are ordered by phone id, then port.
+//
+// `held` names the ports a worker still holds (#520). Their descriptors are
+// not read: the kernel takes the device lock to answer serial, product and
+// manufacturer, so the read would wait as long as a worker's USB reset does.
+// A held port that is still there counts as the phone its worker was started
+// for (phone 0: an enrolment probe, no candidate).
 inline std::vector<WiredCandidate> find_wired_candidates(
     const std::vector<trust::ApprovedPhone>& phones,
     const std::optional<WiredCandidate>& last_candidate = {},
-    const std::filesystem::path& usb_devices = "/sys/bus/usb/devices") {
+    const std::filesystem::path& usb_devices = kUsbDevices,
+    const std::vector<WiredCandidate>& held = {}) {
     const auto accessory_unique = [&](const trust::WiredIdentity& wired) {
         if (wired.aoa_serial.empty()) return false;
         return std::count_if(phones.begin(), phones.end(), [&](const auto& other) {
@@ -70,6 +79,15 @@ inline std::vector<WiredCandidate> find_wired_candidates(
         const auto port = device->path().filename().string();
         if (port.find('-') == std::string::npos || port.find(':') != std::string::npos ||
             port.find_first_not_of("0123456789.-") != std::string::npos) {
+            continue;
+        }
+        const auto holder = std::find_if(held.begin(), held.end(),
+                                         [&](const auto& row) { return row.port == port; });
+        if (holder != held.end()) {
+            if (std::any_of(phones.begin(), phones.end(),
+                            [&](const auto& phone) { return phone.phone_id == holder->phone; })) {
+                found.push_back(*holder);
+            }
             continue;
         }
         const auto serial = usb_attribute(device->path(), "serial");
@@ -101,7 +119,7 @@ inline std::vector<WiredCandidate> find_wired_candidates(
 inline std::optional<WiredCandidate> find_wired_candidate(
     const std::vector<trust::ApprovedPhone>& phones,
     const std::optional<WiredCandidate>& last_candidate = {},
-    const std::filesystem::path& usb_devices = "/sys/bus/usb/devices") {
+    const std::filesystem::path& usb_devices = kUsbDevices) {
     auto found = find_wired_candidates(phones, last_candidate, usb_devices);
     if (found.empty()) return std::nullopt;
     return found.front();
@@ -123,11 +141,13 @@ inline std::string usb_fingerprint(std::string_view vendor, std::string_view pro
 
 // Read-only. Hubs and devices without a serial are skipped (a serial-less phone
 // can never be approved by this flow), and so is every port an approved phone
-// occupies. Whether the device is a phone at all is the probe's question.
+// occupies or a worker holds (`held`, as above). Whether the device is a phone
+// at all is the probe's question.
 inline std::vector<UnknownWired> find_unknown_wired(
     const std::vector<trust::ApprovedPhone>& phones,
-    const std::filesystem::path& usb_devices = "/sys/bus/usb/devices") {
-    const auto approved = find_wired_candidates(phones, {}, usb_devices);
+    const std::filesystem::path& usb_devices = kUsbDevices,
+    const std::vector<WiredCandidate>& held = {}) {
+    const auto approved = find_wired_candidates(phones, {}, usb_devices, held);
     std::error_code error;
     std::vector<UnknownWired> found;
     for (std::filesystem::directory_iterator device{usb_devices, error}, end;
@@ -135,6 +155,9 @@ inline std::vector<UnknownWired> find_unknown_wired(
         const auto port = device->path().filename().string();
         if (port.find('-') == std::string::npos || port.find(':') != std::string::npos ||
             port.find_first_not_of("0123456789.-") != std::string::npos) {
+            continue;
+        }
+        if (std::any_of(held.begin(), held.end(), [&](const auto& row) { return row.port == port; })) {
             continue;
         }
         if (usb_attribute(device->path(), "bDeviceClass") == "09") continue;
@@ -189,8 +212,16 @@ inline void append_screen_arguments(std::vector<std::string>& arguments, const c
 // wireless in seconds, not after 30 s. 5 s still covers an AOA re-enumeration.
 inline constexpr std::chrono::milliseconds kManagedWiredReconnect{5'000};
 
+// One worker process at a time. stop() is bounded (#520): SIGKILL cannot end a
+// worker inside a USB reset until the kernel returns, so such a worker is left
+// exiting() and reaped by a later call. Until then its pid and its USB device
+// are taken, and start() and start_probe() refuse.
 class WiredWorker final {
 public:
+    static constexpr std::chrono::milliseconds kStopGrace{750};
+    // An ordinary worker is gone within this after SIGKILL.
+    static constexpr std::chrono::milliseconds kKillGrace{50};
+
     WiredWorker() = default;
     WiredWorker(const WiredWorker&) = delete;
     WiredWorker& operator=(const WiredWorker&) = delete;
@@ -210,7 +241,8 @@ public:
                              bool night = false,
                              const std::vector<std::string>& runtime_arguments = {},
                              bool managed_screen_gate = false) {
-        if (pid_ > 0) return false;
+        if (alive()) return false;
+        close_handoff();
         int handoff[2]{-1, -1};
         if (::socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, handoff) != 0) {
             return false;
@@ -269,6 +301,7 @@ public:
         ::posix_spawnattr_destroy(&attributes);
         if (started) {
             pid_ = child;
+            held_ = candidate;
             phone_focus_sent_ = true;
             screen_sent_ = managed_screen_gate ? 1 : 0;
             video_handoff_fd_ = handoff[0];
@@ -284,7 +317,8 @@ public:
     // refused identity arrives on fd 3 (receive_candidate).
     [[nodiscard]] bool start_probe(const std::filesystem::path& executable, const std::string& port,
                                    const std::filesystem::path& store) {
-        if (pid_ > 0) return false;
+        if (alive()) return false;
+        close_handoff();
         int handoff[2]{-1, -1};
         if (::socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, handoff) != 0) return false;
         std::vector<std::string> arguments{
@@ -306,6 +340,7 @@ public:
         ::close(handoff[1]);
         if (started) {
             pid_ = child;
+            held_ = {{}, port};
             video_handoff_fd_ = handoff[0];
         } else {
             ::close(handoff[0]);
@@ -313,19 +348,11 @@ public:
         return started;
     }
 
-    // nullopt while the probe runs. Once it has ended (or was never started):
+    // nullopt until the probe has been reaped. Once it has ended (or was never started):
     // the refused identity it reported, if any. The record is read before the
     // channel closes, so a worker that reported and exited is never missed.
     [[nodiscard]] std::optional<std::optional<trust::WiredIdentity>> poll_probe() {
-        if (pid_ > 0) {
-            int status = 0;
-            pid_t result;
-            do {
-                result = ::waitpid(pid_, &status, WNOHANG);
-            } while (result < 0 && errno == EINTR);
-            if (result == 0) return std::nullopt;
-            pid_ = 0;
-        }
+        if (alive()) return std::nullopt;
         std::optional<trust::WiredIdentity> candidate;
         if (video_handoff_fd_ >= 0) candidate = tools::receive_enrol_candidate(video_handoff_fd_);
         close_handoff();
@@ -344,7 +371,8 @@ public:
 
     void clear_location(bool withdraw) {
         if (running() && !tools::clear_worker_location(video_handoff_fd_, withdraw)) {
-            // No proof of withdrawal. Reap the worker before replying.
+            // No proof of withdrawal. Stop the worker before replying: once
+            // it has SIGKILL pending it sends nothing more, reaped or not.
             stop();
         }
     }
@@ -382,8 +410,19 @@ public:
         return tools::send_video_handoff_clear(video_handoff_fd_);
     }
 
-    bool running() {
-        return running(nullptr);
+    // Serving a phone. False once stop() was called, even if it is not reaped.
+    [[nodiscard]] bool running() {
+        if (!alive()) close_handoff();
+        return pid_ > 0 && !stopping_;
+    }
+
+    // Stopped but not confirmed gone. Never blocks; reaps the worker once the
+    // kernel lets it go.
+    [[nodiscard]] bool exiting() { return alive() && stopping_; }
+
+    // The port and phone of a worker that is not confirmed gone (phone 0: probe).
+    [[nodiscard]] std::optional<WiredCandidate> held() {
+        return alive() ? std::optional{held_} : std::nullopt;
     }
 
     // Blocking reap for synchronized tests without timed polling loops.
@@ -394,13 +433,13 @@ public:
         do {
             result = ::waitpid(pid_, &status, 0);
         } while (result < 0 && errno == EINTR);
-        pid_ = 0;
+        gone();
         close_handoff();
         return result > 0;
     }
 
     void request_idr() const {
-        if (pid_ > 0) (void)::kill(pid_, SIGUSR1);
+        if (pid_ > 0 && !stopping_) (void)::kill(pid_, SIGUSR1);
     }
 
     // Apply now (#221): live insets for the running session (content, then
@@ -412,43 +451,50 @@ public:
         return pid_ > 0 && tools::send_video_handoff_keyframe(video_handoff_fd_);
     }
 
+    // SIGTERM, then SIGKILL. Returns within kStopGrace + kKillGrace with the
+    // wait status, or without one when the worker is still exiting() (or had
+    // none to stop). Calling it again while it exits only polls.
     std::optional<int> stop() {
+        using Clock = std::chrono::steady_clock;
         std::optional<int> status;
-        if (!running(&status)) {
-            close_handoff();
-            return status;
-        }
+        const auto exited_by = [&](Clock::time_point until) {
+            while (alive(&status)) {
+                if (Clock::now() >= until) return false;
+                std::this_thread::sleep_for(std::chrono::milliseconds{5});
+            }
+            return true;
+        };
+        const bool poll_only = stopping_;
+        const bool was_alive = alive(&status);
         close_handoff();
+        if (!was_alive || poll_only) return status;
+        stopping_ = true;
         (void)::kill(pid_, SIGTERM);
-        using namespace std::chrono_literals;
-        const auto until = std::chrono::steady_clock::now() + 750ms;
-        while (running(&status) && std::chrono::steady_clock::now() < until) {
-            std::this_thread::sleep_for(10ms);
-        }
-        if (pid_ > 0) {
-            (void)::kill(pid_, SIGKILL);
-            int forced_status = 0;
-            pid_t result;
-            do {
-                result = ::waitpid(pid_, &forced_status, 0);
-            } while (result < 0 && errno == EINTR);
-            if (result == pid_) status = forced_status;
-            pid_ = 0;
-        }
+        if (exited_by(Clock::now() + kStopGrace)) return status;
+        (void)::kill(pid_, SIGKILL);
+        (void)exited_by(Clock::now() + kKillGrace);
         return status;
     }
 
 private:
-    bool running(std::optional<int>* exit_status) {
+    // Polls the child and reaps it when it has ended. The handoff channel stays
+    // open: poll_probe() still reads the record an ended probe left there.
+    bool alive(std::optional<int>* exit_status = nullptr) {
         if (pid_ <= 0) return false;
         int status = 0;
-        const auto result = ::waitpid(pid_, &status, WNOHANG);
+        pid_t result;
+        do {
+            result = ::waitpid(pid_, &status, WNOHANG);
+        } while (result < 0 && errno == EINTR);
+        if (result == 0) return true;
         if (result == pid_ && exit_status != nullptr) *exit_status = status;
-        if (result == pid_ || (result < 0 && errno == ECHILD)) {
-            pid_ = 0;
-            close_handoff();
-        }
-        return pid_ > 0;
+        gone();
+        return false;
+    }
+
+    void gone() noexcept {
+        pid_ = 0;
+        stopping_ = false;
     }
 
     void close_handoff() noexcept {
@@ -459,6 +505,8 @@ private:
     }
 
     pid_t pid_{};
+    bool stopping_{};
+    WiredCandidate held_{};
     bool phone_focus_sent_{true};
     std::uint64_t screen_sent_{};
     int video_handoff_fd_{-1};

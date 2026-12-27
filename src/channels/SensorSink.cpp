@@ -74,4 +74,10 @@ core::Result<bool> SensorSink::set_night_mode(bool night) {
     return true;
 }
 
+void SensorSink::on_channel_close() noexcept {
+    night_mode_requested_ = false;
+    location_period_.reset();
+    last_fix_ = last_send_ = 0;
+}
+
 } // namespace aa::channels

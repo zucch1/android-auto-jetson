@@ -120,6 +120,7 @@ public:
     MessageSink& operator=(MessageSink&&) = delete;
 
     virtual core::Result<void> on_message(const MessageView& message) = 0;
+    virtual void on_channel_close() noexcept {}
 };
 
 } // namespace aa::protocol

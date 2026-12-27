@@ -39,6 +39,7 @@ public:
     void reset() noexcept;
     [[nodiscard]] core::Result<protocol::ChannelOpenResponse>
     open(const protocol::ChannelOpenRequest& request);
+    void close(protocol::ServiceKey service) noexcept;
     [[nodiscard]] bool is_open(protocol::ServiceKey service) const {
         return opened_route(service) != nullptr;
     }

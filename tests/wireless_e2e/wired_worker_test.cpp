@@ -24,11 +24,35 @@
 #include <gtest/gtest.h>
 #include <poll.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <sys/wait.h>
 #include <thread>
 #include <unistd.h>
 
 namespace {
+// While set, no child can be reaped: a SIGKILLed worker the kernel still holds
+// in a USB reset (#520). A blocking wait gives up after 3 s, so code that uses
+// one fails its test instead of hanging it.
+std::atomic<bool> hold_reaping{false};
+} // namespace
+
+extern "C" pid_t waitpid(pid_t pid, int* status, int options) {
+    const auto until = std::chrono::steady_clock::now() + std::chrono::seconds{3};
+    while (hold_reaping.load()) {
+        if ((options & WNOHANG) != 0) return 0;
+        if (std::chrono::steady_clock::now() >= until) break;
+        std::this_thread::sleep_for(std::chrono::milliseconds{5});
+    }
+    return static_cast<pid_t>(::syscall(SYS_wait4, pid, status, options, nullptr));
+}
+
+namespace {
+
+struct HeldReaping final {
+    HeldReaping() { hold_reaping.store(true); }
+    ~HeldReaping() { release(); }
+    void release() { hold_reaping.store(false); }
+};
 
 namespace wr = aa::wireless_receiver;
 namespace wired_rx = aa::wired_receiver;
@@ -681,6 +705,71 @@ TEST(ManagedWiredWorker, StopReapsWorkerAndKeepsTheTwoSupervisorListeners) {
     inherited_input.value().close();
     EXPECT_TRUE(std::filesystem::is_socket(video_path));
     EXPECT_TRUE(std::filesystem::is_socket(input_path));
+}
+
+// #520: SIGKILL does not end a worker the kernel holds. stop() still returns,
+// and nothing else may take its pid or its USB device until it is reaped.
+TEST(ManagedWiredWorker, StopIsBoundedAndNoSecondWorkerStartsWhileAKilledOneIsSlowToExit) {
+    Scratch scratch;
+    ASSERT_FALSE(scratch.path.empty());
+    auto input = aa::ipc::InputServer::listen({(scratch.path / "input.sock").string()}, {aa::ipc::current_uid()});
+    ASSERT_TRUE(input);
+    const auto script = scratch.path / "stuck-worker";
+    std::ofstream{script} << "#!/bin/sh\ntrap '' TERM\nexec sleep 30\n";
+    ASSERT_EQ(::chmod(script.c_str(), 0700), 0);
+    const wr::WiredCandidate phone{{17}, "1-2.3"};
+    wr::WiredWorker worker;
+    const auto start = [&] {
+        return worker.start(script, phone, scratch.path / "store", input.value().native_handle());
+    };
+    ASSERT_TRUE(start());
+
+    HeldReaping held;
+    const auto stop_started = std::chrono::steady_clock::now();
+    EXPECT_FALSE(worker.stop().has_value());
+    EXPECT_LT(std::chrono::steady_clock::now() - stop_started, 2s);
+    EXPECT_FALSE(worker.running());
+    EXPECT_TRUE(worker.exiting());
+    ASSERT_TRUE(worker.held());
+    EXPECT_EQ(worker.held()->port, phone.port);
+    EXPECT_FALSE(start());
+    EXPECT_FALSE(worker.start_probe(script, "1-2.3", scratch.path / "store"));
+    EXPECT_FALSE(worker.poll_probe());
+    // A loop that keeps calling stop() is not slowed down either.
+    const auto again = std::chrono::steady_clock::now();
+    for (int i = 0; i < 20; ++i) EXPECT_FALSE(worker.stop().has_value());
+    EXPECT_LT(std::chrono::steady_clock::now() - again, 500ms);
+
+    held.release();
+    const auto until = std::chrono::steady_clock::now() + 5s;
+    while (worker.exiting() && std::chrono::steady_clock::now() < until) std::this_thread::sleep_for(5ms);
+    EXPECT_FALSE(worker.exiting());
+    EXPECT_FALSE(worker.held());
+    EXPECT_TRUE(start());
+    EXPECT_TRUE(worker.running());
+}
+
+// #520: the kernel answers a string descriptor under the device lock, which a
+// worker's USB reset holds. The scan must not read a port a worker holds.
+TEST(ManagedWiredWorker, ScansDoNotReadThePortAWorkerHolds) {
+    Scratch scratch;
+    ASSERT_FALSE(scratch.path.empty());
+    const auto device = scratch.path / "1-2";
+    ASSERT_TRUE(std::filesystem::create_directory(device));
+    // Opening a FIFO nobody writes blocks, as the kernel would.
+    ASSERT_EQ(::mkfifo((device / "serial").c_str(), 0600), 0);
+    const std::vector<aa::trust::ApprovedPhone> phones{
+        {{17}, aa::trust::WiredIdentity{"18d1", "4ee1", "s", "m", "n", "a", "1-2"},
+         aa::trust::IdentityStrength::serial_backed}};
+    const auto worker = wr::find_wired_candidates(phones, {}, scratch.path, {{{17}, "1-2"}});
+    ASSERT_EQ(worker.size(), 1U);
+    EXPECT_EQ(worker[0].phone.value, 17U);
+    EXPECT_TRUE(wr::find_wired_candidates(phones, {}, scratch.path, {{{}, "1-2"}}).empty());
+    EXPECT_TRUE(wr::find_wired_candidates({}, {}, scratch.path, {{{17}, "1-2"}}).empty());
+    EXPECT_TRUE(wr::find_unknown_wired(phones, scratch.path, {{{}, "1-2"}}).empty());
+    // Unplugged: no longer attached, whoever held it.
+    std::filesystem::remove_all(device);
+    EXPECT_TRUE(wr::find_wired_candidates(phones, {}, scratch.path, {{{17}, "1-2"}}).empty());
 }
 
 TEST(ManagedWiredWorker, LateClientConnectSurvivesFailedFirstWorkerAndReceivesFrameFromSecond) {

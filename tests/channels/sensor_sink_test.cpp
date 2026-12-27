@@ -282,7 +282,49 @@ TEST_F(SensorWire, NegotiatedDynamicSensorIdRoutesOnlyAfterOpenAndIsReset) {
     ASSERT_TRUE(negotiator.open({1, proto::ServiceKey{105}}));
     ASSERT_TRUE(negotiator.dispatch({105, 1, {}, payload}));
     ASSERT_EQ(sent.size(), 2u);
+    negotiator.close(proto::ServiceKey{105});
+    EXPECT_FALSE(negotiator.is_open(proto::ServiceKey{105}));
+    EXPECT_FALSE(negotiator.dispatch({105, 1, {}, payload}));
+    ASSERT_TRUE(negotiator.open({1, proto::ServiceKey{105}}));
+    EXPECT_TRUE(negotiator.is_open(proto::ServiceKey{105}));
+    ASSERT_TRUE(negotiator.dispatch({105, 1, {}, payload}));
+    ASSERT_EQ(sent.size(), 4u);
     negotiator.reset();
     EXPECT_FALSE(negotiator.dispatch({105, 1, {}, payload}));
+}
+
+TEST_F(SensorWire, ChannelCloseEndsSubscriptionsKeepsOfferAndNightModeAndReopenWorks) {
+    ASSERT_TRUE(sink.offer_location(true));
+    sink.preset_night_mode(true);
+    ASSERT_TRUE(submit(request(sensor::SENSOR_NIGHT_MODE, 0)));
+    ASSERT_TRUE(submit(request(sensor::SENSOR_LOCATION, 1000)));
+    EXPECT_TRUE(sink.night_mode_requested());
+    EXPECT_TRUE(sink.location_requested());
+
+    const aa::core::Location fix1{10000, 100, 200, 300};
+    ASSERT_TRUE(sink.poll_location(fix1, 10000).value());
+    const auto count_before_close = sent.size();
+
+    sink.on_channel_close();
+    EXPECT_FALSE(sink.night_mode_requested());
+    EXPECT_FALSE(sink.location_requested());
+    EXPECT_TRUE(sink.night_mode());
+    EXPECT_FALSE(sink.poll_location(aa::core::Location{12000, 101, 201, 300}, 12000).value());
+    EXPECT_EQ(sent.size(), count_before_close);
+
+    // Re-subscribing after channel close still honors the link's location offer
+    // and answers night mode with the saved choice.
+    sent.clear();
+    ASSERT_TRUE(submit(request(sensor::SENSOR_LOCATION, 1000)));
+    expect_response(true);
+    EXPECT_TRUE(sink.location_requested());
+    ASSERT_TRUE(sink.poll_location(fix1, 10000).value());
+    ASSERT_EQ(sent.size(), 2u);
+
+    sent.clear();
+    ASSERT_TRUE(submit(request(sensor::SENSOR_NIGHT_MODE, 0)));
+    ASSERT_EQ(sent.size(), 2u);
+    expect_response(true);
+    expect_batch(1, true);
 }
 } // namespace
