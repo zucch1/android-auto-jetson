@@ -27,6 +27,7 @@
 #include <memory>
 #include <mutex>
 #include <numeric>
+#include <future>
 #include <iostream>
 #include <regex>
 #include <sstream>
@@ -1114,6 +1115,57 @@ TEST(WirelessAudioWorker, CatchUpLifetimeTotalsSurviveRealSinkReopen) {
     }
 }
 
+// #520: replacing a failed sink hangs. Neither the session thread's submit()
+// nor an owner that only polls may wait for it without a limit.
+TEST(WirelessAudioWorker, HungSinkReopenFailsTheWorkerInBoundedTime) {
+    for (const bool by_submit : {true, false}) {
+        SCOPED_TRACE(by_submit);
+        auto gate = std::make_shared<SinkGate>();
+        gate->fail_write_index = 1;
+        std::promise<void> release;
+        std::atomic<unsigned> opens{0};
+        audio::AudioRenderWorker audio{
+            wr::audio_config(audio::SinkBackend::pulse), {},
+            [&, released = release.get_future().share()](const audio::RouterConfig& config) {
+                // Bounded only so that a regression fails instead of hanging.
+                if (++opens > 1) (void)released.wait_for(std::chrono::seconds{5});
+                return fake_router(gate)(config);
+            },
+            audio::AudioRenderWorker::monotonic_now,
+            audio::AudioRenderWorker::kDefaultAckReleaseDrainTimeout, {}, std::chrono::milliseconds{200}};
+        ASSERT_TRUE(audio.ready());
+        const auto role = proto::ChannelRole::media_audio;
+        const std::vector<std::byte> chunk(8192, std::byte{0x33});
+        const auto submit = [&](std::uint64_t seq) {
+            return audio.submit({{role, seq, audio::AudioRenderWorker::monotonic_now()}, chunk}, {role, 0, seq, 7});
+        };
+        ASSERT_TRUE(submit(1));
+        const auto until = std::chrono::steady_clock::now() + std::chrono::seconds{3};
+        while (opens.load() < 2 && std::chrono::steady_clock::now() < until) {
+            std::this_thread::sleep_for(std::chrono::milliseconds{2});
+        }
+        ASSERT_EQ(opens.load(), 2U);
+        const auto began = std::chrono::steady_clock::now();
+        if (by_submit) {
+            const auto refused = submit(2);
+            ASSERT_FALSE(refused);
+            EXPECT_EQ(refused.error().code(), aa::ErrorCode::timeout);
+        } else {
+            while (!audio.failure() && std::chrono::steady_clock::now() < began + std::chrono::seconds{3}) {
+                audio.expire_reopen();
+                std::this_thread::sleep_for(std::chrono::milliseconds{2});
+            }
+        }
+        EXPECT_LT(std::chrono::steady_clock::now() - began, std::chrono::seconds{2});
+        ASSERT_TRUE(audio.failure());
+        EXPECT_EQ(audio.failure()->code(), aa::ErrorCode::timeout);
+        EXPECT_FALSE(audio.wait_exited_for(std::chrono::milliseconds{50}));
+        // The open returns after all: the worker ends without playing on it.
+        release.set_value();
+        EXPECT_TRUE(audio.wait_exited_for(std::chrono::seconds{3}));
+        EXPECT_FALSE(audio.finish());
+    }
+}
 
 // ---- Credit window + playout (owner decision 2026-11-20) --------------------
 

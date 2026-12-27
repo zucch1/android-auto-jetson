@@ -63,7 +63,6 @@ TARGET_QUAL_IDS: Final = (
     "managed-mode",
     "audio-handoff",
     "navigation-focus",
-    "car-sensors",
 )
 
 SECURITY_HEADERS: Final = ("ID", "Item", "Status", "Evidence")

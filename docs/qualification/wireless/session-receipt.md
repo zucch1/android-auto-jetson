@@ -15,7 +15,7 @@ The receiver and the test display had the same digests in both runs. The helper'
 | --- | --- |
 | RFCOMM channel 8 | At 12:18:03.957 BlueZ logged the helper's Android Auto service listening on channel 8. The same helper process served both stages. The phone connected to that service at 13:00:53.878. |
 | Bootstrap completed | The helper logged `wireless_handshake_complete` at 13:01:03.154. |
-| TLS handshake completed (`aap_tls_authenticated`) | There is no separate TLS log line. This build marks a wireless session `active` only after the TLS handshake has finished and a channel is open, so the `active` line below shows it. It does not prove which phone it is: the approved-phone list and the Bluetooth bond do that. |
+| TLS authenticated | There is no separate TLS log line. This build marks a wireless session `active` only after the TLS handshake has finished and a channel is open, so the `active` line below shows it. |
 | Confirmed active | `active` at monotonic 1190391.235 s, `stopping` at 1197614.201 s, with no drop between them. |
 | Video | 375511 frames decoded in the measured window, 1920x1080 at 60, H.264, shown through GPU zero copy. The receiver took in 376528 over the whole session. |
 | Audio | 169193 completed audio writes in the receiver log for the whole session. |

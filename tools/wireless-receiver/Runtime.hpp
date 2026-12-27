@@ -23,6 +23,10 @@
 #include <thread>
 
 namespace aa::wireless_receiver {
+// A healthy worker is gone 2 s after stop() (AudioRenderWorker::kStopDrain)
+// plus closing the sink.
+inline constexpr std::chrono::milliseconds kAudioStopLimit{5'000};
+
 inline void on_signal(int) { running.store(false); }
 
 struct Runtime final {
@@ -187,6 +191,7 @@ struct Runtime final {
     }
 
     bool service_audio_failure() {
+        media.audio.expire_reopen();
         const auto error = media.audio.failure();
         if (!error) return false;
         failed = true;
@@ -761,7 +766,12 @@ struct Runtime final {
         }
         if (on_turn_for_test) { on_turn_for_test(false); }
         media.video.close();
-        if (auto finished = media.audio.finish(); !finished) {
+        // finish() joins, which a sound output stuck in open() would make wait
+        // forever. The caller parks such a worker (WirelessAudioLifecycle, #520).
+        const auto finished = media.audio.wait_exited_for(kAudioStopLimit)
+                                  ? media.audio.finish()
+                                  : core::Result<void>{Error{ErrorCode::timeout}};
+        if (!finished) {
             if (!audio_failure_reported) {
                 audio_failure_reported = true;
                 log_line(audio::audio_failure_event_json(

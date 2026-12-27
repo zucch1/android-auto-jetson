@@ -2069,6 +2069,49 @@ TEST(WirelessAudioRuntime, LosslessWindowFourWriteErrorBypassReopensAndResumes) 
     EXPECT_EQ(output.find("\"event\":\"err\""), std::string::npos) << output;
 }
 
+// #520: the sink fails, and opening its replacement never returns. The run
+// still ends, reports the audio timeout, and leaves the worker to its owner.
+TEST(WirelessAudioRuntime, HungSinkReopenDoesNotBlockTheEndOfTheRun) {
+    StdoutCapture capture;
+    std::string output;
+    int exit_code = -1;
+    Clock::duration took{};
+    bool worker_left = false;
+    {
+        RuntimeFixture f;
+        f.gate->fail_first_write = true;
+        std::promise<void> release;
+        std::atomic<unsigned> opens{0};
+        f.custom_open = [&, released = release.get_future().share()](const audio::RouterConfig& config) {
+            // Bounded only so that a regression fails instead of hanging.
+            if (++opens > 1) { (void)released.wait_for(15s); }
+            return make_gated_router(f.gate)(config);
+        };
+        ASSERT_NO_FATAL_FAILURE(f.start(Clock::now() + 30s));
+        ASSERT_TRUE(f.backend->wait_authorized(1));
+        auto phone_res = PhonePeer::connect(f.port);
+        ASSERT_TRUE(phone_res);
+        auto phone = std::move(phone_res).value();
+        ASSERT_NO_FATAL_FAILURE(phone->handshake_and_open_av(-7));
+        ASSERT_TRUE(phone->send_msg(100, av_data_msg(1'000'000'000ULL, pcm_50ms())));
+        const auto until = Clock::now() + 5s;
+        while (opens.load() < 2 && Clock::now() < until) { std::this_thread::sleep_for(2ms); }
+        ASSERT_EQ(opens.load(), 2U);
+        const auto began = Clock::now();
+        wr::running.store(false);
+        exit_code = f.join_runtime();
+        took = Clock::now() - began;
+        worker_left = !f.audio_worker->thread_exited();
+        release.set_value();
+        phone->close();
+    }
+    output = capture.stop();
+    EXPECT_LT(took, wr::kAudioStopLimit + 3s);
+    EXPECT_TRUE(worker_left);
+    EXPECT_EQ(exit_code, 1) << output;
+    EXPECT_NE(output.find("audio_finish"), std::string::npos) << output;
+}
+
 // A reconnect while session 1's window is queued behind a blocked (then failing)
 // write: session 2 starts with the whole window again and none of it is refused.
 TEST(WirelessAudioRuntime, LosslessWindowFourReconnectGivesTheNewSessionItsWholeWindow) {

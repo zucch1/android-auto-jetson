@@ -175,10 +175,12 @@ AudioRenderWorker::AudioRenderWorker(RouterConfig config,
                                      OpenRouter open,
                                      IdleClock idle_clock,
                                      std::chrono::milliseconds ack_release_timeout,
-                                     AudioCreditPolicy credit)
+                                     AudioCreditPolicy credit,
+                                     std::chrono::milliseconds open_limit)
     : telemetry_(std::move(telemetry)),
       idle_clock_(std::move(idle_clock)),
       ack_release_timeout_(std::max(std::chrono::milliseconds{1}, ack_release_timeout)),
+      open_limit_(std::max(std::chrono::milliseconds{1}, open_limit)),
       credit_window_(std::clamp<std::uint32_t>(credit.window, 1, AudioCreditPolicy::kMaxWindow)),
       lossless_(config.playout.enabled && config.playout.lossless),
       capacity_scale_(lossless_ ? lossless_scale(config) + (credit_window_ > 1 ? credit_window_ : 0)
@@ -460,9 +462,12 @@ AudioRenderWorker::submit(const protocol::MessageView& message, channels::AvDeli
     if (telemetry_.on_input) { telemetry_.on_input(message, receiver_input_at); }
     SettlementDiagnostics diagnostics{telemetry_};
     std::unique_lock lock(mutex_);
-    cv_.wait(lock, [&] {
-        return sink_state_ != SinkState::reopening || stopping_ || failure_;
-    });
+    if (sink_state_ == SinkState::reopening &&
+        !cv_.wait_until(lock, reopen_until_, [&] {
+            return sink_state_ != SinkState::reopening || stopping_ || failure_;
+        })) {
+        latch_reopen_timeout_locked();
+    }
     if (failure_) {
         last_queue_rejection_ = failure_queue_rejection_;
         return *failure_;
@@ -1070,6 +1075,17 @@ void AudioRenderWorker::latch(Error error, AudioFailureOrigin origin,
     cv_.notify_all();
 }
 
+void AudioRenderWorker::latch_reopen_timeout_locked() {
+    latch(Error{ErrorCode::timeout}, AudioFailureOrigin::open);
+}
+
+void AudioRenderWorker::expire_reopen() {
+    std::lock_guard lock(mutex_);
+    if (sink_state_ == SinkState::reopening && !failure_ && !stopping_ && Clock::now() >= reopen_until_) {
+        latch_reopen_timeout_locked();
+    }
+}
+
 void AudioRenderWorker::maybe_bypass_locked(core::Nanoseconds now) {
     if (bypass_since_ || !in_flight_ || stopping_ || failure_) { return; }
     // Lossless: the sink may still recover; until the bound that is latency.
@@ -1635,6 +1651,7 @@ void AudioRenderWorker::run(RouterConfig config, const OpenRouter& open) {
                          consecutive_reopens_ < kMaxConsecutiveReopens;
                 if (reopen) {
                     sink_state_ = SinkState::reopening;
+                    reopen_until_ = Clock::now() + open_limit_;
                     if (same_epoch && !bypass_since_) {
                         enter_bypass_locked("sink_write_error");
                     }

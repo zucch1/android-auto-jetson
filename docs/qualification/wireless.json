@@ -44,7 +44,7 @@
     "inputs_forwarded": 56,
     "receipt": {
       "path": "wireless/session-receipt.md",
-      "sha256": "ac248ea0e1066af6984699a5186dc2ac12f3d6883798f698907ab5649f9772cc"
+      "sha256": "002d97deadc3775bf90ba3ab64efb0185267b60e7dda324de2323c083ca72642"
     }
   },
   "performance": {
