@@ -28,6 +28,10 @@ struct Backend::Impl final {
     std::string device;
     bool protected_interface{};
     bool owned_table{};
+    // An install or removal reported failure, which does not prove it had no
+    // effect: ask the kernel before anything else touches the table (#519).
+    // Only ever set while no AP of ours is up.
+    bool table_unsettled{};
     bool reconciled{};
     bool busy{};
     bool quarantined{};
@@ -128,23 +132,46 @@ struct Backend::Impl final {
         if (device.empty() || connection->number_property(device, device_interface, "DeviceType") != 2 ||
             connection->text_property(device, device_interface, "Interface") != policy.interface ||
             !device_idle()) return false;
-        const auto tables = commands->run({"/usr/sbin/nft", "list", "tables", "inet"});
-        if (!tables) return false;
-        if (tables.value().find("table inet aa_receiver_ap\n") != std::string::npos) {
-            const auto table = commands->run({"/usr/sbin/nft", "list", "table", "inet", "aa_receiver_ap"});
-            if (!table) return false;
-            if (table.value().find("comment \"aa-system-helper-v1\"") == std::string::npos ||
-                table.value().find("table inet aa_receiver_ap") == std::string::npos) return false;
+        const auto table = inspect_table();
+        if (table == Table::unknown || table == Table::foreign) return false;
+        if (table == Table::owned) {
             owned_table = protected_interface = true;
             if (!remove_rules()) return false;
         }
         reconciled = true;
         return true;
     }
+    enum class Table { unknown, absent, foreign, owned };
+    Table inspect_table() {
+        const auto tables = commands->run({"/usr/sbin/nft", "list", "tables", "inet"});
+        if (!tables) return Table::unknown;
+        if (tables.value().find("table inet aa_receiver_ap\n") == std::string::npos) return Table::absent;
+        const auto table = commands->run({"/usr/sbin/nft", "list", "table", "inet", "aa_receiver_ap"});
+        if (!table) return Table::unknown;
+        const auto& text = table.value();
+        const auto body = text.find("table inet aa_receiver_ap {");
+        if (body == std::string::npos) return Table::foreign;
+        // The tag must be the table's own comment, ahead of any chain or set:
+        // the same text on a rule inside does not make the table ours.
+        const auto tag = text.find("comment \"aa-system-helper-v1\"", body);
+        return tag != std::string::npos && tag < text.find('{', text.find('{', body) + 1) ? Table::owned : Table::foreign;
+    }
+    bool settle_table() {
+        if (!table_unsettled) return true;
+        const auto table = inspect_table();
+        if (table == Table::unknown) return false;
+        if (table == Table::owned) { owned_table = true; return remove_rules(); }
+        // Absent, or foreign: the atomic install or the removal left nothing of ours.
+        owned_table = protected_interface = quarantined = table_unsettled = false;
+        return true;
+    }
     bool remove_rules() {
         if (!owned_table) return true;
-        if (!commands->run({"/usr/sbin/nft", "-f", "-"}, "delete table inet aa_receiver_ap\n")) return false;
-        owned_table = protected_interface = quarantined = false;
+        if (!commands->run({"/usr/sbin/nft", "-f", "-"}, "delete table inet aa_receiver_ap\n")) {
+            table_unsettled = true;
+            return false;
+        }
+        owned_table = protected_interface = quarantined = table_unsettled = false;
         return true;
     }
     bool quarantine_input() {
@@ -156,6 +183,8 @@ struct Backend::Impl final {
     bool stop() {
         deactivating = false;
         wipe(activation.password); activation.generation = 0;
+        // No AP to shut down and no proof that the table is ours to quarantine.
+        if (table_unsettled) return settle_table();
         if (protected_interface && !quarantined) quarantined = quarantine_input();
         if (!connection || device.empty()) return !protected_interface;
         const auto result = connection->stop(device);
@@ -169,6 +198,7 @@ struct Backend::Impl final {
     bool start(std::uint64_t epoch) {
         deactivating = false;
         const auto deadline = Clock::now() + std::chrono::seconds(5);
+        if (!settle_table()) return false;
         if (!reconciled && !reconcile()) return false;
         if (!connection || !connection->healthy()) return false;
         if (!device_idle()) return false;
@@ -177,7 +207,12 @@ struct Backend::Impl final {
         // earlier activation never admit a station to this one.
         const auto secret = fresh_credentials();
         if (!secret || !current(epoch)) return false;
-        if (!commands->run({"/usr/sbin/nft", "-f", "-"}, firewall(policy))) return false;
+        if (!commands->run({"/usr/sbin/nft", "-f", "-"}, firewall(policy))) {
+            // The rules may be in place: stay protected until stop() settles it.
+            table_unsettled = protected_interface = true;
+            reconciled = false;
+            return false;
+        }
         owned_table = protected_interface = true;
         if (!current(epoch) || Clock::now() >= deadline || !connection->start(policy, secret.value(), device)) return false;
         while (current(epoch) && Clock::now() < deadline) {
