@@ -275,11 +275,14 @@ claimed complete for v1.0:
     [docs/audio-quantum.md](audio-quantum.md))
   - Screen description follow-up ([#86](https://github.com/zucch1/android-auto-jetson/issues/86))
   - 1440p60 qualification ([#79](https://github.com/zucch1/android-auto-jetson/issues/79))
+  - Sync on the real speakers and screen ([#58](https://github.com/zucch1/android-auto-jetson/issues/58#issuecomment-8108017357); owner, 2026-12-26)
   - Open post-v1.0 follow-up ([#61](https://github.com/zucch1/android-auto-jetson/issues/61))
-- **Unsettled milestone items (owner decides before v1.0 freeze):**
-  - Physical A/V sync check ([#58](https://github.com/zucch1/android-auto-jetson/issues/58))
-  - Keeping in-flight wired audio through a stall ([#232](https://github.com/zucch1/android-auto-jetson/issues/232))
-  - Car sensors to Android Auto ([#431](https://github.com/zucch1/android-auto-jetson/issues/431))
+- **In v1.0 without a row above:** car sensors to Android Auto
+  ([#431](https://github.com/zucch1/android-auto-jetson/issues/431)). The owner
+  put them in scope on 2026-12-14; only research is done.
+- **Unsettled milestone item (owner decides before v1.0 freeze):** keeping
+  in-flight wired audio through a stall
+  ([#232](https://github.com/zucch1/android-auto-jetson/issues/232)).
 
 ## Final verification wave (F1-F4)
 
