@@ -265,8 +265,8 @@ Every out-of-scope boundary from the original plan and
 
 ## Follow-ups
 
-The following items are tracked outside v1.0 compliance or remain unsettled
-owner scope decisions per
+The following items are outside v1.0, in v1.0 without a row in the tables
+above, or still waiting for an owner scope decision, per
 [#196](https://github.com/zucch1/android-auto-jetson/issues/196). None are
 claimed complete for v1.0:
 
@@ -279,7 +279,8 @@ claimed complete for v1.0:
   - Open post-v1.0 follow-up ([#61](https://github.com/zucch1/android-auto-jetson/issues/61))
 - **In v1.0 without a row above:** car sensors to Android Auto
   ([#431](https://github.com/zucch1/android-auto-jetson/issues/431)). The owner
-  put them in scope on 2026-12-14; only research is done.
+  [put them in scope on 2026-12-14](https://github.com/zucch1/android-auto-jetson/issues/431#issuecomment-7695942243);
+  only research is done.
 - **Unsettled milestone item (owner decides before v1.0 freeze):** keeping
   in-flight wired audio through a stall
   ([#232](https://github.com/zucch1/android-auto-jetson/issues/232)).
