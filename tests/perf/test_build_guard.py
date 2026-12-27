@@ -29,6 +29,7 @@ beyond the collector's one-second fixture run.
 from __future__ import annotations
 
 import copy
+import hashlib
 import json
 import os
 import shutil
@@ -293,6 +294,8 @@ def test_collector_starts_a_stage_from_an_optimized_build() -> None:
         assert recorded["allow_unoptimized_build"] is False, recorded
         assert recorded["verified_on"] == "target", recorded
         assert recorded["binaries"]["receiver"]["verified"] == "in_build_dir", recorded
+        launched = Path(recorded["binaries"]["receiver"]["launched"]).read_bytes()
+        assert recorded["binaries"]["receiver"]["sha256"] == hashlib.sha256(launched).hexdigest(), recorded
 
 
 def test_collector_override_admits_a_debug_build_for_debugging() -> None:
@@ -348,6 +351,7 @@ def test_binary_from_another_build_is_refused() -> None:
         assert accepted.returncode == 0, accepted.stderr
         verified = json.loads(accepted.stdout)["build"]["binaries"]["receiver"]
         assert verified["verified"] == "identical_copy", verified
+        assert verified["sha256"] == hashlib.sha256(copy_source.read_bytes()).hexdigest(), verified
 
 
 def test_cross_build_binaries_are_derived_from_the_local_build_dir() -> None:

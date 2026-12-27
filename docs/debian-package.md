@@ -28,6 +28,7 @@ A plain `vMAJOR.MINOR.PATCH` Git tag determines a release version; pre-release
 tags such as `v1.0.0-rc1` are ignored. Later commits add
 `+git<distance>.g<hash>`. Untagged history uses `0.0.0+git<count>.g<hash>`.
 Use a clean, detached checkout with full Git history and tags for a release.
+Assembled from a clean checkout, the package names its commit in `X-AA-Source-Commit`.
 Assembly is reproducible from identical staged files and a fixed Git revision.
 With `AA_ENABLE_DEB_PACKAGE=ON`, source, build and every `CMAKE_PREFIX_PATH`
 dependency prefix are remapped in embedded file paths, so a private dependency

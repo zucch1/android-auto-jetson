@@ -1,194 +1,225 @@
 # Installed Jetson qualification runbook (#191)
 
-This runbook covers the live Jetson session for `installed-jetson-e2e` and
-`live-jetson-rollback` in [docs/READINESS.md](../READINESS.md). It is a
-procedure, not evidence. Nothing is claimed qualified until a live run on the
-Jetson and approved phone writes a verified `docs/qualification/installed.json`.
+A procedure, not evidence. It qualifies the installed package for `installed-jetson-e2e` and
+`live-jetson-rollback` in [docs/READINESS.md](../READINESS.md).
 
-Steps that require the owner are marked **`[OWNER: sudo]`**,
-**`[OWNER: credentials]`**, or **`[OWNER: phone]`**.
+- Every step writes its own file into `$session`. If a step fails, repeat that step only.
+- **Lost? Run `python3 -B tools/qualification/installed_probe.py`.** It changes nothing. It prints what
+  is installed, what a rollback would restore, and a `FIX` line with the exact command for each fault.
+- `python3 -B tools/qualification/check_installed.py session "$session"` lists what passed and what is left.
+- **[OWNER]** marks what needs the owner: about 15 minutes in all (5 in section 2, 2 in section 6, 8 in section 7).
 
-Under Decision A, the long wired and wireless soaks run beforehand from the
-candidate build tree without the owner, and `run_installed.py` proves that
-`cmake --install --component receiver-deb --strip` of that same build tree
-produces the exact packaged files. Owner hands-on time on the Jetson is roughly
-15–25 minutes total (setup + short installed smokes/recovery + timed rollback).
-
-## 1. Offline gap check (host, no Jetson contact)
+Run everything on the Jetson as the session user, from a clean checkout of the candidate commit, in a
+terminal where `sudo -n true` works. The candidate must be the newest commit on `main`: once a later source
+change lands, its evidence no longer covers `main`. Paste this into every new terminal:
 
 ```sh
-python3 -B tools/qualification/check_installed.py --plan docs/qualification/installed.json
+cd ~/aa-candidate                          # the candidate checkout; use a short path
+session=~/aa-session; mkdir -p -m 700 "$session"
+stage="$PWD/build/stage"; build="$PWD/build/host-release"; target="$USER@127.0.0.1"
+phone=ADB_SERIAL; approved=NUMBER; alias="PHONE BLUETOOTH NAME"; ap=AP_INTERFACE; port=1-2.1
+state=~/.local/state/android-auto-receiver # approved phones and the credential
+export HU_KEY_PATH=CREDENTIAL_PATH
+export AA_DISPLAY=:0 AA_XAUTHORITY="/run/user/$(id -u)/gdm/Xauthority"; screen="$AA_DISPLAY,$AA_XAUTHORITY"
+media=(--media-uri file:///sdcard/Music/TONE.opus --media-type audio/ogg
+       --media-component org.videolan.vlc/org.videolan.vlc.StartActivity)
+wireless=(--transport wireless --phone-id "$approved" --ap-interface "$ap")
 ```
 
-With today's exports, both `docs/qualification/wired.json` and
-`docs/qualification/wireless.json` must be repeated because neither records the
-installed package digest (`android-auto-receiver.sha256`), the binary hashes
-(`aa-wired-receiver.sha256` / `aa-wireless-receiver.sha256` and
-`aa-dummy-display.sha256`), or `aa-receiver.service`, and `wireless.json` is
-still `PENDING` for fresh pairing enrolment (`#187`).
+## 1. Build packages A and B (no owner)
 
-## 2. Build once and keep both build and staged trees (ARM64 builder)
-
-Build two distinct `arm64` `.deb` packages from clean commits (`pkgA` baseline
-version strictly less than `pkgB` candidate version). For the candidate `pkgB`,
-**keep both `build/host-release` and the staged tree**:
+B is the candidate. A is a commit a little earlier on `main`, and not older than the installed package, or
+APT refuses it. Build B, and **keep `build/host-release` and the stage**:
 
 ```sh
 export SOURCE_DATE_EPOCH="$(git show -s --format=%ct HEAD)"
-cmake --preset host-release -DAA_ENABLE_DEB_PACKAGE=ON
-cmake --build --preset host-release --target receiver-deb-binaries
-stage="$PWD/build/stage-candidate"
+cmake --preset host-release -DAA_ENABLE_DEB_PACKAGE=ON    # add -DAA_ENABLE_GPU_V4L2=ON if the owner chose GPU video
+cmake --build --preset host-release-low-mem --target receiver-deb-binaries
 rm -rf -- "$stage"
-DESTDIR="$stage" cmake --install build/host-release --prefix /usr \
-  --component receiver-deb --strip
+DESTDIR="$stage" cmake --install build/host-release --prefix /usr --component receiver-deb --strip
 tools/packaging/build-deb.py "$stage" build/dist
+cp build/host-release/CMakeCache.txt "$stage/"            # section 6 passes the stage as --build-dir
 ```
 
-Keep `AA_ENABLE_GPU_V4L2` at the owner-approved setting (`#85`); the assembler
-records `X-AA-Source-Commit`, `X-AA-Source-Digest`, and `X-AA-Build-Options`
-without changing any build options. When `AA_ENABLE_GPU_V4L2=OFF`, any soak
-export that reports a GPU video path (`gpu_zero_copy`, `gpu_upload`,
-`gpu_blit`) is rejected.
+Build A the same way in a second checkout. Then set `A=` and `B=` to the two `.deb` paths, here and in the
+block above. With GPU video on, add `--video-setup gpu-1080p60` to every smoke and soak below.
 
-## 3. Pre-session soaks from the candidate build tree (no owner needed)
+## 2. [OWNER] Prepare the Jetson (5 minutes, once)
 
-Run the 30-minute and 2-hour wired and wireless soaks from `build/host-release`
-(required by `aa_build_guard.py`, which checks unstripped build-tree binaries):
-
-```sh
-# Record the unstripped binary hashes that run the soaks:
-sha256sum build/host-release/aa-wired-receiver \
-  build/host-release/aa-wireless-receiver \
-  build/host-release/aa-dummy-display
-```
-
-Pass the generated `--provenance` JSON (which binds `source_commit`,
-`android-auto-receiver.sha256`, `aa-wired-receiver.sha256` /
-`aa-wireless-receiver.sha256`, `aa-dummy-display.sha256`, and both unit
-digests) to `tools/perf/aa_soak_chain.py --provenance ...` /
-`tools/perf/aa-projection-perf.sh --provenance ...`, then update
-`docs/qualification/wired.json` and `docs/qualification/wireless.json`.
-
-## 4. Target prerequisites `[OWNER: sudo]` `[OWNER: credentials]`
-
-Confirm on the Jetson before running the driver (leave `~/Desktop/infotainment`
-untouched for the entire session; git-ignored files are excluded from the
-inventory):
-
-1. Passwordless `sudo -n`, `/etc/android-auto-receiver/ap.conf` (mode `0600`,
-   `jurisdiction-confirmed`), `/etc/android-auto-receiver/session.uid`, and the
-   per-user D-Bus policy fragment are provisioned per [docs/deploy.md](../deploy.md).
-2. **`[OWNER: sudo]`** Apply the documented `journald` retention policy if not
-   yet present (raises the host-wide persistent cap from `200M` to `256M`):
+1. Log limits: run the block in [docs/deploy.md](../deploy.md#host-log-retention-journald). It raises the
+   limit for the whole Jetson from 200M to 256M.
+2. The credential's path, for the service and for the tools that start the receiver over SSH:
    ```sh
-   sudo install -d -m 0755 /etc/systemd/journald.conf.d
-   sudo tee /etc/systemd/journald.conf.d/60-android-auto-receiver.conf >/dev/null <<'EOF'
-   [Journal]
-   SystemMaxUse=256M
-   RuntimeMaxUse=64M
-   MaxRetentionSec=14day
-   RateLimitIntervalSec=30s
-   RateLimitBurst=1000
-   EOF
-   sudo systemctl restart systemd-journald
-   systemd-analyze cat-config systemd/journald.conf
-   journalctl --disk-usage
-   ```
-3. **`[OWNER: credentials]`** Configure the `HU_KEY_PATH` drop-in for the user
-   receiver unit (the Jetson has none configured today; `run_installed.py`
-   checks this before installing anything and never records the path value):
-   ```sh
-   install -d -m 0700 ~/.config/systemd/user/aa-receiver.service.d
-   cat > ~/.config/systemd/user/aa-receiver.service.d/10-hu-key.conf <<'EOF'
-   [Service]
-   Environment=HU_KEY_PATH=%h/.config/android-auto-receiver/hu.pem
-   EOF
+   mkdir -p ~/.config/systemd/user/aa-receiver.service.d
+   printf '[Service]\nEnvironment=HU_KEY_PATH=%s\n' "$HU_KEY_PATH" \
+     > ~/.config/systemd/user/aa-receiver.service.d/10-hu-key.conf
    systemctl --user daemon-reload
+   sed -i "1i export HU_KEY_PATH=$HU_KEY_PATH" ~/.bashrc     # first line: SSH commands stop reading further down
    ```
-4. Note on crash handling (`#89` L15): the probe verifies `LimitCORE=0` and
-   `LimitCORESoft=0` on both packaged services. Whether Apport remains enabled
-   host-wide is an owner decision.
-5. Note on service mode: the packaged `aa-receiver.service` starts in
-   `--pairing-only` mode. A registered consumer (for example `aa-dummy-display`
-   or D-Bus `SetProjectionMode("projection_ready")` + `StartProjection`) is
-   required to make it projection-ready.
+3. Let the tools reach this Jetson over SSH. Accept the host key once; then this must print `ready`:
+   ```sh
+   ssh "$target" 'test -r "$HU_KEY_PATH" && sudo -n true && echo ready'
+   ```
 
-## 5. Timed install, upgrade, installed smokes, and rollback
-
-Run from the host checkout (choose a new `--provenance` path):
+## 3. Prove the build, before anything is installed (no owner)
 
 ```sh
-python3 -B tools/qualification/run_installed.py --live \
-  <user>@<jetson-host> "$pkgA" "$pkgB" \
-  --build-dir "$PWD/build/host-release" \
-  --confirm-jurisdiction US \
-  --provenance "$XDG_RUNTIME_DIR/installed-provenance.json" \
-  --installed-smokes "$XDG_RUNTIME_DIR/installed-smokes.json"
+python3 -B tools/qualification/installed_probe.py --out "$session/before.json"
+python3 -B tools/qualification/check_installed.py prove "$A" "$B" --build-dir "$build" --session "$session"
 ```
 
-Flow and owner pauses:
+This proves that the kept build tree, installed and stripped, gives exactly the files in B. It also checks the
+versions, the credential, the log limits and the helper pin. If it names one of those, repeat that part of section 2. It
+writes `packages.json`, and `provenance.json` for the soaks.
 
-1. **Automated:** verifies `pkgB` metadata and ELF hardening, proves
-   `cmake --install --component receiver-deb --strip` of `--build-dir` produces
-   the exact files inside `pkgB`, checks `HU_KEY_PATH` drop-in on target,
-   records initial package and service states, snapshots
-   `~/Desktop/infotainment` (`before`), times install of `pkgA` and upgrade to
-   `pkgB`, runs full target probes and `--adopt-installed`, writes
-   `--provenance` and a resume checkpoint (`<provenance>.state.json`).
-2. **`[OWNER: phone]` Pause 1 (candidate `pkgB`, validated BEFORE rollback):**
-   - Run the short wired and wireless smokes and recovery checks against the
-     installed `/usr/bin/aa-wired-receiver`, `/usr/bin/aa-wireless-receiver`,
-     and `/usr/bin/aa-dummy-display`, recording their `PASS` results and binary
-     SHA-256 hashes in `$XDG_RUNTIME_DIR/installed-smokes.json`.
-   - Ensure `docs/qualification/wired.json` and `docs/qualification/wireless.json`
-     are updated and bound to `pkgB` (via Decision A `build_binaries` or
-     `packaged_files`).
-   - Restore `aa-receiver.service` and press Enter. The driver loops and
-     re-validates everything **before** rolling back (type `abort` to stop with
-     `pkgB` installed).
-3. **Automated + `[OWNER: phone]` Rollback (timed through restored projection, `< 60 s`):**
-   - Have the display consumer ready to request projection on `pkgA`.
-   - The driver starts the 60 s timer, runs `aa-deploy.sh --rollback`, restarts
-     both services, and polls until `GetState` reports `projecting`, the D-Bus
-     owner's `/proc/<pid>/exe` matches `/usr/bin/aa-wireless-receiver`,
-     `GetVideoSettings` reports `profile.status == "selected"` with a non-empty
-     `effective.path` and `effective.profile`, and a fresh post-rollback journal
-     record is observed.
-4. **Automated restore:** verifies `pkgA` via `--adopt-installed`, takes the
-   final `~/Desktop/infotainment` snapshot, restores `aa-receiver.service` and
-   `aa-system-helper.service` active/enabled states to their pre-run values,
-   and writes `docs/qualification/installed.json`. **Baseline `pkgA` remains
-   installed**; to re-upgrade to `pkgB` afterwards, run:
-   ```sh
-   tools/deploy/aa-deploy.sh <user>@<jetson-host> "$pkgB" --confirm-jurisdiction US
-   ```
+## 4. Soaks from the build tree (no owner, about 6 hours)
 
-## 6. Recovery on failure
-
-If the driver fails after `pkgB` is installed, it prints the sanitized cause,
-the current state, and both recovery commands:
-
-- **Roll back to `pkgA`:**
-  ```sh
-  tools/deploy/aa-deploy.sh <user>@<jetson-host> --rollback
-  ```
-- **Resume with `pkgB` already installed (once exports/smokes are fixed):**
-  ```sh
-  python3 -B tools/qualification/run_installed.py --live --resume-from-candidate \
-    <user>@<jetson-host> "$pkgA" "$pkgB" \
-    --build-dir "$PWD/build/host-release" \
-    --confirm-jurisdiction US \
-    --provenance "$XDG_RUNTIME_DIR/installed-provenance.json" \
-    --installed-smokes "$XDG_RUNTIME_DIR/installed-smokes.json"
-  ```
-
-## 7. Offline verification before committing
+Nothing here needs the new package. Stop the service if it runs, tell the other agents to build nothing, and run
+the wired soak:
 
 ```sh
-python3 -B tools/qualification/check_installed.py docs/qualification/installed.json
+systemctl --user stop aa-receiver.service; touch ~/MEASUREMENT_IN_PROGRESS
+tools/wired-qa/aa_drive_smoke.py run --serial "$phone" --port "$port" --build-dir "$build" \
+  --display-env "$screen" "${media[@]}" --out "$session/soak-smoke-wired"
+tools/perf/aa_soak_chain.py --host "$target" --phone-serial "$phone" --port "$port" --build-dir "$build" \
+  --receiver "$build/aa-wired-receiver" --display "$build/aa-dummy-display" --store "$state/approved-phones.json" \
+  --drive-smoke "$session/soak-smoke-wired/result.json" --provenance "$session/provenance.json" \
+  --display-env "$screen" "${media[@]}" --out "$session/soak-wired"
+```
+
+For wireless, the helper trusts one receiver only, named in `/etc/android-auto-receiver/receiver.sha256`. Name
+the build tree's receiver first:
+
+```sh
+sha256sum "$build/aa-wireless-receiver" | cut -d' ' -f1 \
+  | sudo tee /etc/android-auto-receiver/receiver.sha256 >/dev/null && sudo systemctl restart aa-system-helper.service
+```
+
+Run the same two commands with `"${wireless[@]}"` added, `aa-wireless-receiver` as the receiver, and `wireless`
+in the folder names. The phone stays on its cable. Once the receiver runs, connect HFP:
+`tools/wireless-qa/aa-hfp-link-test-only.sh connect "$alias"`.
+
+While it runs, the Jetson's Wi-Fi is the access point, so reach the Jetson by cable.
+
+**Then always name the installed receiver again**, also after a failure:
+
+```sh
+rm -f ~/MEASUREMENT_IN_PROGRESS
+sha256sum /usr/bin/aa-wireless-receiver | cut -d' ' -f1 \
+  | sudo tee /etc/android-auto-receiver/receiver.sha256 >/dev/null && sudo systemctl restart aa-system-helper.service
+```
+
+Export the results to `docs/qualification/wired.json` and `wireless.json`
+([tools/qualification/README.md](../../tools/qualification/README.md)), with `provenance.json` as their provenance.
+
+## 5. Install A, then upgrade to B (no owner)
+
+Ask infotainment's agent to stop, and to leave `~/Desktop/infotainment` alone until section 8 is done. Then probe
+`before` again, because that checkout may have changed. **Install nothing until `before` and both soaks say PASS:**
+
+```sh
+python3 -B tools/qualification/installed_probe.py --out "$session/before.json"
+python3 -B tools/qualification/check_installed.py session "$session"
+```
+
+```sh
+tools/deploy/aa-deploy.sh "$target" "$A" --confirm-jurisdiction US
+systemctl --user daemon-reload && systemctl --user restart aa-receiver.service
+python3 -B tools/qualification/installed_probe.py --out "$session/installed.json"
+tools/deploy/aa-deploy.sh "$target" "$B" --confirm-jurisdiction US
+systemctl --user daemon-reload && systemctl --user restart aa-receiver.service
+python3 -B tools/qualification/installed_probe.py --out "$session/upgraded.json"
+python3 -B tools/qualification/check_installed.py session "$session"   # installed and upgraded: PASS
+```
+
+## 6. Installed programs with the phone (about 40 minutes)
+
+**[OWNER] 2 minutes:** plug in the phone and unlock it. Then, with the service stopped:
+
+```sh
+systemctl --user stop aa-receiver.service; touch ~/MEASUREMENT_IN_PROGRESS
+installed=(--serial "$phone" --build-dir "$stage" --display /usr/bin/aa-dummy-display --display-env "$screen")
+tools/wired-qa/aa_drive_smoke.py run "${installed[@]}" "${media[@]}" --port "$port" \
+  --receiver /usr/bin/aa-wired-receiver --out "$session/wired"
+tools/wired-qa/aa_drive_smoke.py run "${installed[@]}" "${media[@]}" "${wireless[@]}" \
+  --receiver /usr/bin/aa-wireless-receiver --out "$session/wireless"       # connect HFP once it runs
+tools/wired-qa/run-wired-recovery-qa.sh --host "$target" --port "$port" --adb-serial "$phone" \
+  --receiver /usr/bin/aa-wired-receiver --display /usr/bin/aa-dummy-display \
+  --store "$state/approved-phones.json" --out "$session/recovery.json"
+rm -f ~/MEASUREMENT_IN_PROGRESS                                               # the deploy tool refuses while it exists
+```
+
+To repeat a smoke, delete its folder first (`rm -r "$session/wired"`). The recovery run locks the phone.
+
+## 7. [OWNER] Rollback to A within 60 seconds (8 minutes)
+
+The restarted service waits for a display to ask for projection: **F7, then F5** in the display window. **Rehearse
+once**: the restart alone has taken 22 s.
+
+1. Unlock the phone. Start the service and the display, and connect HFP:
+   ```sh
+   systemctl --user restart aa-receiver.service
+   DISPLAY=$AA_DISPLAY XAUTHORITY=$AA_XAUTHORITY /usr/bin/aa-dummy-display > "$session/display.log" 2>&1 &
+   tools/wireless-qa/aa-hfp-link-test-only.sh connect "$alias"
+   ```
+   Click the display window, press F7, then F5, and wait for the phone's picture.
+2. Start the rollback. The time runs from this command until new pictures are drawn:
+   ```sh
+   tools/deploy/aa-deploy.sh "$target" --rollback \
+     && systemctl --user daemon-reload && systemctl --user restart aa-receiver.service && echo PRESS F7 THEN F5
+   ```
+3. At `PRESS F7 THEN F5`, click the display window and press **F7**, then **F5**. Swipe the map on the phone's picture.
+4. With the picture moving:
+   ```sh
+   python3 -B tools/qualification/installed_probe.py --display-log "$session/display.log" --out "$session/rolled-back.json"
+   python3 -B tools/qualification/check_installed.py session "$session"
+   ```
+
+After the rehearsal, or a time of 60 s or more, install B again (first command of section 8) and repeat from
+step 1. A rollback works once per upgrade. Close the display when `rolled-back` passes.
+
+## 8. Leave B installed (no owner)
+
+```sh
+tools/deploy/aa-deploy.sh "$target" "$B" --confirm-jurisdiction US
+systemctl --user daemon-reload
+python3 - "$session/before.json" <<'PY'
+import json, subprocess, sys
+was = json.load(open(sys.argv[1]))['services']['aa-receiver.service']['ActiveState']
+subprocess.run(['systemctl', '--user', 'restart' if was == 'active' else 'stop', 'aa-receiver.service'], check=True)
+print('aa-receiver.service was', was, 'before the session, and is so again')
+PY
+python3 -B tools/qualification/installed_probe.py --out "$session/final.json"
+python3 -B tools/qualification/check_installed.py session "$session" --write
+```
+
+The last command writes `docs/qualification/installed.json` only when every step passes. Tell infotainment's
+agent that the Jetson is free. Link the receipt in both rows of `docs/READINESS.md`, commit it with the soak
+exports and nothing else, and check:
+
+```sh
 python3 -B tools/qualification/check_privacy.py docs/qualification
 python3 -B tools/readiness/check.py docs/READINESS.md
 ```
 
-Once `docs/qualification/installed.json` passes `check_installed.py`, link it in
-`docs/READINESS.md` for both `installed-jetson-e2e` and `live-jetson-rollback`.
+Keep `$session` private: the smoke folders hold the phone's serial number. Delete it, the build trees and the
+second checkout when the evidence is merged.
+
+## When something fails
+
+Run the probe first; its `FIX` lines are the repair. These need more than that:
+
+| What you see | What it means and what to do |
+| --- | --- |
+| The deploy tool failed before "package and configuration changes completed" | The probe shows which version is installed. Run the same deploy command again. |
+| It failed after that line, about the infotainment tree | The package **is** installed. Find out who changed the tree, probe `before` again and restart at section 5. |
+| `apt` refuses A as a downgrade | A is older than the installed package. Build A from a later commit. Nothing changed. |
+| B is broken and the Jetson is needed now | `tools/deploy/aa-deploy.sh "$target" --rollback`, then `systemctl --user daemon-reload && systemctl --user restart aa-receiver.service` |
+| The rollback says there is nothing to restore | It was used already. Install the version you want with `aa-deploy.sh "$target" "$A"` or `"$B"`; to go back from B to A, that is `--rollback` straight after installing B. |
+| The session must stop early | Do section 8 without `--write`. B is then installed, and the services and the helper pin are right. |
+
+## What this does not show
+
+The wired projection record and the wireless recovery receipts carry no program hash. Wireless recovery of the
+installed programs rests on the equal build that was soaked and on the service restarts here. The files in
+`$session` are trusted as the tools wrote them; editing them by hand is not detected.

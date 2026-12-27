@@ -13,7 +13,8 @@ checks pass, wired and wireless qualification manifests pass their checkers,
 qualification/rollback/FULL-PASS/F1-F4 items link to non-empty evidence files
 under docs/qualification/ or docs/evidence/ that record a passing result (plus
 commands and zero exit codes for F1-F4), the capability, wired and wireless
-sections are marked COMPLETE, and every reduced-scope sign-off links to a GitHub issue comment in
+sections are marked COMPLETE, the installed-package receipt passes its checker
+and qualifies a commit since which only evidence and this report changed, and every reduced-scope sign-off links to a GitHub issue comment in
 this repository. Sign-off links and evidence files are printed so a person can
 confirm them: the checker can't tell whether a recorded result is true.
 Exits 1 otherwise, and 2 on CLI usage errors.
@@ -35,7 +36,7 @@ import check_installed  # noqa: E402
 import check_privacy  # noqa: E402
 import check_wired  # noqa: E402
 import check_wireless  # noqa: E402
-from common import EvidenceError, load  # noqa: E402
+from common import EvidenceError  # noqa: E402
 
 REQUIRED_SECTIONS: Final = (
     "Capability gate",
@@ -89,6 +90,10 @@ VERIFICATION_HEADERS: Final = ("Gate", "Scope", "Status", "Evidence")
 REQUIRED_VERIFICATION_GATES: Final = ("F1", "F2", "F3", "F4")
 
 EVIDENCE_ROOTS: Final = ("docs/qualification", "docs/evidence")
+# These two rows are one live session, so they link the one receipt that check_installed.py judges.
+INSTALLED_RECEIPT_IDS: Final = ("installed-jetson-e2e", "live-jetson-rollback")
+# What may change after the qualified commit: the evidence and the report that need committing.
+AFTER_QUALIFICATION: Final = ("docs/qualification/", "docs/evidence/", "docs/READINESS.md")
 PLACEHOLDER_VALUES: Final = {"", "-", "n/a", "none", "pending", "tbd", "unknown"}
 
 REQUIRED_OUT_OF_SCOPE_TOPICS: Final[tuple[tuple[str, tuple[str, ...]], ...]] = (
@@ -325,6 +330,29 @@ def find_evidence_files(
     return found
 
 
+def installed_receipt_problem(files: list[Path], manifests: dict[str, Path | None], root: Path) -> str:
+    """Return why the installed-package receipt does not qualify this checkout, or ''."""
+    if len(files) != 1 or files[0].suffix != ".json":
+        return "link exactly one receipt written by check_installed.py"
+    if None in manifests.values():
+        return "the wired or wireless manifest is missing"
+    try:
+        commit = check_installed.check(files[0], manifests)
+    except (EvidenceError, OSError, KeyError, TypeError, UnicodeError, ValueError, RecursionError) as exc:
+        return f"the receipt failed check_installed.py ({exc})"
+
+    def git(*args: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(["git", "-C", str(root), *args], capture_output=True, text=True, check=False)
+
+    if git("merge-base", "--is-ancestor", commit, "HEAD").returncode:
+        return f"the qualified commit {commit} is not in this checkout's history"
+    changed = git("diff", "--name-only", "--no-renames", "-z", commit)
+    others = [name for name in changed.stdout.split("\0") if name and not name.startswith(AFTER_QUALIFICATION)]
+    if changed.returncode or others:
+        return f"changed since the qualified commit: {', '.join(others[:5]) or 'unknown'}"
+    return ""
+
+
 def find_issue_comment_links(cell: str) -> list[str]:
     return [target for target in extract_links(cell) if ISSUE_COMMENT_RE.match(target)]
 
@@ -352,34 +380,12 @@ def check_report(report_path: Path, root: Path | None = None) -> tuple[list[str]
     failures: list[str] = []
     to_confirm: list[str] = []
 
-    installed_receipt = None
-    expected_commit: str | None = None
-    if (root / ".git").exists():
-        head = subprocess.run(
-            ["git", "-C", str(root), "rev-parse", "HEAD"],
-            capture_output=True, text=True, check=False,
-        )
-        if head.returncode == 0 and re.fullmatch(r"[0-9a-f]{40}", head.stdout.strip()):
-            expected_commit = head.stdout.strip()
-
     def recorded_evidence(label: str, cell: str) -> list[Path]:
         files = find_evidence_files(cell, report_resolved, root, under_evidence_roots=True)
-        nonlocal installed_receipt
-        if files and label in {"installed-jetson-e2e", "live-jetson-rollback"}:
-            if wired_path is None or wireless_path is None or len(files) != 1:
-                return []
-            try:
-                receipt = load(files[0])
-                check_installed.check_bindings(
-                    receipt,
-                    {"wired": wired_path, "wireless": wireless_path},
-                    expected_commit=expected_commit,
-                )
-                if installed_receipt is not None and receipt != installed_receipt:
-                    return []
-                installed_receipt = receipt
-            except (EvidenceError, OSError, ValueError, RecursionError):
-                return []
+        if files and label in INSTALLED_RECEIPT_IDS:
+            manifests = {"wired": wired_path, "wireless": wireless_path}
+            if problem := installed_receipt_problem(files, manifests, root):
+                failures.append(f"[evidence] {label}: {problem}")
         to_confirm.extend(f"{label}: {path.relative_to(root)}" for path in files)
         return files
 

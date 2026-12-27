@@ -63,15 +63,8 @@ def make_package(root: Path, version: int = 2) -> Path:
     provenance: dict[str, JSON] = {
         'source_digest': 'a' * 64, 'build_artifact_digest': 'b' * 64,
         'configuration_digest': 'c' * 64,
-        'service_definitions': [{'name': unit, 'digest': 'd' * 64}
-                                for unit in ('aa-receiver.service', 'aa-system-helper.service')],
-        'dependency_versions': {
-            'synthetic-library': '1.0',
-            'source_commit': '1' * 40,
-            'android-auto-receiver.sha256': 'e' * 64,
-            'aa-wired-receiver.sha256': '2' * 64,
-            'aa-dummy-display.sha256': '4' * 64,
-        },
+        'service_definitions': [{'name': 'synthetic.service', 'digest': 'd' * 64}],
+        'dependency_versions': {'synthetic-library': '1.0'},
         'target_hardware_state': {'model': 'synthetic Jetson', 'power_mode': 'synthetic'},
         'package_digest': None, 'equivalence_status': 'provisional',
     }

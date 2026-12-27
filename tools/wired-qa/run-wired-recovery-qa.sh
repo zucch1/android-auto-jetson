@@ -679,9 +679,16 @@ media_evidence() {
 # seconds (#90), and a late record blocks the row.
 RECEIVER_PID=""
 CONSUMER_PID=""
+RECEIVER_SHA256=""
+DISPLAY_SHA256=""
 RECEIVER_GENERATION=0
 RECEIVER_LOGS=()   # "genN:/path" for every archived generation (the audit manifest)
 ATTEMPT_LAUNCHED=0
+# The program this run starts, measured on the target; empty when it cannot be read.
+target_sha256() {
+    remote "sha256sum -- $(shq "$1")" 2>/dev/null | grep -oE '^[0-9a-f]{64}' || true
+}
+
 # Unique per run, so an archive left by an earlier run can never stand in for
 # one of this run's generations.
 RUN_TAG="$(date +%s)-$$-${RANDOM}"
@@ -1328,6 +1335,9 @@ write_result() {
         printf '  "budget_ms": %s,\n' "$BUDGET_MS"
         printf '  "restart_budget_ms": %s,\n' "$RESTART_BUDGET_MS"
         printf '  "wall_ms": %s,\n' "$wall_ms"
+        printf '  "finished_utc": "%s",\n' "$(date -u +%Y-%m-%dT%H:%M:%S+00:00)"
+        printf '  "receiver_sha256": "%s",\n' "${RECEIVER_SHA256}"
+        printf '  "display_sha256": "%s",\n' "${DISPLAY_SHA256}"
         printf '  "only": %s,\n' "${only_field}"
         printf '  "subset": %s,\n' "${subset}"
         printf '  "status": "%s",\n' "$overall_status"
@@ -1425,6 +1435,8 @@ fi
 # the startup (item 4).
 trap cleanup_target EXIT
 
+RECEIVER_SHA256="$(target_sha256 "$RECEIVER")"
+DISPLAY_SHA256="$(target_sha256 "$DISPLAY")"
 if ! start_receiver; then
     record setup BLOCKED "" "" "" "receiver_start_failed"
     write_result "BLOCKED" "receiver_start_failed"

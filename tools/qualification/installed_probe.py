@@ -1,270 +1,212 @@
+#!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Read-only target checks. Streamed to the session user's Python by run_installed."""
+"""Record what is installed and running on this Jetson. Reads only; changes nothing.
+
+Without --out it only prints the state and the commands that repair what is wrong.
+Run it as the session user, on the Jetson, in a shell where `sudo -n` works.
+"""
+from __future__ import annotations
+
+import argparse
 from datetime import datetime, timezone
 import hashlib
 import json
 import os
 from pathlib import Path
-import re
 import shlex
+import stat
 import subprocess
+import sys
+import time
 
-HELPER = 'aa-system-helper.service'
-RECEIVER = 'aa-receiver.service'
-HELPER_BUS = 'org.custom.AndroidAutoSystemHelper'
-BUS = 'org.custom.AndroidAutoReceiver'
-OBJECT = '/org/custom/AndroidAutoReceiver'
-LIMITS = {'SystemMaxUse': '256M', 'RuntimeMaxUse': '64M', 'MaxRetentionSec': '14day',
-          'RateLimitIntervalSec': '30s', 'RateLimitBurst': '1000'}
-
-
-def utc_now():
-    return datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
-
-
-def run(*command):
-    return subprocess.run(command, check=True, capture_output=True, text=True, timeout=30).stdout.strip()
-
-
-def run_status(*command):
-    proc = subprocess.run(command, capture_output=True, text=True, timeout=30)
-    return proc.returncode, proc.stdout.strip()
+PACKAGE = 'android-auto-receiver'
+HELPER, RECEIVER = 'aa-system-helper.service', 'aa-receiver.service'
+EXECUTABLES = {HELPER: '/usr/libexec/aa-system-helper', RECEIVER: '/usr/bin/aa-wireless-receiver'}
+BUS, OBJECT = 'org.custom.AndroidAutoReceiver', '/org/custom/AndroidAutoReceiver'
+CONFIG = '/etc/android-auto-receiver'
+DEPLOY_STATE = '/var/lib/android-auto-receiver/deploy'
+RESTART = 'systemctl --user daemon-reload && systemctl --user restart aa-receiver.service'
+REPAIR_PIN = (f"sha256sum {EXECUTABLES[RECEIVER]} | cut -d' ' -f1 | sudo tee {CONFIG}/receiver.sha256 "
+              f'>/dev/null && sudo systemctl restart {HELPER}')
+JOURNALD = {'SystemMaxUse': '256M', 'RuntimeMaxUse': '64M', 'MaxRetentionSec': '14day',
+            'RateLimitIntervalSec': '30s', 'RateLimitBurst': '1000'}
+# One late picture could still come from the receiver that was stopped.
+PICTURES = 10
+PROPERTIES = ('ActiveState', 'UnitFileState', 'FragmentPath', 'DropInPaths', 'NeedDaemonReload',
+              'MainPID', 'Restart', 'LimitCORE', 'LimitCORESoft')
 
 
-def need(condition, code):
-    if not condition:
-        raise ValueError(code)
+def run(*command: str) -> str:
+    """Output of a read-only command, or '' when it fails: the checker rejects an empty value."""
+    result = subprocess.run(command, capture_output=True, text=True, timeout=60, check=False)
+    return result.stdout.strip() if result.returncode == 0 else ''
 
 
-def parse_journald_limits(config):
-    values = {}
-    section = ''
-    for line in config.splitlines():
-        line = line.strip()
-        if line.startswith('['):
-            section = line
-        elif section == '[Journal]' and '=' in line:
-            key, value = line.split('=', 1)
-            values[key.strip()] = value.strip()
-    return {k: values.get(k, '') for k in LIMITS}
+def sudo(*command: str) -> str:
+    return run('sudo', '-n', *command)
 
 
-def retention(config):
-    observed = parse_journald_limits(config)
-    need(all(observed.get(k) == v for k, v in LIMITS.items()), 'journal limits')
+def digest(value: object) -> str:
+    return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
+
+
+def file_hashes(root: Path, names: list[str]) -> dict[str, str]:
+    """Hash the regular files among names (absolute or relative) below root."""
+    paths = {name.lstrip('/'): root / name.lstrip('/') for name in names}
+    return {name: hashlib.sha256(path.read_bytes()).hexdigest()
+            for name, path in sorted(paths.items()) if path.is_file() and not path.is_symlink()}
+
+
+def properties(text: str) -> dict[str, str]:
+    return dict(line.split('=', 1) for line in text.splitlines() if '=' in line)
+
+
+def systemctl(unit: str) -> tuple[str, ...]:
+    return ('systemctl', '--user') if unit == RECEIVER else ('systemctl',)
+
+
+def service(unit: str) -> dict:
+    observed = properties(run(*systemctl(unit), 'show', unit, '-p', ','.join(PROPERTIES)))
+    observed = {key: observed.get(key, '') for key in PROPERTIES}
+    pid = observed.pop('MainPID')
+    observed['running_sha256'] = sudo('sha256sum', f'/proc/{pid}/exe')[:64] if pid not in ('', '0') else ''
+    journal = ('journalctl', '--user') if unit == RECEIVER else ('sudo', '-n', 'journalctl')
+    observed['logged'] = bool(run(*journal, '-b', '-u', unit, '-n', '1', '-o', 'cat', '--no-pager'))
     return observed
 
 
-def _expand_hu_key_path(raw):
-    home = str(Path.home())
-    expanded = raw.replace('%h', home)
-    return Path(expanded)
+def credential() -> str:
+    """'ok' only for user drop-ins that set HU_KEY_PATH and nothing else. Never returns the path."""
+    show = properties(run('systemctl', '--user', 'show', RECEIVER, '-p', 'DropInPaths,Environment'))
+    for path in show.get('DropInPaths', '').split():
+        for line in map(str.strip, Path(path).read_text(encoding='utf-8').splitlines()):
+            if line and line[0] not in '#;[' and 'HU_KEY_PATH=' not in line.partition('=')[2][:13]:
+                return 'a drop-in changes other settings'
+    environment = shlex.split(show.get('Environment', ''))
+    if len(environment) != 1 or not environment[0].startswith('HU_KEY_PATH='):
+        return 'HU_KEY_PATH is not the one variable set for the service'
+    try:
+        found = os.stat(environment[0].partition('=')[2])
+    except OSError:
+        return 'the HU_KEY_PATH file is missing'
+    private = stat.S_ISREG(found.st_mode) and found.st_uid == os.getuid() and not found.st_mode & 0o077
+    return 'ok' if private else 'the HU_KEY_PATH file must be yours, with mode 0600'
 
 
-def validate_receiver_dropins(dropin_paths_str):
-    """Allow only user drop-ins that set Environment=HU_KEY_PATH=...; never return the path value."""
-    paths = [p for p in dropin_paths_str.split() if p]
-    if not paths:
-        return 'none', None
-    allowed_dir = (Path.home() / '.config/systemd/user/aa-receiver.service.d').resolve()
-    hu_path = None
-    for raw_path in paths:
-        p = Path(raw_path).resolve()
-        need(p.parent == allowed_dir and p.suffix == '.conf' and p.is_file(),
-             'disallowed receiver drop-in path')
-        section = ''
-        found_in_file = False
-        for raw_line in p.read_text(encoding='utf-8').splitlines():
-            line = raw_line.strip()
-            if not line or line.startswith('#') or line.startswith(';'):
-                continue
-            if line.startswith('[') and line.endswith(']'):
-                section = line
-                need(section == '[Service]', 'disallowed receiver drop-in section')
-                continue
-            need(section == '[Service]' and '=' in line, 'disallowed receiver drop-in directive')
-            key, value = (part.strip() for part in line.split('=', 1))
-            need(key == 'Environment', 'disallowed receiver drop-in key')
-            tokens = shlex.split(value)
-            need(len(tokens) == 1 and tokens[0].startswith('HU_KEY_PATH='),
-                 'disallowed receiver drop-in environment')
-            val = tokens[0].split('=', 1)[1]
-            need(bool(val), 'empty HU_KEY_PATH')
-            hu_path = _expand_hu_key_path(val)
-            found_in_file = True
-        need(found_in_file, 'empty receiver drop-in')
-    return 'hu_key_path_only', hu_path
+def journald() -> dict[str, str]:
+    values = properties(run('systemd-analyze', 'cat-config', 'systemd/journald.conf'))
+    return {key: values.get(key, '') for key in JOURNALD}
 
 
-def check_credentials():
-    """Preflight: require a valid HU_KEY_PATH drop-in pointing to a readable regular file."""
-    dropin_dir = Path.home() / '.config/systemd/user/aa-receiver.service.d'
-    confs = sorted(str(p) for p in dropin_dir.glob('*.conf')) if dropin_dir.is_dir() else []
-    need(bool(confs), 'missing HU_KEY_PATH drop-in (configure ~/.config/systemd/user/aa-receiver.service.d/*.conf)')
-    policy, hu_path = validate_receiver_dropins(' '.join(confs))
-    need(policy == 'hu_key_path_only' and hu_path is not None, 'invalid HU_KEY_PATH drop-in')
-    need(hu_path.is_file() and os.access(hu_path, os.R_OK), 'HU_KEY_PATH file missing or unreadable')
-    return {'credential_dropin': policy, 'credential_readable': True}
+def deployment() -> dict[str, str]:
+    """What the deploy tool recorded. A run name starts with the UTC time that run started."""
+    current = properties(sudo('cat', f'{DEPLOY_STATE}/current.env'))
+    previous = properties(sudo('cat', f'{DEPLOY_STATE}/previous.env'))
+    runs = [name for name in sudo('ls', f'{DEPLOY_STATE}/runs').split()
+            if name.endswith(('-deploy', '-rollback'))]
+    return {'version': current.get('VERSION', ''), 'package_sha256': current.get('DEB_SHA256', ''),
+            'rollback_to': previous.get('VERSION', ''), 'run': max(runs, default='')}
 
 
-def capture_state():
-    rc, pkg_out = run_status('dpkg-query', '-W', '-f=${db:Status-Status} ${Version}', 'android-auto-receiver')
-    version = pkg_out.split()[1] if rc == 0 and pkg_out.startswith('installed ') else None
-    services = {}
-    for name in (HELPER, RECEIVER):
-        ctl = ['systemctl', *(['--user'] if name == RECEIVER else [])]
-        _, active = run_status(*ctl, 'is-active', name)
-        _, enabled = run_status(*ctl, 'is-enabled', name)
-        services[name] = {'active': active or 'unknown', 'enabled': enabled or 'unknown'}
-    return {'package_version': version, 'services': services, 'observed_at_utc': utc_now()}
+def infotainment(root: Path) -> dict[str, str]:
+    """HEAD and every file that Git does not ignore."""
+    names = run('git', '-C', str(root), 'ls-files', '-z', '-co', '--exclude-standard')
+    return {'HEAD': run('git', '-C', str(root), 'rev-parse', 'HEAD'),
+            **file_hashes(root, [name for name in names.split('\0') if name])}
 
 
-def service(name, executable):
-    user = name == RECEIVER
-    ctl = ['systemctl', *(['--user'] if user else [])]
-    active = run(*ctl, 'is-active', name)
-    need(active == 'active', 'inactive service')
-    run(*ctl, 'status', '--no-pager', '--lines=0', name)
-    props = dict(line.split('=', 1) for line in run(
-        *ctl, 'show', name, '-p', 'FragmentPath,DropInPaths,NeedDaemonReload,MainPID,'
-        'LimitCORE,LimitCORESoft,Restart,ActiveEnterTimestamp').splitlines())
-    unit = Path('/usr/lib/systemd', 'user' if user else 'system', name)
-    need(props['FragmentPath'] == str(unit) and props['NeedDaemonReload'] == 'no',
-         'shadowed or stale service')
-    if user:
-        dropin_policy, hu_path = validate_receiver_dropins(props['DropInPaths'])
-        if hu_path is not None:
-            need(hu_path.is_file() and os.access(hu_path, os.R_OK), 'HU_KEY_PATH unreadable')
-    else:
-        need(not props['DropInPaths'], 'shadowed or stale service')
-        dropin_policy = 'none'
-    need(props['Restart'] == 'on-failure', 'supervision')
-    need(props['LimitCORE'] == props['LimitCORESoft'] == '0', 'core limits')
-    pid = int(props['MainPID'])
-    exe_path = run('sudo', '-n', 'readlink', f'/proc/{pid}/exe') if pid > 0 else ''
-    need(pid > 0 and exe_path == executable, 'service image')
-    exe_sha = run('sudo', '-n', 'sha256sum', f'/proc/{pid}/exe').split()[0]
-    file_sha = run('sha256sum', executable).split()[0]
-    need(exe_sha == file_sha, 'stale process')
-    journal = ['journalctl', '--user'] if user else ['sudo', '-n', 'journalctl']
-    logs = run(*journal, '-b', '-u', name, '--no-pager', '-n', '5', '-o', 'json')
-    log_seen = any(json.loads(line).get('MESSAGE') for line in logs.splitlines())
-    need(log_seen, 'missing logs')
-    unit_sha = run('sha256sum', unit).split()[0]
-    return {
-        'active': active,
-        'fragment_path': props['FragmentPath'],
-        'dropin_policy': dropin_policy,
-        'need_daemon_reload': props['NeedDaemonReload'],
-        'restart': props['Restart'],
-        'limit_core': props['LimitCORE'],
-        'limit_core_soft': props['LimitCORESoft'],
-        'main_pid': pid,
-        'exe_path': exe_path,
-        'exe_sha256': exe_sha,
-        'file_sha256': file_sha,
-        'unit_sha256': unit_sha,
-        'log_seen': log_seen,
-    }
+def resumed(log: str, started_ns: int) -> int | None:
+    """When the display had drawn PICTURES new pictures after started_ns, or None if it has not."""
+    painted = []
+    for line in log.splitlines():
+        if line.startswith('{"event":"video_presented"'):
+            try:
+                painted.append(json.loads(line)['completed_ns'])
+            except (ValueError, KeyError):
+                continue  # the display is still writing its last line
+    painted = sorted(stamp for stamp in painted if stamp > started_ns)
+    return painted[PICTURES - 1] if len(painted) >= PICTURES else None
 
 
-def probe():
-    model = Path('/proc/device-tree/model').read_bytes().rstrip(b'\0').decode()
-    arch = os.uname().machine
-    need('Jetson' in model and arch == 'aarch64', 'target')
-    services = {
-        HELPER: service(HELPER, '/usr/libexec/aa-system-helper'),
-        RECEIVER: service(RECEIVER, '/usr/bin/aa-wireless-receiver'),
-    }
-    helper_owned = run('busctl', '--system', 'call', 'org.freedesktop.DBus',
-                       '/org/freedesktop/DBus', 'org.freedesktop.DBus',
-                       'NameHasOwner', 's', HELPER_BUS) == 'b true'
-    need(helper_owned, 'helper bus name')
+def projection(display_log: Path) -> dict:
+    """Pictures drawn since the service last started. The log and systemd share one clock."""
+    show = properties(run('systemctl', '--user', 'show', RECEIVER, '-p', 'MainPID,ActiveEnterTimestampMonotonic'))
+    owner = run('busctl', '--user', 'call', 'org.freedesktop.DBus', '/org/freedesktop/DBus',
+                'org.freedesktop.DBus', 'GetConnectionUnixProcessID', 's', BUS)
+    stamp = resumed(display_log.read_text(encoding='utf-8', errors='replace'),
+                    int(show.get('ActiveEnterTimestampMonotonic') or 0) * 1000)
+    offset = time.time() - time.monotonic_ns() / 1e9
+    return {'projecting': run('busctl', '--user', 'call', BUS, OBJECT, BUS + '1', 'GetState')
+            .startswith('st "projecting" '),
+            'owned_by_service': owner == f"u {show.get('MainPID')}",
+            'resumed_epoch': None if stamp is None else round(offset + stamp / 1e9, 3)}
+
+
+def observe(display_log: Path | None = None) -> dict:
+    status, _, version = run('dpkg-query', '-W', '-f=${db:Status-Status} ${Version}', PACKAGE).partition(' ')
     surface = run('busctl', '--user', 'introspect', BUS, OBJECT, BUS + '1')
-    introspected = BUS + '1' in surface and '.GetState' in surface and '.RegisterConsumer' in surface
-    need(introspected, 'receiver introspection')
-    journal_limits = retention(run('systemd-analyze', 'cat-config', 'systemd/journald.conf'))
-    journald_active = run('systemctl', 'is-active', 'systemd-journald') == 'active'
-    need(journald_active, 'journald')
-    need(bool(run('sudo', '-n', 'journalctl', '--disk-usage')), 'journal usage')
-    config = Path('/etc/android-auto-receiver')
-    pin = run('sudo', '-n', 'cat', config / 'receiver.sha256')
-    receiver_sha = run('sha256sum', '/usr/bin/aa-wireless-receiver').split()[0]
-    need(pin == receiver_sha, 'receiver pin')
-    settings = run('sudo', '-n', 'sha256sum', config / 'ap.conf', config / 'session.uid',
-                   config / 'receiver.sha256')
-    version_line = run('dpkg-query', '-W', '-f=${db:Status-Status} ${Version}', 'android-auto-receiver')
-    need(version_line.startswith('installed '), 'package status')
+    owned = run('busctl', '--system', 'call', 'org.freedesktop.DBus', '/org/freedesktop/DBus',
+                'org.freedesktop.DBus', 'NameHasOwner', 's', 'org.custom.AndroidAutoSystemHelper')
+    settings = sudo('sha256sum', f'{CONFIG}/ap.conf', f'{CONFIG}/session.uid')
     return {
-        'model': model,
-        'arch': arch,
-        'version': version_line.split()[1],
-        'configuration_digest': hashlib.sha256(settings.encode()).hexdigest(),
-        'receiver_sha256': receiver_sha,
-        'receiver_pin_sha256': pin,
-        'services': services,
-        'dbus': {
-            'helper_name_owned': helper_owned,
-            'receiver_introspected': introspected,
-        },
-        'journald': {
-            'active': journald_active,
-            'limits': journal_limits,
-        },
-        'observed_at_utc': utc_now(),
+        'observed_utc': datetime.now(timezone.utc).isoformat(timespec='seconds'),
+        'model': Path('/proc/device-tree/model').read_text(encoding='utf-8').rstrip('\0'),
+        'version': version if status == 'installed' else '',
+        'files_digest': digest(file_hashes(Path('/'), run('dpkg', '-L', PACKAGE).splitlines())),
+        # Not the receiver pin: a wireless soak changes it for its own build.
+        'config_digest': hashlib.sha256(settings.encode()).hexdigest() if settings else '',
+        'receiver_sha256': run('sha256sum', EXECUTABLES[RECEIVER])[:64],
+        'receiver_pin': sudo('cat', f'{CONFIG}/receiver.sha256'),
+        'credential': credential(),
+        'journald': journald(),
+        'receiver_introspected': '.RegisterConsumer' in surface,
+        'helper_on_bus': owned == 'b true',
+        'services': {unit: service(unit) for unit in EXECUTABLES},
+        'deploy': deployment(),
+        'infotainment': infotainment(Path.home() / 'Desktop/infotainment'),
+        'projection': projection(display_log) if display_log else None,
     }
 
 
-def _parse_busctl_str_dict(output):
-    # busctl --json=short returns {"type":"a{ss}","data":[{...}]}
-    parsed = json.loads(output)
-    data = parsed.get('data')
-    need(isinstance(data, list) and len(data) == 1 and isinstance(data[0], dict), 'video settings')
-    return data[0]
+def describe(seen: dict) -> list[str]:
+    """The state in plain words, then one command for each thing that is wrong."""
+    deploy, services = seen['deploy'], seen['services']
+    lines = [f"Installed package: {seen['version'] or 'none, or not fully installed'}",
+             *(f"{unit}: {info['ActiveState']}, {info['UnitFileState']}" for unit, info in services.items()),
+             f"Rollback would restore: {deploy['rollback_to'] or 'nothing (no rollback is recorded)'}"]
+    if not seen['version']:
+        lines.append('FIX the package:  sudo dpkg --configure -a   (then deploy again)')
+    elif deploy['version'] != seen['version']:
+        lines.append('FIX the deploy record:  tools/deploy/aa-deploy.sh "$target" --adopt-installed '
+                     'SHA256_OF_THE_INSTALLED_DEB')
+    if seen['receiver_pin'] != seen['receiver_sha256']:
+        lines.append(f'FIX the helper pin (it names another receiver):  {REPAIR_PIN}')
+    if services[HELPER]['ActiveState'] != 'active':
+        lines.append(f'FIX the helper:  sudo systemctl restart {HELPER}   (why: journalctl -b -u {HELPER})')
+    receiver = services[RECEIVER]
+    if receiver['ActiveState'] == 'failed' or receiver['running_sha256'] not in ('', seen['receiver_sha256']):
+        lines.append(f'FIX the receiver service:  {RESTART}')
+    return lines
 
 
-def projecting(expected_executable='/usr/bin/aa-wireless-receiver', since_epoch=None):
-    state = run('busctl', '--user', 'call', BUS, OBJECT, BUS + '1', 'GetState')
-    match = re.fullmatch(r'st "projecting" ([1-9][0-9]*)', state)
-    need(match is not None, 'projection state')
-    token = match.group(1)
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--out', type=Path, help='write the observation to this file')
+    parser.add_argument('--display-log', type=Path, help="the display's output, to prove that it draws pictures")
+    args = parser.parse_args()
+    if subprocess.run(['sudo', '-n', 'true'], capture_output=True, check=False).returncode:
+        print('installed-probe: `sudo -n true` fails in this shell, so the state cannot be read. '
+              'Use a normal terminal or SSH login. Nothing was changed.', file=sys.stderr)
+        return 1
+    seen = observe(args.display_log)
+    print(*describe(seen), sep='\n')
+    if args.out:
+        temporary = args.out.with_suffix('.partial')
+        temporary.write_text(json.dumps(seen, indent=2) + '\n', encoding='utf-8')
+        temporary.replace(args.out)
+        print('Wrote', args.out)
+    return 0
 
-    owner_out = run('busctl', '--user', 'call', 'org.freedesktop.DBus',
-                    '/org/freedesktop/DBus', 'org.freedesktop.DBus',
-                    'GetConnectionUnixProcessID', 's', BUS)
-    pid_match = re.fullmatch(r'u ([1-9][0-9]*)', owner_out)
-    need(pid_match is not None, 'bus owner pid')
-    owner_pid = int(pid_match.group(1))
-    owner_exe = run('sudo', '-n', 'readlink', f'/proc/{owner_pid}/exe')
-    need(owner_exe == expected_executable, 'bus owner image')
-    owner_sha = run('sudo', '-n', 'sha256sum', f'/proc/{owner_pid}/exe').split()[0]
-    file_sha = run('sha256sum', expected_executable).split()[0]
-    need(owner_sha == file_sha, 'bus owner stale')
 
-    settings_raw = run('busctl', '--user', '--json=short', 'call', BUS, OBJECT,
-                       BUS + '1', 'GetVideoSettings')
-    settings = _parse_busctl_str_dict(settings_raw)
-    need(settings.get('projection') == token, 'projection token mismatch')
-    need(settings.get('profile.status') == 'selected', 'no active phone session')
-    effective_path = settings.get('effective.path', '')
-    effective_profile = settings.get('effective.profile', '')
-    need(bool(effective_path) and bool(effective_profile), 'no presented video path or profile')
-
-    jcmd = ['journalctl', '--user', '-b', '-u', RECEIVER, '--no-pager', '-n', '20', '-o', 'json']
-    if since_epoch is not None:
-        jcmd.extend(['--since', f'@{int(since_epoch)}'])
-    logs = run(*jcmd)
-    log_seen = any(json.loads(line).get('MESSAGE') for line in logs.splitlines())
-    need(log_seen, 'no post-rollback projection log')
-
-    return {
-        'owner_pid': owner_pid,
-        'owner_exe': owner_exe,
-        'owner_sha256': owner_sha,
-        'projection_token': int(token),
-        'effective_path': effective_path,
-        'effective_profile': effective_profile,
-        'profile_status': settings['profile.status'],
-        'log_seen': log_seen,
-        'observed_at_utc': utc_now(),
-    }
+if __name__ == '__main__':
+    raise SystemExit(main())

@@ -7,7 +7,6 @@ and never represent live Jetson or phone qualification.
 """
 from __future__ import annotations
 
-import hashlib
 import json
 import shutil
 import subprocess
@@ -26,9 +25,8 @@ sys.path.insert(0, str(ROOT / "tools/perf"))
 sys.path.insert(0, str(ROOT / "tools/readiness"))
 
 import check as readiness_check  # noqa: E402
-from installed_fixture import receipt  # noqa: E402
-import fixture as wired_fixture  # noqa: E402
-import test_wireless as wireless_fixture  # noqa: E402
+import check_installed  # noqa: E402
+import installed_fixture  # noqa: E402
 
 SYNTHETIC_SIGNOFF_URL = "https://github.com/zucch1/android-auto-jetson/issues/195#issuecomment-9990001"
 SYNTHETIC_SECURITY_URL = "https://github.com/zucch1/android-auto-jetson/issues/194#issuecomment-9990002"
@@ -44,6 +42,19 @@ def run_checker(report: Path, *extra: str) -> subprocess.CompletedProcess[str]:
     )
 
 
+def git(repo: Path, *args: str) -> str:
+    return subprocess.run(
+        ["git", "-c", "user.name=test", "-c", "user.email=test@example.invalid", "-C", str(repo), *args],
+        capture_output=True, text=True, check=True,
+    ).stdout.strip()
+
+
+def commit_all(repo: Path) -> str:
+    git(repo, "add", "-A")
+    git(repo, "commit", "-q", "--no-gpg-sign", "-m", "synthetic")
+    return git(repo, "rev-parse", "HEAD")
+
+
 def render_complete_report(
     *,
     status: str = "READY (reduced-scope)",
@@ -51,8 +62,10 @@ def render_complete_report(
     signoff_value: str = "SIGNED (owner, 2026-12-23)",
     signoff_evidence: str = f"[owner sign-off]({SYNTHETIC_SIGNOFF_URL})",
 ) -> str:
+    evidence = {"installed-jetson-e2e": "qualification/installed.json"}
     target_rows = "\n".join(
-        f"| `{item_id}` | Synthetic {item_id} | `QUALIFIED` | [evidence](evidence/{item_id}.md) |"
+        f"| `{item_id}` | Synthetic {item_id} | `QUALIFIED` | "
+        f"[evidence]({evidence.get(item_id, f'evidence/{item_id}.md')}) |"
         for item_id in readiness_check.TARGET_QUAL_IDS
     )
     todo_rows = "\n".join(
@@ -111,7 +124,7 @@ See [wireless.json](qualification/wireless/wireless.json).
 | --- | --- | --- | --- |
 | `deb-package-build` | Debian package build | `COMPLETE` | [docs/debian-package.md](debian-package.md) |
 | `deploy-rollback-tooling` | Deploy and rollback tooling | `COMPLETE` | [docs/deploy.md](deploy.md) |
-| `live-jetson-rollback` | Live Jetson install and rollback | `QUALIFIED` | [rollback receipt](evidence/live-jetson-rollback.md) |
+| `live-jetson-rollback` | Live Jetson install and rollback | `QUALIFIED` | [rollback receipt](qualification/installed.json) |
 
 ## Integration handoff
 
@@ -178,7 +191,9 @@ class ReadinessCheckerTests(unittest.TestCase):
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_text("# Synthetic doc stub\n", encoding="utf-8")
 
-        for item_id in (*readiness_check.TARGET_QUAL_IDS, "live-jetson-rollback", "local-key-cleanup", "todo-full-pass"):
+        git(cls.base_root, "init", "-q")
+        qualified = commit_all(cls.base_root)
+        for item_id in (*readiness_check.TARGET_QUAL_IDS, "local-key-cleanup", "todo-full-pass"):
             (cls.base_root / f"docs/evidence/{item_id}.md").write_text(
                 f"# Synthetic evidence for {item_id}\nresult: PASS\n", encoding="utf-8"
             )
@@ -189,13 +204,17 @@ class ReadinessCheckerTests(unittest.TestCase):
                 encoding="utf-8",
             )
 
-        wired_fixture.make_package(cls.base_root / "docs/qualification/wired")
-        wireless_fixture.make_package(cls.base_root / "docs/qualification/wireless")
-        paths = {mode: cls.base_root / f"docs/qualification/{mode}/{mode}.json"
-                 for mode in ("wired", "wireless")}
-        for label in ("installed-jetson-e2e", "live-jetson-rollback"):
-            (cls.base_root / f"docs/evidence/{label}.md").write_text(json.dumps(receipt(paths), indent=2))
+        # A successful session of the commit above; its receipt is then committed with the report.
+        qualification = cls.base_root / "docs/qualification"
+        exports = {name: qualification / name for name in check_installed.SOAKS}
+        session = Path(cls._base_tmp.name) / "session"
+        installed_fixture.make_session(session, exports, qualified)
+        receipt = check_installed.read_session(session)
+        check_installed.shorten(receipt)
+        (qualification / "installed.json").write_text(
+            json.dumps({"schema": check_installed.SCHEMA, "result": "PASS", **receipt}, indent=2), encoding="utf-8")
         (cls.base_root / "docs/READINESS.md").write_text(render_complete_report(), encoding="utf-8")
+        commit_all(cls.base_root)
 
     def make_copy(self) -> Path:
         tmp = tempfile.TemporaryDirectory(prefix="aa-readiness-case-")
@@ -234,7 +253,44 @@ class ReadinessCheckerTests(unittest.TestCase):
         self.assertIn("PASS", res.stdout)
         self.assertIn(SYNTHETIC_SIGNOFF_URL, res.stdout)
         self.assertIn(SYNTHETIC_SECURITY_URL, res.stdout)
-        self.assertIn("installed-jetson-e2e: docs/evidence/installed-jetson-e2e.md", res.stdout)
+        self.assertIn("installed-jetson-e2e: docs/qualification/installed.json", res.stdout)
+
+    def test_installed_receipt_allows_only_evidence_after_the_qualified_commit(self) -> None:
+        """The base fixture has the receipt in a real commit after the qualified one, and passes."""
+        repo = self.make_copy()
+        report = repo / "docs/READINESS.md"
+
+        def outcome() -> str:
+            return run_checker(report).stdout
+
+        (repo / "docs/evidence/later.md").write_text("result: PASS\n", encoding="utf-8")
+        commit_all(repo)
+        self.assertNotIn("installed-jetson-e2e: changed", outcome())
+        self.assertEqual(run_checker(report).returncode, 0)
+        (repo / "SECURITY.md").write_text("# Changed\n", encoding="utf-8")
+        self.assertIn("changed since the qualified commit: SECURITY.md", outcome())
+        commit_all(repo)
+        self.assertIn("changed since the qualified commit: SECURITY.md", outcome())
+
+        # The same files on another history, and without Git at all.
+        shutil.rmtree(repo / ".git")
+        self.assertIn("is not in this checkout's history", outcome())
+        git(repo, "init", "-q")
+        commit_all(repo)
+        self.assertIn("is not in this checkout's history", outcome())
+
+    def test_installed_rows_need_the_one_judged_receipt(self) -> None:
+        repo = self.make_copy()
+        report, receipt = repo / "docs/READINESS.md", repo / "docs/qualification/installed.json"
+        original = report.read_text(encoding="utf-8")
+        report.write_text(original.replace("[rollback receipt](qualification/installed.json)",
+                                           "[rollback receipt](evidence/gpu-zero-copy.md)"), encoding="utf-8")
+        self.assertIn("live-jetson-rollback: link exactly one receipt", run_checker(report).stdout)
+        report.write_text(original, encoding="utf-8")
+        value = json.loads(receipt.read_text(encoding="utf-8"))
+        value["rolled-back"]["projection"]["resumed_epoch"] += 60
+        receipt.write_text(json.dumps(value, indent=2), encoding="utf-8")
+        self.assertIn("the receipt failed check_installed.py (rolled-back: ", run_checker(report).stdout)
 
     def test_full_pass_consistency_and_evidence_enforced(self) -> None:
         repo = self.make_copy()
@@ -338,7 +394,7 @@ class ReadinessCheckerTests(unittest.TestCase):
         report2 = repo2 / "docs/READINESS.md"
         report2.write_text(
             report2.read_text(encoding="utf-8").replace(
-                "[evidence](evidence/installed-jetson-e2e.md)",
+                "[evidence](evidence/managed-mode.md)",
                 "[docs/deploy.md](deploy.md)",
             ),
             encoding="utf-8",
@@ -353,7 +409,7 @@ class ReadinessCheckerTests(unittest.TestCase):
         report3 = repo3 / "docs/READINESS.md"
         report3.write_text(
             report3.read_text(encoding="utf-8").replace(
-                "[rollback receipt](evidence/live-jetson-rollback.md)",
+                "[rollback receipt](qualification/installed.json)",
                 "[docs/deploy.md](deploy.md)",
             ),
             encoding="utf-8",
@@ -412,16 +468,11 @@ class ReadinessCheckerTests(unittest.TestCase):
 
     def test_evidence_must_record_a_pass(self) -> None:
         runbook = (ROOT / "docs/qualification/wired-live-qa.md").read_text(encoding="utf-8")
-        installed_runbook = (ROOT / "docs/qualification/installed-runbook.md").read_text(encoding="utf-8")
-        pending_installed = (ROOT / "docs/qualification/installed.json").read_text(encoding="utf-8")
         cases = {
-            "bare pass": ("installed-jetson-e2e", "result: PASS\n"),
-            "real runbook": ("installed-jetson-e2e", runbook),
-            "installed runbook": ("installed-jetson-e2e", installed_runbook),
-            "pending installed": ("installed-jetson-e2e", pending_installed),
-            "failed result": ("installed-jetson-e2e", "result: FAIL, see notes\n"),
-            "mixed results": ("installed-jetson-e2e", "result: PASS\nresult: FAIL, see notes\n"),
-            "qualified pass": ("installed-jetson-e2e", "result: PASS except audio\n"),
+            "real runbook": ("managed-mode", runbook),
+            "failed result": ("managed-mode", "result: FAIL, see notes\n"),
+            "mixed results": ("managed-mode", "result: PASS\nresult: FAIL, see notes\n"),
+            "qualified pass": ("managed-mode", "result: PASS except audio\n"),
             "failed command": ("f3", "result: PASS\ncommand: ctest --preset host-dev\nexit_code: 8\n"),
             "one failed command": ("f3", "result: PASS\ncommand: a\nexit_code: 0\ncommand: b\nexit_code: 1\n"),
         }
@@ -435,7 +486,7 @@ class ReadinessCheckerTests(unittest.TestCase):
 
     def test_passing_evidence_does_not_hide_a_failing_file(self) -> None:
         cases = {
-            "installed-jetson-e2e": "result: FAIL\n",
+            "managed-mode": "result: FAIL\n",
             "f3": "result: PASS\ncommand: ctest --preset host-dev\nexit_code: 8\n",
         }
         for item, content in cases.items():
@@ -450,48 +501,6 @@ class ReadinessCheckerTests(unittest.TestCase):
                 res = run_checker(report)
                 self.assertEqual(res.returncode, 1, res.stdout)
                 self.assertIn("NOT READY (1 blocking", res.stdout)
-
-    def test_installed_receipt_must_match_repo_head_commit(self) -> None:
-        # Review item #10: tie readiness gate to the commit being released.
-        repo = self.make_copy()
-        subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True)
-        subprocess.run(["git", "-C", str(repo), "config", "user.email", "test@example.com"], check=True)
-        subprocess.run(["git", "-C", str(repo), "config", "user.name", "Test"], check=True)
-        (repo / "README.md").write_text("release\n", encoding="utf-8")
-        subprocess.run(["git", "-C", str(repo), "add", "README.md"], check=True)
-        subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "release"], check=True)
-        head = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
-
-        # Receipt has source_commit='1'*40 != head -> must fail readiness.
-        res_mismatch = run_checker(repo / "docs/READINESS.md")
-        self.assertEqual(res_mismatch.returncode, 1, res_mismatch.stdout)
-
-        # Updating exports + installed receipt to match HEAD passes.
-        for mode in ("wired", "wireless"):
-            mpath = repo / f"docs/qualification/{mode}/{mode}.json"
-            doc = json.loads(mpath.read_text(encoding="utf-8"))
-            doc["provenance"]["dependency_versions"]["source_commit"] = head
-            for key in (("perf_30m", "soak_2h") if mode == "wired" else ()):
-                ppath = mpath.parent / doc[key]["path"]
-                pdoc = json.loads(ppath.read_text(encoding="utf-8"))
-                pdoc["provenance"]["dependency_versions"]["source_commit"] = head
-                ppath.write_text(json.dumps(pdoc), encoding="utf-8")
-                doc[key]["sha256"] = hashlib.sha256(ppath.read_bytes()).hexdigest()
-            if mode == "wireless":
-                for stage in ("perf_30m", "soak_2h"):
-                    ppath = mpath.parent / doc["performance"][stage]["result"]["path"]
-                    pdoc = json.loads(ppath.read_text(encoding="utf-8"))
-                    pdoc["provenance"]["dependency_versions"]["source_commit"] = head
-                    ppath.write_text(json.dumps(pdoc), encoding="utf-8")
-                    doc["performance"][stage]["result"]["sha256"] = hashlib.sha256(ppath.read_bytes()).hexdigest()
-            mpath.write_text(json.dumps(doc), encoding="utf-8")
-        paths = {mode: repo / f"docs/qualification/{mode}/{mode}.json" for mode in ("wired", "wireless")}
-        for label in ("installed-jetson-e2e", "live-jetson-rollback"):
-            (repo / f"docs/evidence/{label}.md").write_text(
-                json.dumps(receipt(paths, source_commit=head), indent=2), encoding="utf-8"
-            )
-        res_match = run_checker(repo / "docs/READINESS.md")
-        self.assertEqual(res_match.returncode, 0, res_match.stdout)
 
     def test_section_status_must_be_complete(self) -> None:
         for name in readiness_check.STATUS_LINE_SECTIONS:

@@ -211,7 +211,7 @@ def verify_launched_binaries(build_dir: str | os.PathLike[str] | None,
     ``binaries`` maps a role (``receiver``/``display``) to the path that will be
     launched. Each path must be inside the build directory (symlinks resolved) or
     byte-identical to a binary that build directory produced; nothing else may
-    run under this build's record.
+    run under this build's record. Each record holds the launched file's sha256.
     """
     if build_dir is None or not str(build_dir).strip():
         raise BuildDirMismatchError(f"no build directory given, so the launched binaries cannot be "
@@ -227,7 +227,7 @@ def verify_launched_binaries(build_dir: str | os.PathLike[str] | None,
         launched = os.path.realpath(str(path))
         if _within(root_text, launched):
             records[role] = {"launched": str(path), "build_path": launched,
-                             "verified": "in_build_dir"}
+                             "verified": "in_build_dir", "sha256": _sha256(Path(launched))}
             continue
         digest = _sha256(Path(launched))
         if digest is None:
@@ -240,7 +240,7 @@ def verify_launched_binaries(build_dir: str | os.PathLike[str] | None,
                             f"{os.path.basename(launched)} that build produced")
             continue
         records[role] = {"launched": str(path), "build_path": str(match),
-                         "verified": "identical_copy"}
+                         "verified": "identical_copy", "sha256": digest}
     if problems:
         raise BuildDirMismatchError("; ".join(problems) + f"; {BINARY_HINT}")
     return records

@@ -32,6 +32,7 @@ device). Each case asserts the exact JSON verdict and exit code:
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -40,6 +41,7 @@ import sys
 import tempfile
 import time
 import unittest
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 TIMEOUT_S = 90
@@ -153,6 +155,7 @@ if [ "${FAKE_REAL_LOG:-0}" = 1 ]; then
     esac
 fi
 case "$cmd" in
+    *'sha256sum -- '*) printf '%s' "$cmd" | sed 's/.*sha256sum -- //' | sha256sum; exit 0 ;;
     *runtime_log_dropped*)
         # The end-of-run log-integrity audit (#90 review 4): one section per
         # manifest label (gen1, gen2, ..., attempt) the harness asked for.
@@ -1654,6 +1657,16 @@ class RecoveryQaGates(unittest.TestCase):
             FAKE_STATE='string "projecting"', FAKE_DISP_ALIVE="0",
             FAKE_MEDIA_TIMING="1", FAKE_INPUT_OK="1")
         self.assertEqual(code, 0, doc)
+
+    def test_result_names_the_programs_that_ran_and_when_it_finished(self):
+        before = datetime.now(timezone.utc) - timedelta(seconds=1)
+        code, doc = self.run_qa(["--only", "consumer_restart"], **self.passing_env())
+        self.assertEqual(code, 0, doc)
+        for role, path in (("receiver", "/opt/aa/recv"), ("display", "/opt/aa/disp")):
+            self.assertEqual(doc[role + "_sha256"], hashlib.sha256(path.encode()).hexdigest())
+        self.assertGreater(datetime.fromisoformat(doc["finished_utc"]), before)
+        # Measured before the program starts.
+        self.assertLess(self.last_calls.index("sha256sum -- /opt/aa/recv"), self.last_calls.index("nohup /opt/aa/recv"))
 
     def test_receiver_restart_media_window_covers_fresh_log(self):
         with tempfile.TemporaryDirectory() as directory:

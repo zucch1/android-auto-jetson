@@ -18,20 +18,6 @@ if(AA_ENABLE_DEB_PACKAGE)
         LIBRARY DESTINATION "${deb_libdir}" COMPONENT receiver-deb NAMELINK_SKIP)
     install(TARGETS aareceiver-consumer
         ARCHIVE DESTINATION "${deb_libdir}" COMPONENT receiver-deb)
-    set(_aa_deb_gpu_v4l2 "false")
-    if(AA_ENABLE_GPU_V4L2)
-        set(_aa_deb_gpu_v4l2 "true")
-    endif()
-    file(WRITE "${CMAKE_BINARY_DIR}/receiver-deb-build-options.json"
-        "{\n"
-        "  \"AA_ENABLE_ASAN\": false,\n"
-        "  \"AA_ENABLE_DEB_PACKAGE\": true,\n"
-        "  \"AA_ENABLE_GPU_V4L2\": ${_aa_deb_gpu_v4l2},\n"
-        "  \"AA_ENABLE_TEST_HELPER_BUS\": false,\n"
-        "  \"CMAKE_BUILD_TYPE\": \"${CMAKE_BUILD_TYPE}\"\n"
-        "}\n")
-    install(FILES "${CMAKE_BINARY_DIR}/receiver-deb-build-options.json"
-        DESTINATION "${deb_libdir}" COMPONENT receiver-deb RENAME build-options.json)
     add_custom_target(receiver-deb-binaries DEPENDS ${deb_apps} aa-system-helper
         aasdk aap_protobuf aareceiver-consumer)
 endif()

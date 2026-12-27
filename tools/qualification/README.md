@@ -11,17 +11,9 @@ output as `docs/qualification/wired.json` or `docs/qualification/wireless.json`.
 ```sh
 python3 -B tools/qualification/check_wired.py PACKAGE/wired.json
 python3 -B tools/qualification/check_wireless.py PACKAGE/wireless.json
-python3 -B tools/qualification/check_installed.py PACKAGE/installed.json
 python3 -B tools/qualification/check_privacy.py PACKAGE
 python3 -B -m unittest discover -s tests/qualification -v
 ```
-
-For installed-system qualification (`#191`), `check_installed.py --plan`
-reports offline equivalence gaps against `wired.json` and `wireless.json`,
-`run_installed.py --live` drives timed install/upgrade/rollback and target
-checks on the Jetson, and
-[docs/qualification/installed-runbook.md](../../docs/qualification/installed-runbook.md)
-lists the owner-operated steps.
 
 Both tools exit 0 on their stated checks passing, 1 on invalid/missing/unreadable
 evidence, and 2 on CLI usage errors. Diagnostics deliberately withhold filenames,
@@ -29,6 +21,15 @@ matched text and JSON values, so rejection cannot leak the detected material.
 Use a dedicated export directory: privacy validation scans **every file** below
 the manifest's directory, including unreferenced files. Do not point it at a
 repository or private raw-log directory.
+
+## The installed package
+
+[The runbook](../../docs/qualification/installed-runbook.md) qualifies the installed package on the Jetson.
+`installed_probe.py` only reads: it records what is installed and running, and prints the repair command for
+anything wrong. `check_installed.py` judges the files of a session, writes
+`docs/qualification/installed.json` when every step passes, and judges that receipt again for the readiness gate.
+Its soaks must come from the proven build tree, so their results need the `sha256` that the collector now
+records for each launched program, and the `provenance.json` that `check_installed.py prove` writes.
 
 ## Manifest `aa-wired-qualification/1`
 
