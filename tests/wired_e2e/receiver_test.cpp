@@ -2120,6 +2120,7 @@ struct EnrolmentCase {
     const char* answer{"n"};        // in-process EnrolFlow answer
     const char* duration_ms{"3000"};
     bool dir_fsync_fault = false;   // receiver: every directory fsync fails (#141 B2)
+    const char* failing_stall_ms{};  // receiver: the disk hangs until then, and the write fails (#90)
     bool executable_partial = false;  // real aa-wired-enrol fed "y" with no newline (#141 B3)
 };
 
@@ -2187,6 +2188,12 @@ EnrolmentResult run_enrolment_child(const EnrolmentCase& run) {
         if (std::getenv("AA_TEST_ENROL_DIR_FSYNC_FAULT") != nullptr) {
             aa::trust::test::faults::arm(aa::trust::test::faults::Fault::dir_fsync);
         }
+        if (const char* stall = std::getenv("AA_TEST_ENROL_FAILING_STALL")) {
+            // Never destroyed: this process leaves through _exit().
+            auto* disk = new aa::trust::test::faults::ScopedStall;
+            aa::trust::test::faults::arm(aa::trust::test::faults::Fault::temp_fsync);
+            disk->release_after(std::chrono::milliseconds{std::atoi(stall)});
+        }
         std::vector<std::string> args{"receiver", "--port", "1-2.2", "--wired-enrolment", "--store",
             (root / "approved.json").string(), "--video-socket", (root / "video").string(),
             "--input-socket", (root / "input").string(), "--duration-ms",
@@ -2218,6 +2225,9 @@ EnrolmentResult run_enrolment_child(const EnrolmentCase& run) {
     environment.push_back(root_env.data());
     environment.push_back(duration_env.data());
     if (run.dir_fsync_fault) environment.push_back(fault_env.data());
+    std::string stall_env = std::string{"AA_TEST_ENROL_FAILING_STALL="} +
+                            (run.failing_stall_ms ? run.failing_stall_ms : "");
+    if (run.failing_stall_ms) environment.push_back(stall_env.data());
     environment.push_back(nullptr);
     std::string executable = "/proc/self/exe";
     std::string gtest_filter = std::string{"--gtest_filter="} + run.filter;
@@ -2335,6 +2345,21 @@ TEST(WiredReceiverEnrolment, DirectorySyncFailureIsNotADurableApproval) {
         << result.output;
     EXPECT_EQ(result.output.find("\"event\":\"ready\""), std::string::npos) << result.output;
     EXPECT_TRUE(result.approved) << "the committed record is kept, not rolled back";
+}
+
+// #90 through the receiver loop: the write hangs past the end of the window and
+// then fails. The receiver stays until the client has read "failed", instead of
+// leaving it with an unknown result.
+TEST(WiredReceiverEnrolment, FailedSlowSaveIsReportedAfterTheWindowHasClosed) {
+    const auto result = run_enrolment_child(
+        {.filter = "WiredReceiverEnrolment.FailedSlowSaveIsReportedAfterTheWindowHasClosed", .answer = "y",
+         .duration_ms = "3000", .failing_stall_ms = "5000"});
+    ASSERT_FALSE(result.watchdog_fired) << result.output;
+    ASSERT_TRUE(WIFEXITED(result.status)) << result.status;
+    EXPECT_EQ(WEXITSTATUS(result.status), 3) << result.output;
+    EXPECT_NE(result.consumer_output.find("saving the approval"), std::string::npos) << result.consumer_output;
+    EXPECT_EQ(result.outcome, aa::tools::enrol::Outcome::failed) << result.consumer_output;
+    EXPECT_FALSE(result.approved);
 }
 
 // #141 B3 at executable level: the real aa-wired-enrol, stdin a pipe holding

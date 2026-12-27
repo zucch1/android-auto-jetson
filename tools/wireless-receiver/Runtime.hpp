@@ -29,6 +29,12 @@ inline constexpr std::chrono::milliseconds kAudioStopLimit{5'000};
 
 inline void on_signal(int) { running.store(false); }
 
+// Before the bus goes away: report an approval that is still being written (#90).
+inline void settle_approval(ipc::ControlBusService& bus) {
+    if (!bus.settle_approval([] { return true; }))
+        log_line("{\"event\":\"err\",\"detail\":\"approval_result_unknown\"}");
+}
+
 struct Runtime final {
     using Clock = std::chrono::steady_clock;
     app::WirelessReceiver& receiver;
@@ -802,7 +808,8 @@ struct Runtime final {
         bus.service().report_navigation_request(std::nullopt);
         if (!keep_running) {
             running.store(false);
-            bus.service().shutdown();
+            // An approval still being written is reported first, below (#90).
+            if (!bus.service().approval_pending()) bus.service().shutdown();
         }
         media.audio.stop();
         receiver.stop();
@@ -817,6 +824,10 @@ struct Runtime final {
             bus.service().report_screen_receiver_retired();
         }
         if (on_turn_for_test) { on_turn_for_test(false); }
+        if (!keep_running && bus.service().approval_pending()) {
+            settle_approval(bus);
+            bus.service().shutdown();
+        }
         media.video.close();
         // finish() joins, which a sound output stuck in open() would make wait
         // forever. The caller parks such a worker (WirelessAudioLifecycle, #520).

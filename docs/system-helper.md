@@ -167,10 +167,10 @@ address: `bond_kept_revoked_identity` at each reconciliation for a forgotten pho
 older helper journalled as a removal). Only the owner, or infotainment under its future system
 contract, removes such a pairing; to use such a phone again, the owner unpairs it in Bluetooth
 settings first and then enrols it again in Android Auto (docs/enrolment-ordering.md). `PairingOpened`
-describes admission and follows committed approval, including error 703 (rename
-committed, directory durability uncertain), which emits
-`pairing_approval_not_durable` and keeps helper confirmation consistent with the
-store. Listening for or forging that signal never mints grants. No session D-Bus
+describes admission and follows a durable approval only. After error 703 (rename
+committed, directory durability uncertain) the receiver emits
+`pairing_approval_not_durable`, withdraws the approval and retires the helper
+source. Listening for or forging that signal never mints grants. No session D-Bus
 method proxies Issue. A helper error never persists approval.
 
 If persistence fails before commit or any pairing cancellation/expiry fails

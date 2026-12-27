@@ -28,6 +28,7 @@ constexpr std::string_view kPropertiesInterface = "org.freedesktop.DBus.Properti
     case ErrorCode::ipc_stale_incarnation: return kStaleIncarnationError;
     case ErrorCode::ipc_stale_state: return kStaleStateError;
     case ErrorCode::session_illegal_transition: return kIllegalTransitionError;
+    case ErrorCode::trust_approval_pending: return kApprovalPendingError;
     case ErrorCode::trust_not_wired_candidate: return kNotWiredCandidateError;
     case ErrorCode::invalid_argument: return "org.freedesktop.DBus.Error.InvalidArgs";
     default: return "org.freedesktop.DBus.Error.Failed";

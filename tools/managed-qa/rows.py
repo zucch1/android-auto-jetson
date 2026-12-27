@@ -710,8 +710,15 @@ def row455(row, bench):
     # Yes gives an id StartSession accepts.
     with row.judging("yes"):
         grantor.must(f"candidate {request}", Failed)
-        grantor.must(f"yes {request}", Failed)
-        outcome = grantor.must(f"outcome {request}", Failed)["value"]
+        ok, reply, _ = grantor.ask(f"yes {request}")
+        if not ok and "trust_approval_pending" not in reply:
+            raise Failed(f"yes: {reply}")
+
+        # A slow disk answers "pending" first (#90); only the outcome counts.
+        def ended():
+            value = grantor.must(f"outcome {request}", Failed)["value"]
+            return value if value != "pending" else None
+        outcome = wait_for(ended, 60, "the approval being saved", Failed)
         if outcome != "approved":
             raise Failed(f"the approval ended as {outcome}")
         mark = len(bench.receiver.lines)

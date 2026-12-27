@@ -116,7 +116,9 @@ Typed errors added with the method:
 
 `1.29.0` (#431) adds the runtime setting `driving_limits`, for both transports. Off by default: the phone is told that nothing is restricted while driving, and `speed_mm_s` stays out of the fixes it gets. No D-Bus member changes. See [Driving limits](../INTEGRATION-CONTRACT.md#driving-limits).
 
-`1.31.0` (#535, with helper `1.10.0`; `1.30.0` reserved for #534) keeps the Android Auto Bluetooth profile registered in managed mode after its first grant and refuses per connection when no `bluetooth` grant is live, instead of calling `UnregisterProfile` on revoke, session end, receiver end or registration loss. Release proof requires helper `1.10.0` `GetBluetoothBaselineV1` = `3` (`refusing`). No receiver D-Bus member changes. See [Managed Bluetooth](../INTEGRATION-CONTRACT.md#managed-bluetooth).
+`1.30.0` (#90) adds `Error.ApprovalPending`: a stalled disk is still saving the approval, and the pairing outcome gives the result. No D-Bus member changes. See [Approving a phone on a slow disk](../INTEGRATION-CONTRACT.md#approving-a-phone-on-a-slow-disk).
+
+`1.31.0` (#535, with helper `1.10.0`) keeps the Android Auto Bluetooth profile registered in managed mode after its first grant and refuses per connection when no `bluetooth` grant is live, instead of calling `UnregisterProfile` on revoke, session end, receiver end or registration loss. Release proof requires helper `1.10.0` `GetBluetoothBaselineV1` = `3` (`refusing`). No receiver D-Bus member changes. See [Managed Bluetooth](../INTEGRATION-CONTRACT.md#managed-bluetooth).
 
 `ContractSemVer` is `1.31.0`. The major version is carried in the interface
 name (`org.custom.AndroidAutoReceiver1`); the minor version grows when methods,

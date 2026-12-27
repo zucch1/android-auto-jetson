@@ -712,11 +712,13 @@ int run_managed(const Options& options, trust::ApprovedPhoneStore& store, helper
         if (const auto exit = supervisor.step(wait)) {
             supervisor.stop_approval();
             wired.stop();
+            settle_approval(bus.value());
             return *exit;
         }
     }
     supervisor.stop_approval();
     wired.stop();
+    settle_approval(bus.value());
     bus.value().service().shutdown();
     log_line("{\"event\":\"stopping\"}");
     return 0;
@@ -748,6 +750,9 @@ int receiver_main(int argc, char **argv) {
         report("trust store", loaded.error().code());
         return 3;
     }
+    // Goes on without Bluetooth admissions: the helper is offered nothing meanwhile.
+    if (auto confirmed = store.confirm_loaded(); !confirmed)
+        report("trust store directory sync", confirmed.error().code());
 #ifdef AA_MANAGED_QA
     if (!options->pairing_only || !std::getenv("DBUS_SESSION_BUS_ADDRESS")) return 2;
     // A USB run asks for the helper on the bench's own bus, where there is none.

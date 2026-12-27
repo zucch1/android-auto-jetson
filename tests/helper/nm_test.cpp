@@ -1437,7 +1437,7 @@ TEST_F(NmDaemon, ProvisionalBondCannotReconnectAndReconciliationKeepsItRefused) 
     EXPECT_NE(read_text(directory / "pending-removals").find("02:00:00:00:00:01"), std::string::npos);
     EXPECT_EQ(bluez.command("AuthorizeService hfp"), "rejected");
     // Not approved: the entry is released and the bond kept in BlueZ, refused (#136).
-    ASSERT_TRUE(client->reconcile_bonds(BusClient::approved_bonds(*store), true));
+    ASSERT_TRUE(client->reconcile_bonds(BusClient::approved_bonds(*store).value(), true));
     ASSERT_TRUE(eventually([&] { return read_text(directory / "pending-removals").find("02:00:00:00:00:01") == std::string::npos; }));
     std::this_thread::sleep_for(300ms);
     EXPECT_NE(bluez.command("state").find("\"destructive\": 0,"), std::string::npos) << "the bond was removed";
@@ -1462,7 +1462,7 @@ TEST_F(NmDaemon, JournalReplacementFailureAtCommitRefusesAdmissionAndKeepsTheBon
     EXPECT_EQ(bluez.command("AuthorizeService hfp"), "rejected");
     EXPECT_EQ(bluez.command("NewConnection"), "rejected");
     // The store does not approve the phone: reconciliation demotes it; the bond stays in BlueZ.
-    EXPECT_TRUE(client->reconcile_bonds(BusClient::approved_bonds(*store), true));
+    EXPECT_TRUE(client->reconcile_bonds(BusClient::approved_bonds(*store).value(), true));
     std::this_thread::sleep_for(300ms);
     EXPECT_NE(bluez.command("state").find("\"destructive\": 0,"), std::string::npos) << "the bond was removed";
     EXPECT_EQ(bluez.command("AuthorizeService hfp"), "rejected");

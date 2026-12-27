@@ -16,6 +16,7 @@
 #include <aa/trust/Store.hpp>
 
 #include "../dbus/fakes.hpp"
+#include "../trust/confirm_settled.hpp"
 #include "../trust/fakes.hpp"
 #include "../trust/syscall_faults.hpp"
 
@@ -359,7 +360,7 @@ TEST(ManagedWiredApproval, YesYieldsAnApprovedPhoneIdThatStartSessionAccepts) {
     const auto request = f.prompted();
     ASSERT_TRUE(f.service.pairing_candidate(f.owner, request));
     f.expect_nothing_started();
-    ASSERT_TRUE(f.service.confirm_phone_pairing(f.owner, request));
+    ASSERT_TRUE(aa::trust::test::confirm_settled(f.service, f.owner, request));
     EXPECT_EQ(f.service.pairing_outcome(f.owner, request).value(), "approved");
     EXPECT_EQ(f.events.count_opened(), 1U);
     ASSERT_EQ(f.store.phones().size(), 1U);
@@ -388,7 +389,7 @@ TEST(ManagedWiredApproval, WiredPromptsNeverInvolveTheBluetoothHelper) {
     f.prepare();
     const auto yes = f.prompted();
     ASSERT_TRUE(f.service.pairing_candidate(f.owner, yes));
-    ASSERT_TRUE(f.service.confirm_phone_pairing(f.owner, yes));
+    ASSERT_TRUE(aa::trust::test::confirm_settled(f.service, f.owner, yes));
     EXPECT_EQ(f.service.pairing_outcome(f.owner, yes).value(), "approved");
     EXPECT_TRUE(f.admitted());
     EXPECT_EQ(f.helper.calls, 0U);
@@ -416,7 +417,7 @@ TEST(ManagedWiredApproval, ApprovalNotConfirmedDurableIsNeverSuccess) {
     ASSERT_TRUE(f.service.pairing_candidate(f.owner, request));
     {
         const ttest::faults::ScopedFault fault{ttest::faults::Fault::dir_fsync};
-        const auto confirmed = f.service.confirm_phone_pairing(f.owner, request);
+        const auto confirmed = aa::trust::test::confirm_settled(f.service, f.owner, request);
         ASSERT_FALSE(confirmed);
         EXPECT_EQ(confirmed.error().code(), ErrorCode::trust_store_not_durable);
     }
@@ -446,7 +447,7 @@ TEST(ManagedWiredApproval, UnconfirmedApprovalAuthorizesNothingUntilASaveIsConfi
     aa::core::PhoneId phone{};
     {
         const ttest::faults::ScopedFault fault{ttest::faults::Fault::dir_fsync};
-        ASSERT_FALSE(f.service.confirm_phone_pairing(f.owner, request));
+        ASSERT_FALSE(aa::trust::test::confirm_settled(f.service, f.owner, request));
         ASSERT_EQ(f.store.phones().size(), 1U);  // committed, kept in memory
         phone = f.store.phones()[0].phone_id;
         for (int round = 0; round < 3; ++round) {
@@ -557,7 +558,7 @@ TEST(ManagedWiredApproval, FailedForgetKeepsAnUnconfirmedRecordUnauthorized) {
     ASSERT_TRUE(f.service.pairing_candidate(f.owner, request));
     {
         const ttest::faults::ScopedFault fault{ttest::faults::Fault::dir_fsync};
-        ASSERT_FALSE(f.service.confirm_phone_pairing(f.owner, request));
+        ASSERT_FALSE(aa::trust::test::confirm_settled(f.service, f.owner, request));
     }
     ASSERT_EQ(f.store.phones().size(), 1U);
     const auto phone = f.store.phones()[0].phone_id;
@@ -668,7 +669,7 @@ TEST(ManagedWiredApproval, OpenPromptSurvivesReleaseAllButNoNewPromptOpens) {
     EXPECT_EQ(f.service.pairing_outcome(f.owner, request).value(), "pending");
     // A yes during the barrier only writes the approval; nothing can start.
     ASSERT_TRUE(f.service.pairing_candidate(f.owner, request));
-    ASSERT_TRUE(f.service.confirm_phone_pairing(f.owner, request));
+    ASSERT_TRUE(aa::trust::test::confirm_settled(f.service, f.owner, request));
     f.step(2);
     const auto phone = f.store.phones().at(0).phone_id;
     EXPECT_FALSE(f.service.start_session(f.owner, 42, "wired", phone));
@@ -720,7 +721,7 @@ TEST(ManagedWiredApproval, NothingIsApprovedOrStartedWithoutAnAnswer) {
     EXPECT_EQ(f.requests().size(), 1U);
     f.expect_nothing_started();
     // A late yes changes nothing.
-    EXPECT_FALSE(f.service.confirm_phone_pairing(f.owner, request));
+    EXPECT_FALSE(aa::trust::test::confirm_settled(f.service, f.owner, request));
     EXPECT_FALSE(f.admitted());
 }
 
@@ -730,18 +731,18 @@ TEST(ManagedWiredApproval, StaleForeignAndDuplicateAnswersChangeNothing) {
     const auto request = f.prompted();
     // Foreign: another connection (other uid, not the name owner).
     EXPECT_FALSE(f.service.pairing_candidate(f.foreign, request));
-    EXPECT_FALSE(f.service.confirm_phone_pairing(f.foreign, request));
+    EXPECT_FALSE(aa::trust::test::confirm_settled(f.service, f.foreign, request));
     EXPECT_FALSE(f.service.cancel_phone_pairing(f.foreign, request));
     EXPECT_FALSE(f.admitted());
     EXPECT_EQ(f.service.pairing_outcome(f.owner, request).value(), "pending");
     // Unknown id: nothing.
-    EXPECT_FALSE(f.service.confirm_phone_pairing(f.owner, aa::core::PairingRequestId{request.value + 1000}));
+    EXPECT_FALSE(aa::trust::test::confirm_settled(f.service, f.owner, aa::core::PairingRequestId{request.value + 1000}));
     // Consumer-opened requests stay refused in managed mode.
     EXPECT_FALSE(f.service.request_add_phone(f.owner));
     // Duplicate: the second yes after a durable approval writes nothing more.
     ASSERT_TRUE(f.service.pairing_candidate(f.owner, request));
-    ASSERT_TRUE(f.service.confirm_phone_pairing(f.owner, request));
-    EXPECT_FALSE(f.service.confirm_phone_pairing(f.owner, request));
+    ASSERT_TRUE(aa::trust::test::confirm_settled(f.service, f.owner, request));
+    EXPECT_FALSE(aa::trust::test::confirm_settled(f.service, f.owner, request));
     // Closing the window afterwards keeps the one approval.
     EXPECT_TRUE(f.service.cancel_phone_pairing(f.owner, request));
     EXPECT_EQ(f.store.phones().size(), 1U);
@@ -759,7 +760,7 @@ TEST(ManagedWiredApproval, UnplugClosesAPendingPromptAndAStaleYesApprovesNothing
     f.advance(4s);
     f.step();
     EXPECT_EQ(f.service.pairing_outcome(f.owner, request).value(), "cancelled");
-    EXPECT_FALSE(f.service.confirm_phone_pairing(f.owner, request));
+    EXPECT_FALSE(aa::trust::test::confirm_settled(f.service, f.owner, request));
     EXPECT_FALSE(f.admitted());
     EXPECT_TRUE(f.store.phones().empty());
     f.expect_nothing_started();
@@ -769,7 +770,7 @@ TEST(ManagedWiredApproval, YesBeforeTheCandidateWasShownApprovesNothing) {
     Fixture f;
     f.prepare();
     const auto request = f.prompted();
-    EXPECT_FALSE(f.service.confirm_phone_pairing(f.owner, request));
+    EXPECT_FALSE(aa::trust::test::confirm_settled(f.service, f.owner, request));
     EXPECT_FALSE(f.admitted());
     f.step(3);
     EXPECT_EQ(f.requests().size(), 1U);
@@ -797,7 +798,7 @@ TEST(ManagedWiredApproval, ConsumerLossIsNotAnAnswerAndTheNextConsumerIsAsked) {
     EXPECT_NE(f.requests().back(), first);
     EXPECT_EQ(f.probes.size(), 1U);
     ASSERT_TRUE(f.service.pairing_candidate(f.owner, f.requests().back()));
-    ASSERT_TRUE(f.service.confirm_phone_pairing(f.owner, f.requests().back()));
+    ASSERT_TRUE(aa::trust::test::confirm_settled(f.service, f.owner, f.requests().back()));
     EXPECT_TRUE(f.admitted());
 }
 

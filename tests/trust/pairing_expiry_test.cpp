@@ -6,6 +6,7 @@
 // leaves the store untouched.
 #include <aa/trust/PairingPolicy.hpp>
 
+#include "confirm_settled.hpp"
 #include "fakes.hpp"
 
 #include <gtest/gtest.h>
@@ -28,7 +29,7 @@ TEST(PairingExpiry, ConfirmJustInsideWindowApproves) {
     ASSERT_TRUE(policy.pairing_requested(request).has_value());
 
     clock.advance(trust::PairingPolicy::kConfirmWindow);
-    const auto approved = policy.pairing_confirmed(request);
+    const auto approved = aa::trust::test::confirm_settled(policy, request);
     ASSERT_TRUE(approved.has_value());
     EXPECT_EQ(store.lookup(test::identity_of(trust::TransportIdentity{test::kWired})),
               trust::Decision::approved);
@@ -47,7 +48,7 @@ TEST(PairingExpiry, ConfirmAfterWindowIsRejectedAndNotPersisted) {
 
     clock.advance(aa::core::Milliseconds{
         trust::PairingPolicy::kConfirmWindow.count + 1});
-    const auto expired = policy.pairing_confirmed(request);
+    const auto expired = aa::trust::test::confirm_settled(policy, request);
 
     ASSERT_FALSE(expired.has_value());
     EXPECT_EQ(expired.error().code(), ErrorCode::session_pairing_timeout);
@@ -94,11 +95,11 @@ TEST(PairingExpiry, WindowIsPerRequestAndIndependent) {
     ASSERT_TRUE(policy.pairing_requested(late).has_value());
 
     clock.advance(aa::core::Milliseconds{40'000});
-    const auto expired_confirm = policy.pairing_confirmed(early);
+    const auto expired_confirm = aa::trust::test::confirm_settled(policy, early);
     ASSERT_FALSE(expired_confirm.has_value());
     EXPECT_EQ(expired_confirm.error().code(), ErrorCode::session_pairing_timeout);
 
-    const auto fresh_confirm = policy.pairing_confirmed(late);
+    const auto fresh_confirm = aa::trust::test::confirm_settled(policy, late);
     ASSERT_TRUE(fresh_confirm.has_value());
     EXPECT_EQ(store.lookup(test::identity_of(trust::TransportIdentity{test::kWireless})),
               trust::Decision::approved);

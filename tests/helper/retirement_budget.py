@@ -23,7 +23,7 @@ import time
 from gi.repository import Gio, GLib
 
 from bluez_mock import connect
-from bluez_runtime import Surface, command, control, rejected, wait
+from bluez_runtime import Surface, command, confirm, control, rejected, wait
 from composition_runtime import ComposedSurface
 from enrolment_retirement import restart_receiver, stop_helper
 from private_bus import line, process, send
@@ -116,7 +116,7 @@ def contended_forget(build: Path) -> None:
             GLib.Variant("(su)", ("org.custom.BudgetConsumer", 0)), None, Gio.DBusCallFlags.NONE, 1000, None)
         control(consumer, "RegisterConsumer", GLib.Variant("(s)", ("org.custom.BudgetConsumer",)))
         request = control(consumer, "RequestAddPhone").unpack()[0]
-        control(consumer, "ConfirmPhonePairing", GLib.Variant("(t)", (request,)))
+        confirm(consumer, request)
         phone = int(command(receiver, "phone").split()[1])
         assert command(receiver, "stop-clock") == "0"  # no timed retry before the state is read (#371)
         command(receiver, "worker-release")
@@ -155,7 +155,7 @@ def contended_forget(build: Path) -> None:
         control(consumer, "ForgetPhone", GLib.Variant("(t)", (phone,)))
         assert command(receiver, "pending-revocations") == "0"
         request = control(consumer, "RequestAddPhone").unpack()[0]
-        control(consumer, "ConfirmPhonePairing", GLib.Variant("(t)", (request,)))
+        confirm(consumer, request)
         print("PASS shared_client_mutex_budget_retains_exact_source_for_retry", flush=True)
 
 

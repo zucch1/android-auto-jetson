@@ -55,6 +55,8 @@ void ControlService::reconcile_bonds() {
     // Defer authoritative reconciliation while any pending adoption outcome cannot be
     // durably resolved: sending an approved set omitting a helper-committed but locally
     // unfinalized phone would demote it into revoked-bonds.
+    // Likewise while an approval is being written: its bond is not in the approved set yet.
+    if (saving_) return;
     if (!recover_pending_adoptions()) {
         reconcile_due_ = true;
         if (!reconcile_failing_) events_.emit(DiagnosticEmitted{DiagnosticSeverity::warning, "bond_reconcile_pending", 0});

@@ -53,7 +53,9 @@
     <!-- Opens the pairing window for a pending request id. Only the same
          consumer that requested it, for the same id. Since 1.1.0 a wired
          approval whose store write could not be made durable fails with
-         Error.NotDurable (the request is spent). -->
+         Error.NotDurable (the request is spent). Since 1.30.0 a slow write
+         returns Error.ApprovalPending. Await PairingCompleted or GetPairingOutcome.
+         CancelPhonePairing also returns Error.ApprovalPending during this write. -->
     <method name="ConfirmPhonePairing">
       <arg name="request_id" type="t" direction="in"/>
     </method>

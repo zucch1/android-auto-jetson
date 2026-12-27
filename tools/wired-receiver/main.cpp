@@ -327,6 +327,10 @@ class SwitchablePhones final : public aa::ipc::PhoneDirectory {
     pairing_confirmed(aa::core::PairingRequestId request) override {
         return now().pairing_confirmed(request);
     }
+    aa::core::Result<aa::core::PhoneId> poll_approval() override {
+        return now().poll_approval();
+    }
+    void abandon_approval() override { now().abandon_approval(); }
     aa::core::Result<void> validate_pairing(aa::core::PairingRequestId request) override {
         return now().validate_pairing(request);
     }
@@ -546,12 +550,17 @@ int run_wired_enrolment(aa::ipc::ControlBusService &bus, aa::app::WiredEnrolment
     const auto until = std::min(deadline, std::chrono::steady_clock::now() + window);
     log_line("{\"event\":\"wired_enrolment_open\",\"phone_id\":\"" + label +
              "\",\"window_ms\":" + std::to_string(window.count()) + "}");
-    while (g_running.load() && std::chrono::steady_clock::now() < until && !enrolment.completion()) {
+    while (g_running.load() && !enrolment.completion() && std::chrono::steady_clock::now() < until) {
         const auto left = std::chrono::ceil<std::chrono::milliseconds>(
             until - std::chrono::steady_clock::now()).count();
-        const auto step = bus.cycle(Milliseconds{std::clamp<std::int64_t>(left, 0, 1000)});
+        const auto step = bus.cycle(Milliseconds{std::clamp<std::int64_t>(left, 1, 1000)});
         if (!step.has_value()) {
             log_line("{\"event\":\"err\",\"detail\":\"dbus\"}");
+            break;
+        }
+        // A yes on a slow disk (#90) can outlast the window, or a stop request.
+        if (!bus.settle_approval([] { return !g_running.load(); })) {
+            log_line("{\"event\":\"err\",\"detail\":\"approval_result_unknown\"}");
             break;
         }
     }
