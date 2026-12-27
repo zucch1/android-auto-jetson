@@ -564,6 +564,13 @@ Feature-detect with `ContractSemVer >= 1.23.0` and `resources.mode=managed`.
    open, because it holds no device: a yes writes the approval, which
    `StartSession` cannot use before `ResumeGrants`. No new prompt opens while the
    barrier is raised.
+7. **A worker that is slow to exit.** The kernel can delay the exit of a stopped
+   USB worker or probe, for example during a USB reset. The receiver keeps
+   answering meanwhile. In managed mode `transport` stays listed as above, a
+   `screen` hold the worker had stays `revoking` or `unproven`, and
+   `ListAttachedPhones` keeps its last answer. No new probe starts. After a
+   projection worker, any `StartSession` stays queued; after a probe, only a
+   wired one does. Everything resumes once the worker is gone.
 
 Limits: the receiver's per-run pairing id budget (`PairingGate::kIssuedBudget`,
 64) bounds prompts until the receiver restarts; the probe switches an unknown
@@ -694,7 +701,8 @@ A successful clear or withdrawal waits for any location send in progress to
 finish. No earlier fix can be sent after the reply, including one held for
 the phone's minimum interval. The supervised USB worker must acknowledge the
 clear. If acknowledgement fails or times out after one second, the supervisor
-stops and reaps the worker before replying. Bytes already written to the
+stops the worker before replying, with `SIGKILL` if needed. A killed worker
+sends nothing more, even while the kernel delays its exit. Bytes already written to the
 transport can still arrive later.
 
 The receiver never accesses GNSS hardware or persists fixes. Coordinates
