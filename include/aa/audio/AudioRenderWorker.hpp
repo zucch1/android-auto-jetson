@@ -88,8 +88,11 @@ public:
     static constexpr std::chrono::milliseconds kDefaultOpenLimit{10'000};
     // Fails the worker (timeout) when replacing a failed sink has taken longer
     // than the limit. The thread itself stays in open() until that returns.
-    // Owners call it regularly; submit() applies the same limit to its wait.
+    // submit() and take_completion() check it too; an owner without a session
+    // calls it itself.
     void expire_reopen();
+    // A failed sink is being replaced, or stuck being replaced.
+    [[nodiscard]] bool reopening() const;
     // Non-blocking check and bounded wait for worker thread exit, used by the
     // supervisor to reap cancelled startup workers off the dispatch path.
     [[nodiscard]] bool thread_exited() const noexcept;
@@ -377,7 +380,7 @@ private:
                std::optional<AudioDispatchObservation> parent = {},
                std::optional<RenderFailureSnapshot> snapshot = {},
                std::optional<WorkerAdmission> admission = {});
-    void latch_reopen_timeout_locked();
+    void expire_reopen_locked();
     void maybe_bypass_locked(core::Nanoseconds now);
     void enter_bypass_locked(const char* trigger);
     void reconcile_bypass_locked(const RenderStep& step);

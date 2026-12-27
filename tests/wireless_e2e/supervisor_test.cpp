@@ -2831,7 +2831,21 @@ TEST(ManagedSupervisor, HungAudioOpenFailsEachStartInBoundedTimeAndRecovers) {
         EXPECT_EQ(h.wireless_audio.retiring_count(), 1U);
         EXPECT_EQ(hang.state->opens.load(), 1U);  // never two opens at once
     }
-    hang.release();
+    {
+        // The old open ends halfway and the new one hangs: one limit for both.
+        HangingOpen next;
+        std::jthread later{[&] { std::this_thread::sleep_for(600ms); hang.release(); }};
+        const auto began = std::chrono::steady_clock::now();
+        const auto startup = wr::start_wireless_audio_ready(
+            h.wireless_audio, [&] { return next.worker(); },
+            [](aa::core::Milliseconds) -> aa::core::Result<void> { return {}; },
+            [&] { return h.service.state(); }, *h.server, &h.broker, {},
+            std::chrono::steady_clock::now() + 5s, running_flag, 1000ms);
+        EXPECT_LT(std::chrono::steady_clock::now() - began, 1400ms);
+        ASSERT_TRUE(startup.opened);
+        EXPECT_FALSE(startup.opened->has_value());
+        EXPECT_EQ(next.state->opens.load(), 1U);
+    }
     ASSERT_TRUE(h.wireless_audio.wait_one_for(3s));
     const auto startup = start();
     ASSERT_TRUE(startup.opened);

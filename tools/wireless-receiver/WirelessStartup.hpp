@@ -191,7 +191,8 @@ inline WirelessAudioStartupResult start_wireless_audio_ready(
     const auto open_timeout = [] {
         return WirelessAudioStartupResult{nullptr, Error{ErrorCode::timeout}, std::nullopt, false};
     };
-    auto open_until = std::chrono::steady_clock::now() + open_limit;
+    // One budget for the old worker and the new open together.
+    const auto open_until = std::chrono::steady_clock::now() + open_limit;
     while (lifecycle.has_retiring()) {
         lifecycle.reap();
         if (!lifecycle.has_retiring()) break;
@@ -207,7 +208,6 @@ inline WirelessAudioStartupResult start_wireless_audio_ready(
         return {nullptr, Error{ErrorCode::internal}, std::nullopt, false};
     }
 
-    open_until = std::chrono::steady_clock::now() + open_limit;
     for (;;) {
         if (auto ready = worker->wait_ready_for(std::chrono::milliseconds{0})) {
             return {std::move(worker), std::move(ready), std::nullopt, false};

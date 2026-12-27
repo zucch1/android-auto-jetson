@@ -1115,8 +1115,59 @@ TEST(WirelessAudioWorker, CatchUpLifetimeTotalsSurviveRealSinkReopen) {
     }
 }
 
-// #520: replacing a failed sink hangs. Neither the session thread's submit()
-// nor an owner that only polls may wait for it without a limit.
+// #520: replacing a failed sink is slow. The session thread's submit() does not
+// wait for it, the ACK is held until it is done, and the new sink plays the audio.
+TEST(WirelessAudioWorker, SlowSinkReopenDoesNotBlockSubmit) {
+    auto gate = std::make_shared<SinkGate>();
+    gate->fail_write_index = 1;
+    std::promise<void> release;
+    std::atomic<unsigned> opens{0};
+    audio::AudioRenderWorker audio{
+        wr::audio_config(audio::SinkBackend::pulse, {}, audio::kWirelessPlayoutDepth), {},
+        [&, released = release.get_future().share()](const audio::RouterConfig& config) {
+            if (++opens > 1) (void)released.wait_for(std::chrono::seconds{3});
+            return fake_router(gate)(config);
+        },
+        audio::AudioRenderWorker::monotonic_now,
+        audio::AudioRenderWorker::kDefaultAckReleaseDrainTimeout, audio::AudioCreditPolicy{4}};
+    ASSERT_TRUE(audio.ready());
+    const auto role = proto::ChannelRole::media_audio;
+    const std::vector<std::byte> chunk(8192, std::byte{0x33});
+    const auto submit = [&](std::uint64_t seq) {
+        return audio.submit({{role, seq, audio::AudioRenderWorker::monotonic_now()}, chunk}, {role, 0, seq, 7});
+    };
+    const auto take = [&](std::chrono::milliseconds wait) {
+        return audio.take_completion(std::chrono::steady_clock::now() + wait);
+    };
+    ASSERT_TRUE(submit(1));
+    const auto until = std::chrono::steady_clock::now() + std::chrono::seconds{3};
+    while (!audio.reopening() && std::chrono::steady_clock::now() < until) {
+        std::this_thread::sleep_for(std::chrono::milliseconds{2});
+    }
+    ASSERT_TRUE(audio.reopening());
+    const auto began = std::chrono::steady_clock::now();
+    // The phone's whole window arrives meanwhile.
+    for (std::uint64_t seq = 2; seq <= 5; ++seq) { ASSERT_TRUE(submit(seq)) << seq; }
+    EXPECT_LT(std::chrono::steady_clock::now() - began, std::chrono::seconds{1});
+    EXPECT_FALSE(take(std::chrono::milliseconds{50}));
+    release.set_value();
+    for (std::uint64_t seq = 1; seq <= 5; ++seq) {
+        const auto completion = take(std::chrono::seconds{3});
+        ASSERT_TRUE(completion) << seq;
+        EXPECT_EQ(completion->sequence, seq);
+    }
+    ASSERT_TRUE(audio.wait_idle(std::chrono::steady_clock::now() + std::chrono::seconds{3}));
+    EXPECT_FALSE(audio.failure());
+    EXPECT_TRUE(audio.finish());
+    std::size_t played = 0;
+    for (std::size_t write = 1; write < gate->pcm.size(); ++write) { // write 0 failed
+        played += static_cast<std::size_t>(std::count(gate->pcm[write].begin(), gate->pcm[write].end(), std::byte{0x33}));
+    }
+    EXPECT_EQ(played, 4 * chunk.size());
+}
+
+// #520: replacing a failed sink hangs. An owner that submits or only polls
+// sees the worker fail at the limit.
 TEST(WirelessAudioWorker, HungSinkReopenFailsTheWorkerInBoundedTime) {
     for (const bool by_submit : {true, false}) {
         SCOPED_TRACE(by_submit);
@@ -1147,7 +1198,9 @@ TEST(WirelessAudioWorker, HungSinkReopenFailsTheWorkerInBoundedTime) {
         ASSERT_EQ(opens.load(), 2U);
         const auto began = std::chrono::steady_clock::now();
         if (by_submit) {
-            const auto refused = submit(2);
+            ASSERT_TRUE(submit(2));
+            std::this_thread::sleep_for(std::chrono::milliseconds{250});
+            const auto refused = submit(3);
             ASSERT_FALSE(refused);
             EXPECT_EQ(refused.error().code(), aa::ErrorCode::timeout);
         } else {
