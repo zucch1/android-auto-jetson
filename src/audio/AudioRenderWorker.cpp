@@ -522,6 +522,7 @@ AudioRenderWorker::submit(const protocol::MessageView& message, channels::AvDeli
     }
     if (!reopening && bypass_since_ && bypass_epoch_ == session_epoch_) {
         ++bypass_dropped_;
+        ++chunks_undecoded_;
         note_unacked_locked(*role);
         completed_.push_back(id);
         auto observation = credit_event(channels::AvCreditEvent::granted, id);
@@ -908,6 +909,11 @@ core::Result<void> AudioRenderWorker::finish() {
 std::optional<RouterReport> AudioRenderWorker::final_report() const {
     std::lock_guard lock(mutex_);
     return final_report_;
+}
+
+std::optional<AudioAccount> AudioRenderWorker::final_account() const {
+    std::lock_guard lock(mutex_);
+    return final_account_;
 }
 
 channels::AvObservation
@@ -1457,6 +1463,7 @@ void AudioRenderWorker::run(RouterConfig config, const OpenRouter& open) {
                                                          job.header.timestamp, job.receiver_input_at,
                                                          job.dequeued_at};
                 std::optional<WorkerAdmission> admission{job.admission};
+                std::size_t taken = 0; // packets the router accepted
                 if (!job.parts) {
                     submitted = local_router.submit({job.header, job.pcm}, job.receiver_input_at);
                 } else {
@@ -1471,11 +1478,13 @@ void AudioRenderWorker::run(RouterConfig config, const OpenRouter& open) {
                             {header, std::span{job.pcm}.subspan(offset, part.bytes)},
                             part.receiver_input_at, &part != &job.parts->back());
                         if (!submitted) { break; }
+                        ++taken;
                         offset += part.bytes;
                         admission.reset(); // the first packet's
                     }
                 }
                 if (!submitted) {
+                    chunks_undecoded_ += job.chunks() - taken;
                     latch(submitted.error(), AudioFailureOrigin::router_submit,
                           local_router.report().queue_rejection, dispatch, {}, admission);
                     break;
@@ -1742,7 +1751,9 @@ void AudioRenderWorker::run(RouterConfig config, const OpenRouter& open) {
             // Arrivals queue while the failed sink is replaced; the new route
             // anchors on the first of them.
             local_router.close();
-            lifetime = accumulate_router_stats(lifetime, local_router.report().stats);
+            // Joins `lifetime` when a new route replaces this one. If none does,
+            // local_router stays the last route, which the final counts add.
+            const auto ended = local_router.report().stats;
             ++sink_reopens;
             auto reopened = open(config);
             lock.lock();
@@ -1750,6 +1761,7 @@ void AudioRenderWorker::run(RouterConfig config, const OpenRouter& open) {
             in_flight_ = false;
             const bool healthy =
                 reopened && reopened.value().state() != RouterState::degraded;
+            if (healthy) { lifetime = accumulate_router_stats(lifetime, ended); }
             if (healthy && stopping_) {
                 // stop() ran while the lock was released for open(): keep the
                 // new route private so shutdown below flushes and closes it,
@@ -1829,6 +1841,9 @@ void AudioRenderWorker::run(RouterConfig config, const OpenRouter& open) {
         std::lock_guard lock(mutex_);
         router_ = nullptr;
         final_report_ = local_router.report();
+        final_account_ = AudioAccount{accumulate_router_stats(lifetime, final_report_->stats),
+                                      !failure_ && sink_reopens == 0};
+        final_account_->stats.chunks_undecoded += chunks_undecoded_;
         stopped_ = true;
         cv_.notify_all();
     }

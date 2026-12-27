@@ -557,6 +557,20 @@ struct RouterStats final {
     // minimum prevents additional shedding.
     std::uint64_t playout_shed_residual_chunks{};
     core::Nanoseconds playout_shed_residual_peak{};
+    // Decoded frames thrown away before they were handed to the sink: by a
+    // cancelled stream, a failed write or schedule, or the end of the route.
+    // With them every decoded frame has an end once the route is closed:
+    // decoded + stretched = retained + trimmed + compressed + discarded.
+    std::uint64_t frames_discarded{};
+    // Packets thrown away while the decoder had given no frame for them yet.
+    std::uint64_t chunks_undecoded{};
+};
+
+// What became of all sound of one render worker, over every route it had.
+struct AudioAccount final {
+    RouterStats stats{}; // chunks_undecoded: also the packets no router ever got
+    // False: a sink failed, so what it had already taken may not have played.
+    bool tail_known{true};
 };
 
 // One playout re-anchor (stream start, resume, or underrun) of one role, or one

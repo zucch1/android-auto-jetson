@@ -40,7 +40,8 @@ int run_wireless_projection(const Options& options, app::WirelessReceiver& recei
                             helper::BusClient& helper, ipc::ControlBusService& bus,
                             const std::optional<trust::TransportIdentity>& identity,
                             Runtime::Clock::time_point deadline, ipc::VideoServer& video,
-                            ipc::InputServer& input, WirelessKeep keep_running = {},
+                            ipc::InputServer& input, tools::RunTotals& totals,
+                            WirelessKeep keep_running = {},
                             ManagedVideoBroker* managed_video = nullptr,
                             WirelessAudioLifecycle* audio_lifecycle = nullptr, ManagedWifi* wifi = nullptr,
                             ManagedBluetooth* bluetooth = nullptr) {
@@ -194,6 +195,7 @@ int run_wireless_projection(const Options& options, app::WirelessReceiver& recei
     });
     Runtime runtime{receiver, helper, bus, video, input,
                     media, identity, deadline};
+    runtime.totals = &totals;
     runtime.runtime_settings_seen = runtime_settings_seen;
     runtime.keep_running = std::move(keep_running);
     runtime.managed_video = managed_video;
@@ -254,7 +256,7 @@ struct ProjectionSockets final {
 int run_managed(const Options& options, trust::ApprovedPhoneStore& store, helper::BusClient& helper,
                 app::WirelessReceiver& receiver, ipc::PairingIdSource& ids, trust::PairingPolicy& phones,
                 Runtime::Clock::time_point deadline, DiagnosticOutput& diagnostic_output,
-                const ipc::ResourceModePolicy& mode_policy) {
+                const ipc::ResourceModePolicy& mode_policy, tools::RunTotals& totals) {
     WirelessAudioLifecycle wireless_audio;
     std::optional<ProjectionSockets> sockets;
     ipc::ControlBusService* bus_ptr = nullptr;
@@ -602,7 +604,7 @@ int run_managed(const Options& options, trust::ApprovedPhoneStore& store, helper
 #endif
             if (!sockets) return 3;
             return run_wireless_projection(options, receiver, helper, bus.value(), named,
-                                           deadline, sockets->video, sockets->input, keep,
+                                           deadline, sockets->video, sockets->input, totals, keep,
                                            &sockets->video_broker, &wireless_audio,
                                            bus.value().service().resource_grants() ? &wifi : nullptr,
                                            bus.value().service().resource_grants() ? &bluetooth : nullptr);
@@ -812,6 +814,12 @@ int receiver_main(int argc, char **argv) {
     aa::ipc::RandomPairingIdSource ids;
     aa::app::WirelessReceiver receiver{
         {store, clock, diagnostics}, *helper.value(), aa::app::WirelessLink::Config{}};
+    // One run for the whole process. Declared before the sockets and the sound
+    // outputs, so it closes the record after them on every way out.
+    const auto store_file = options->store_dir / "approved-phones.json";
+    tools::RunRecord record{store_file, "wireless", tools::RunRecord::kExitWait,
+                            tools::installed_run_marker(store_file, "wireless")};
+    tools::RecordedRun recorded_run{record};
     if (options->pairing_only) {
 #ifdef AA_MANAGED_QA
         const auto policy = ipc::resource_mode_from_admission(config::mode::Admission::test, qa::kConsumer);
@@ -819,7 +827,8 @@ int receiver_main(int argc, char **argv) {
         // Installation admission still permits only standalone projection until row 10.
         const auto policy = ipc::resource_mode_from_admission(config::mode::Admission::standalone);
 #endif
-        return run_managed(*options, store, *helper.value(), receiver, ids, phones, deadline, output, *policy);
+        return run_managed(*options, store, *helper.value(), receiver, ids, phones, deadline, output, *policy,
+                           recorded_run.totals);
     }
     std::optional<aa::trust::TransportIdentity> identity;
     for (const auto &phone : store.phones()) {
@@ -853,7 +862,7 @@ int receiver_main(int argc, char **argv) {
         return 3;
     }
     return run_wireless_projection(*options, receiver, *helper.value(), bus.value(), *identity,
-                                   deadline, sockets.value().video, sockets.value().input);
+                                   deadline, sockets.value().video, sockets.value().input, recorded_run.totals);
 }
 } // namespace aa::wireless_receiver
 

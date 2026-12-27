@@ -254,8 +254,8 @@ def row2(row, bench):
         wrong = [f"{path} {flag}" for path in programs for flag in flags
                  if command(path, flag, timeout=10).returncode != 2]
         row.expect("refuse", not wrong, "; ".join(wrong) or f"{len(programs)} programs, status 2 each time")
-    row.blocked("switch", "needs infotainment's retire-infotainment, a receiver that records its sound and dropped "
-                          "pictures (docs/installation-modes.md), a provisioned managed test installation and a reboot")
+    row.blocked("switch", "needs infotainment's retire-infotainment (docs/installation-modes.md), a provisioned "
+                          "managed test installation and a reboot")
     stopped = None
     try:
         standalone(row, bench)
@@ -277,7 +277,8 @@ def proofs(row, bench):
         done = bench.proof("--check", role, root=("sudo", "-n"))
         found = done.stdout.splitlines()
         if done.returncode == 0 and found:
-            row.passed("proof_" + role, f"{len(found)} claims clear")
+            lost = [line for line in found if "; unknown: " in line]
+            row.passed("proof_" + role, "; ".join([f"{len(found)} claims clear", *lost]))
         else:
             # What is left can also be somebody else's: nothing here says the product is wrong.
             row.blocked("proof_" + role, "; ".join(line for line in found if ": not clear: " in line) or
@@ -321,6 +322,9 @@ def standalone(row, bench):
         for child in children:
             child.stop()
         bench.take_lease()
+    record = store / "last-run-wired"
+    text = record.read_text() if record.exists() else ""
+    row.expect("run_record", "\nstate closed\n" in text, " ".join(text.split()) or "the receiver wrote none")
 
 
 # ---- row 4 --------------------------------------------------------------------
@@ -928,6 +932,7 @@ def rows(options):
         "2": ("installation modes", 1, "", {
             "refuse": "the shipped programs refuse every managed start",
             "standalone": "the shipped receiver still projects in standalone",
+            "run_record": "it closed the record of its run",
             "proof_refused": "the two proof programs prove nothing without a switch",
             "proof_helper": "with everything stopped, all of retire-helper's claims are clear",
             "proof_receiver": "with everything stopped, all of retire-receiver's claims are clear",

@@ -202,6 +202,9 @@ public:
     void stop();
     [[nodiscard]] core::Result<void> finish();
     [[nodiscard]] std::optional<RouterReport> final_report() const;
+    // Of every route this worker had, once it has ended (final_report() is the
+    // last route's). nullopt while it runs, or when no route ever opened.
+    [[nodiscard]] std::optional<AudioAccount> final_account() const;
 
 private:
     enum class SinkState : std::uint8_t { ready, reopening };
@@ -368,6 +371,8 @@ private:
     void discard_if(Queue& queue, Predicate predicate) {
         for (auto it = queue.begin(); it != queue.end();) {
             if (predicate(*it)) {
+                // One the router has is in the router's own count.
+                if (!it->dequeued_at) { chunks_undecoded_ += it->chunks(); }
                 release(*it);
                 it = queue.erase(it);
             } else {
@@ -434,6 +439,8 @@ private:
     std::optional<AudioRejectionSnapshot> frozen_rejection_;
     AvCreditLedger credit_ledger_;
     std::optional<RouterReport> final_report_;
+    std::optional<AudioAccount> final_account_;
+    std::uint64_t chunks_undecoded_{}; // accepted, and dropped before a router had them
     bool initialized_{};
     SinkReport sink_report_{};
     bool stopping_{};

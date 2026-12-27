@@ -564,6 +564,12 @@ public:
         return producer_.has_value();
     }
 
+    // Pictures dropped here for any reason, over the outlet's life.
+    [[nodiscard]] std::uint64_t dropped() const {
+        std::lock_guard lock(mutex_);
+        return dropped_;
+    }
+
     void reset() noexcept { reset_stream("reset", false); }
 
     void retire_screen() noexcept { reset_stream("screen_hidden", true); }

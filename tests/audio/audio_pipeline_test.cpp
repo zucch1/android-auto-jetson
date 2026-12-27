@@ -5708,8 +5708,30 @@ TEST_F(AudioPipelineRoute, IncrementalCancellationCountsOnlySuccessfullyWrittenD
     EXPECT_EQ(stats.frames_retained, 240U);
     EXPECT_EQ(stats.frames_trimmed, 0U);
     EXPECT_EQ(stats.frames_output, 240U);
+    EXPECT_EQ(stats.frames_discarded, 720U);
     ASSERT_TRUE(router->flush());
     EXPECT_EQ(rec->writes.size(), 1U);
+}
+
+// The run record's identity: every decoded frame has exactly one end, however
+// the stream, the write or the route ended.
+TEST_F(AudioPipelineRoute, EveryDecodedFrameIsAccountedForHoweverItEnds) {
+    const auto expect_account = [](const aa::audio::RouterStats& stats, std::uint64_t discarded) {
+        EXPECT_EQ(stats.frames_discarded, discarded);
+        EXPECT_EQ(stats.frames_decoded + stats.frames_stretched,
+                  stats.frames_retained + stats.frames_trimmed + stats.frames_compressed + stats.frames_discarded);
+    };
+    open_incremental();
+    enqueue(media, 1, {1000, 960});
+    router->cancel_pending(media);
+    expect_account(router->report().stats, 960U);
+    enqueue(media, 2, {1000, 960}, 20'000'000);
+    router->reset_session_timeline();
+    expect_account(router->report().stats, 1920U);
+    enqueue(media, 3, {1000, 960}, 40'000'000);
+    (void)step(); // 240 frames are written
+    router->close();
+    expect_account(router->report().stats, 1920U + 720U);
 }
 
 TEST_F(AudioPipelineRoute, IncrementalNonintegralQuantumBoundsAudioAndSilenceByFiveMilliseconds) {
@@ -6722,6 +6744,26 @@ TEST_F(AudioPipelineRoute, WirelessSplitDroughtSurvivesStreamRestartButAgesOut) 
     EXPECT_EQ(route.stats().playout_depth, aa::audio::kWirelessPlayoutDepth);
     EXPECT_EQ(route.stats().playout_underruns, 0U);
     expect_nothing_lost(route);
+}
+
+// The same for lossless playout, whose rate correction changes a run's length
+// before it is placed.
+TEST_F(AudioPipelineRoute, EveryDecodedFrameIsAccountedForWithRateCorrection) {
+    WiredRoute route{{}, adaptive_wireless};
+    ASSERT_TRUE(route.router);
+    std::int64_t at = 0;
+    for (int k = 0; k < 200; ++k, at += kA26ChunkNs) {
+        ASSERT_TRUE(route.media(at + (k % 25 == 24 ? 40 * kMs : 0)));
+    }
+    for (int k = 0; k < 4; ++k, at += kA26ChunkNs) { ASSERT_TRUE(route.submit_media(at)); }
+    for (int k = 0; k < 3; ++k) { ASSERT_TRUE(route.router->render_step()); }
+    route.router->cancel_pending(aa::protocol::ChannelRole::media_audio);
+    ASSERT_TRUE(route.submit_media(at + 1'000 * kMs));
+    route.router->close();
+    const auto& stats = route.stats();
+    EXPECT_GE(stats.frames_discarded, kA26Frames);  // at least the last, which nothing rendered
+    EXPECT_EQ(stats.frames_decoded + stats.frames_stretched,
+              stats.frames_retained + stats.frames_trimmed + stats.frames_compressed + stats.frames_discarded);
 }
 
 TEST_F(AudioPipelineRoute, WirelessTargetAgesDuringGuidanceAndAtClose) {

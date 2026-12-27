@@ -120,12 +120,14 @@ prints any that still fails, for you to run by hand. After a reboot, only the Wi
 
 ## Limits
 
-- Row 2's mode switch, power loss and rollback need infotainment's `retire-infotainment`, a receiver that records its
-  sound and dropped pictures, a provisioned managed installation and a reboot. Until then row 2 runs
+- Row 2's mode switch, power loss and rollback need infotainment's `retire-infotainment`, a provisioned managed
+  installation and a reboot. Until then row 2 checks that the standalone session closed its
+  [run record](../installation-modes.md#the-run-record), and runs
   `tools/mode/retire.py --check` with `sudo` after the standalone session, which only reads, and shows which claims of
   `retire-helper` and `retire-receiver` are clear ([what each one reads](../installation-modes.md#what-each-claim-rests-on)).
   A claim that is not clear is BLOCKED, because something else on the Jetson can also be the cause. A phone left in
-  accessory mode after the session is one: unplug it and rerun with `--rows 2`.
+  accessory mode after the session is one: unplug it and rerun with `--rows 2`. `retire-receiver` reads the records of the
+  installed receiver, not the bench's: start and stop that one once before the first run.
 - In #496 the runner reports a decoder failure. It does not break a real decoder.
 - A managed wireless StartSession is one 15 s attempt. When the phone is too slow (`phone_handoff`), the runner asks
   again, up to three times, and notes it in the result. An attempt that ends in `ap_activation` or `bluetooth_link`

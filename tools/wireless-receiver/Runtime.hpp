@@ -5,6 +5,7 @@
 #include "ManagedVideo.hpp"
 #include "ManagedWifi.hpp"
 #include "Media.hpp"
+#include "../RunRecord.hpp"
 #include "../ScreenGate.hpp"
 #include "../day_night_event.hpp"
 #include <aa/ipc/DayNightSettings.hpp>
@@ -71,6 +72,7 @@ struct Runtime final {
     const std::vector<protocol::VideoProfile>* offered_video_profiles{};
     std::optional<protocol::VideoProfile> logged_selection{};
     ipc::VideoSelectionWatchdog selection_watchdog{};
+    tools::RunTotals* totals{};  // of the process; this projection adds its own
     std::chrono::milliseconds attempt_limit{15'000};  // shortened by a test
     std::function<void(bool session_live)> on_turn_for_test{};
     std::function<void()> on_mid_checkpoint_for_test{};
@@ -853,6 +855,11 @@ struct Runtime final {
         }
         log_line("{\"event\":\"stopping\",\"input_dropped\":" +
                  std::to_string(queued_input.dropped()) + "}");
+        if (totals) {
+            totals->add_sound(media.audio.final_account());
+            totals->pictures_dropped += media.video.dropped();
+            totals->input_dropped += queued_input.set_visible(false);  // with what was still queued
+        }
         if (const auto* writer = diagnostics::active_stdout_log.load();
             writer && writer->latched_error()) {
             failed = true;

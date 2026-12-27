@@ -261,6 +261,14 @@ def receiver_startup(build: Path, directory: Path) -> None:
                 subprocess.run(lookup_args, env=dict(lookup_env, AA_HELPER_TEST_RECEIVER_EXITED="1"),
                                check=True, timeout=3)
             assert effects.read_text().splitlines().count("effect 4") == 2
+            # The run record: closed by the runs above, and left open by one that is killed.
+            record = directory / "last-run-wireless"
+            assert "\nstate closed\n" in record.read_text()
+            with process([*args, "--duration-ms", "10000"], env) as killed:
+                line(killed, 3)
+                killed.kill()
+                killed.wait(timeout=3)
+            assert "\nstate open\n" in record.read_text()
         effects.unlink()
         digest.write_text("0" * 64 + "\n")
         with process(helper_args, env) as helper:
