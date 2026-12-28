@@ -81,8 +81,8 @@ installed-system qualification tracked in
   Moving-map soak tooling is merged
   ([#152](https://github.com/zucch1/android-auto-jetson/issues/152)).
 - **Jetson stalls, outside this evidence:** The two-hour soak kept its logs in
-  RAM to avoid SSD stalls. Projection was tested separately through a 35-second
-  disk stall ([#90](https://github.com/zucch1/android-auto-jetson/issues/90#issuecomment-8159968986)). The sound-server stall
+  RAM to avoid SSD stalls. Projection was tested separately with its files on
+  a test disk frozen for 35 seconds ([#90](https://github.com/zucch1/android-auto-jetson/issues/90#issuecomment-8159968986)). The sound-server stall
   ([#154](https://github.com/zucch1/android-auto-jetson/issues/154)) did not
   occur in the soaks and is closed.
 
@@ -114,7 +114,7 @@ recorded Jetson and phone evidence under `docs/qualification/` or
 
 | ID | Area | Status | Evidence |
 | --- | --- | --- | --- |
-| `installed-jetson-e2e` | Installed Jetson E2E & service supervision | `PENDING` | Installed `.deb` on target lags `main`; log-retention sudo setup and post-package soak equivalence remain open in [#191](https://github.com/zucch1/android-auto-jetson/issues/191) and [docs/deploy.md](deploy.md). The documented package build leaves GPU video (`AA_ENABLE_GPU_V4L2`) off, so `automatic` would use software decoding at 720p30, not the qualified 1080p60 path; the owner decides ([#85](https://github.com/zucch1/android-auto-jetson/issues/85), [docs/debian-package.md](debian-package.md)) |
+| `installed-jetson-e2e` | Installed Jetson E2E & service supervision | `PENDING` | Installed `.deb` on target lags `main`; log-retention sudo setup and post-package soak equivalence remain open in [#191](https://github.com/zucch1/android-auto-jetson/issues/191) and [docs/deploy.md](deploy.md). The package for the owner's Jetson is built with GPU video on (owner decision, 2026-12-28), so `automatic` can use the qualified 1080p60 path; no such package is installed yet ([#85](https://github.com/zucch1/android-auto-jetson/issues/85), [docs/debian-package.md](debian-package.md)) |
 | `gpu-zero-copy` | GPU zero-copy decode comparison matrix | `PENDING` | The [synthetic comparison](https://github.com/zucch1/android-auto-jetson/issues/85#issuecomment-8069093810) ran on 2026-12-25: every built path passed at 720p30 and 1080p30, and GPU zero-copy met its 1080p60 and 1440p60 targets except the 7.5 W power target at 1080p60, which needs an owner decision. `gpu_blit` isn't built, and the live phone comparison (PR 10) remains open in [#85](https://github.com/zucch1/android-auto-jetson/issues/85) and [docs/gpu-video.md](gpu-video.md) |
 | `video-profile-1080p60` | Shipped video profile (1080p60) | `OWNER-SIGNED-REDUCED-SCOPE` | 1080p60 passed 30-minute and 2-hour runs on the A26 over Wi-Fi ([docs/qualification/wireless.md](qualification/wireless.md)) and over USB ([docs/qualification/wired.md](qualification/wired.md)). Withdrawn claim: 1440p60 is not qualified for v1.0 ([owner sign-off, 2026-12-26](https://github.com/zucch1/android-auto-jetson/issues/79#issuecomment-8090235163)) |
 | `managed-mode` | Managed mode (infotainment lends hardware) | `PENDING` | Rows 2–7 and 9 merged with host tests only; live phone checks (including [#455](https://github.com/zucch1/android-auto-jetson/issues/455)), row 8 (audio), and row 10 (production enablement) remain open in [#269](https://github.com/zucch1/android-auto-jetson/issues/269) and [docs/resource-handoff.md](resource-handoff.md) |
@@ -263,7 +263,8 @@ Every out-of-scope boundary from the original plan and
   seconds (zucch1/infotainment#12). The owner said on 2026-12-28 that the fix may
   not come soon, so v1.0 is planned without it. With the receiver's files on a disk frozen for 35
   seconds, projection kept running and a lost connection came back, over USB and
-  Wi-Fi. A receiver that starts during a stall waits until the disk answers
+  Wi-Fi. The programs were still in memory, and a stall of the whole system disk
+  was not tested. A receiver that starts during a stall waits until the disk answers
   ([#90](https://github.com/zucch1/android-auto-jetson/issues/90#issuecomment-8159968986)). The wired two-hour soak passed with its logs in RAM.
 - **Historical head-unit credential in Git history:** Pre-2026-10-10 Git
   history retains a removed public compatibility key; counsel review and local

@@ -24,6 +24,9 @@ rm -r -- "$stage"
 ```
 
 The output is `build/dist/android-auto-receiver_<version>_arm64.deb`.
+GPU video is off unless configure gets `-DAA_ENABLE_GPU_V4L2=ON`; without it,
+`automatic` uses software decoding at 720p30. The package for the owner's own
+Jetson is built with it on ([runbook](qualification/installed-runbook.md)).
 A plain `vMAJOR.MINOR.PATCH` Git tag determines a release version; pre-release
 tags such as `v1.0.0-rc1` are ignored. Later commits add
 `+git<distance>.g<hash>`. Untagged history uses `0.0.0+git<count>.g<hash>`.

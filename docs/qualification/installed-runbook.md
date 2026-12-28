@@ -45,7 +45,7 @@ The owner chose GPU video for this Jetson's package on 2026-12-28, so add `--vid
 smoke and soak below. If configure stops, stage GoogleTest ([README step 1](../../README.md#try-it-without-a-phone))
 and install the [host requirements](../HOST_BUILD.md). Where the development packages live in a private prefix
 instead, also set `PATH`, `PKG_CONFIG_PATH`, `LD_LIBRARY_PATH` and `-DCMAKE_PREFIX_PATH` to it, and run
-`build-deb.py` without that `LD_LIBRARY_PATH`.
+`build-deb.py` without that `LD_LIBRARY_PATH`. If `GL/glcorearb.h` is only there too, add its include folder to `CPATH`.
 
 Build A the same way in a second checkout. Then set `A=` and `B=` to the two `.deb` paths, here and in the
 block above.
