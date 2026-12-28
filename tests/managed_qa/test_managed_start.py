@@ -232,7 +232,7 @@ class ManagedRun(unittest.TestCase):
             "-days", "2", "-subj", "/CN=test").check_returncode()
         (self.dir / "hu.pem").write_text(cert.read_text() + key.read_text())
         (self.dir / "hu.pem").chmod(0o600)
-        (self.dir / "store").mkdir(mode=0o700)
+        (self.dir / "store").mkdir(mode=0o700, exist_ok=True)
         if approved:
             (self.dir / "store/approved-phones.json").write_text(json.dumps(
                 {"schema_version": 2, "next_phone_id": 2, "phones": [{"phone_id": 1, "identity": approved}]}))
@@ -275,6 +275,20 @@ class ManagedRun(unittest.TestCase):
         self.assertIn("ok grant", grantor.send("grant wifi"))
         receiver.process.send_signal(signal.SIGTERM)
         self.assertEqual(receiver.process.wait(10), 0)
+
+    def test_the_test_grantor_registers_again_after_the_receiver_restarted(self):
+        receiver = self.receiver()
+        grantor = Child(self, [BIN / "aa-test-grantor"], self.env)
+        grantor.wait("ok registered")
+        self.assertIn("err register session_illegal_transition", grantor.send("register"))  # the same receiver
+        self.assertIn("ok resume", grantor.send("resume"))
+        receiver.process.send_signal(signal.SIGTERM)
+        self.assertEqual(receiver.process.wait(10), 0)
+        self.receiver()
+        self.assertIn("ok register ", grantor.send("register"))
+        self.assertIn("registration=1", grantor.send("resources"))
+        self.assertIn("ipc_stale_incarnation", grantor.send("resume 1"))  # still speaks to the old receiver
+        self.assertIn("barrier=1 ", grantor.send("resources"))
 
     def test_the_display_makes_no_call_reserved_for_the_consumer(self):
         # The approved phone never comes, so the screen waits for video for as long as it likes.

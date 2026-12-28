@@ -41,7 +41,7 @@ The last four targets are only for row 2. Zero copy has its own requirements, se
 ```sh
 # USB, nobody there: rows 2, 4, 5, 496 and 9. Row 4 then does not see the cable go in.
 python3 -B tools/managed-qa/managed_qa.py run --build build/host-release --out ~/managed-usb-1 \
-  --usb-port 1-2.3 --rows 2,4,5,496,9 --video-path gpu_zero_copy --suspend 60
+  --usb-port 1-2.3 --rows 2,4,5,496,9 --video-path gpu_zero_copy
 
 # USB, with a person for the cable and the phone's screen
 python3 -B tools/managed-qa/managed_qa.py run --build build/host-release --out ~/managed-usb-2 \
@@ -59,8 +59,9 @@ Row 4 over Wi-Fi needs someone quick. One wireless attempt lasts 15 s, and the c
 says when: phone unplugged, Bluetooth off, press Enter, then plug the cable in at **NOW**. It tries three times, and at
 the end asks for Bluetooth back on and the cable out. Do that also when the row stops early: the later rows need it.
 
-`--suspend 60` puts the Jetson to sleep for a minute with `rtcwake`. Try `sudo rtcwake -m mem -s 60` once before the
-first run: if the Jetson does not wake up, someone must press its power button.
+`--suspend 60` makes row 9 put the Jetson to sleep for a minute with `rtcwake`. The development Jetson hung both times
+it slept with the desktop running (2026-12-27), so the runner blocks that check while `display-manager` runs. Have
+someone next to the Jetson for it: if it does not wake up, they must press its power button.
 
 | Row | Transport | Who is needed |
 |---|---|---|
@@ -70,7 +71,7 @@ first run: if the Jetson does not wake up, someone must press its power button.
 | 6 Wi-Fi revoked | Wi-Fi | nobody |
 | 7 Bluetooth | Wi-Fi | nobody; a second device must be bonded with the Jetson |
 | 535 Bluetooth taken back while the phone connects | Wi-Fi | nobody; blocked if the phone rarely tried to connect |
-| 9 sleep | both | nobody, with `--suspend` |
+| 9 sleep | both | nobody; with `--suspend`, someone next to the Jetson |
 | 455 first approval | USB | someone at the cable and looking at the phone |
 | 496 managed restart | both | nobody |
 

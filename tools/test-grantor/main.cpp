@@ -6,6 +6,7 @@
 
 #include <cerrno>
 #include <charconv>
+#include <chrono>
 #include <csignal>
 #include <sys/socket.h>
 #include <cstdint>
@@ -18,7 +19,9 @@
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <unistd.h>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -149,6 +152,15 @@ std::vector<std::string> split_tokens(const std::string& line) {
     return tokens;
 }
 
+// The incarnation of the receiver that answers now, or 0.
+std::uint64_t current_incarnation(aa::ipc::ControlBusClient& client) {
+    const auto caps = client.get_extended_capabilities();
+    std::uint64_t value = 0;
+    if (!caps) return 0;
+    const auto found = caps.value().find("resources.incarnation");
+    return found != caps.value().end() && parse_u64(found->second, value) ? value : 0;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -228,6 +240,7 @@ int main(int argc, char** argv) {
         return 1;
     }
     bool registered = true;
+    std::uint64_t registered_with = incarnation;
     std::cout << "ok registered consumer_id=" << reg.value().value << " incarnation=" << incarnation
               << '\n' << std::flush;
 
@@ -529,7 +542,32 @@ int main(int argc, char** argv) {
             continue;
         }
         if (cmd == "register") {
+            // The client still tracks its registration with a receiver that has
+            // since restarted, so, as a real consumer does, begin again on a new
+            // connection. `incarnation` stays the old one: the checks send late
+            // calls with it.
+            bool reconnected = false;
+            if (registered) {
+                auto fresh = aa::ipc::ControlBusClient::connect(aa::ipc::ControlBusClient::Signals::subscribe);
+                if (!fresh) {
+                    print_error("register", fresh.error());
+                    continue;
+                }
+                const auto now = current_incarnation(fresh.value());
+                if (now != 0 && now != registered_with) {
+                    client = std::move(fresh.value());
+                    registered = false;
+                    registered_with = now;
+                    reconnected = true;
+                }
+            }
             auto again = client.register_consumer(reg_name);
+            // The bus may need a moment to notice that the old connection let go of the name.
+            for (int tries = 0; reconnected && tries < 100 && !again &&
+                                again.error().code() == aa::ErrorCode::transport_unavailable; ++tries) {
+                std::this_thread::sleep_for(std::chrono::milliseconds{20});
+                again = client.register_consumer(reg_name);
+            }
             if (!again) {
                 print_error("register", again.error());
             } else {

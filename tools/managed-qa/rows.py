@@ -714,13 +714,16 @@ def row9(row, bench):
     admit(bench)
 
     # Real sleep, with a live session right before it.
-    start_session(bench)
-    show(bench)
     if not bench.options.suspend:
         return row.blocked("suspend", "needs --suspend SECONDS, which puts the Jetson to sleep")
+    if command("systemctl", "is-active", "--quiet", "display-manager").returncode == 0:
+        return row.blocked("suspend", "the desktop is running, and the Jetson hangs when it sleeps with it")
+    start_session(bench)
+    show(bench)
     barrier, _ = release_all(bench)
     mark, asleep = len(bench.receiver.lines), slept()
-    bench.root("rtcwake", "-m", "mem", "-s", str(bench.options.suspend), timeout=bench.options.suspend + 120)
+    bench.root("rtcwake", "-d", "/dev/rtc0", "-m", "mem", "-s", str(bench.options.suspend),
+               timeout=bench.options.suspend + 120)
     asleep = slept() - asleep
     if asleep < bench.options.suspend / 2:
         raise Blocked(f"the Jetson slept {asleep:.0f} s of {bench.options.suspend}")
