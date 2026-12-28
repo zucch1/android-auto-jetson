@@ -191,6 +191,25 @@ class Outcomes(Case):
             self.assertNotIn("display_rss_mb", metrics)
             self.assertTrue(failures[0].startswith("rss_unmeasured"), rss)
 
+    def test_the_report_says_which_engine_clocks_were_pinned(self) -> None:
+        with tempfile.TemporaryDirectory() as holder:
+            root = Path(holder)
+            for name, values in {"1.nvdec": (166400000, 115200000, 524800000), "2.vic": (435200000,) * 3,
+                                 "3.ofa": (1, 1, 1)}.items():
+                (root / name).mkdir()
+                for part, value in zip(("cur", "min", "max"), values):
+                    (root / name / f"{part}_freq").write_text(f"{value}\n")
+            (root / "4.gpu").mkdir()  # unreadable
+            clocks = matrix.engine_clocks(root)
+        self.assertEqual(clocks, {"nvdec": [166.4, 115.2, 524.8], "vic": [435.2] * 3})
+        still = {"rss_mb": 1.0, "ticks": None, "threads": {}, "temps_c": {}}
+        metrics, _ = matrix.read_host(
+            [dict(still, monotonic_ns=0, clocks_mhz=clocks),
+             dict(still, monotonic_ns=1, clocks_mhz=dict(clocks, nvdec=[230.4, 115.2, 524.8]))], {}, 5)
+        self.assertEqual(metrics["clocks_mhz"], {
+            "nvdec": {"mean": 198.4, "min": 166.4, "max": 230.4, "pinned": False},
+            "vic": {"mean": 435.2, "min": 435.2, "max": 435.2, "pinned": True}})
+
     def test_the_60_fps_targets_gate_only_the_target_cells(self) -> None:
         result = self.one("1080p60-gpu_zero_copy-run1", "", "--targets", "gpu_zero_copy")
         self.assertEqual(result["outcome"], "FAIL")
