@@ -229,7 +229,13 @@ class Rows(RowFixture):
         self.assertEqual(self.run_rows("9", "--suspend", "10"), 3)
         self.assertEqual(self.status("9", "suspend"), "BLOCKED")
         self.assertEqual(self.status("9", "restart"), "PASS")
-        self.assertIn("sudo -n rtcwake -m mem -s 10", self.log.read_text())
+        self.assertIn("sudo -n rtcwake -d /dev/rtc0 -m mem -s 10", self.log.read_text())
+
+    def test_row_9_no_sleep_with_the_desktop_running(self):
+        (self.dir / "desktop").touch()
+        self.assertEqual(self.run_rows("9", "--suspend", "10"), 3)
+        self.assertEqual(self.status("9", "suspend"), "BLOCKED")
+        self.assertNotIn("rtcwake", self.log.read_text())
 
     def test_row_9_a_proof_after_the_deadline(self):
         self.patch(rows, RELEASE_MS=500)

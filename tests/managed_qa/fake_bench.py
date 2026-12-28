@@ -432,6 +432,8 @@ def tool(words):
         print(json.dumps([{"id": 0, "type": "PipeWire:Interface:Core"}, *([sink] if sink else [])]))
     elif line.startswith("systemctl --user is-active"):
         return is_there("installed-receiver")
+    elif line == "systemctl is-active --quiet display-manager":
+        return is_there("desktop")
     elif line.startswith("systemctl is-active"):
         return is_there("helper")
     elif line == "busctl --list tree org.bluez":
