@@ -260,8 +260,8 @@ Every out-of-scope boundary from the original plan and
   requires an active Bluetooth HFP link owned by infotainment or an explicit
   operator test helper ([docs/qualification/wireless-recovery-qa.md](qualification/wireless-recovery-qa.md)).
 - **Jetson disk stalls:** The Jetson's SSD sometimes stands still for about 30
-  seconds (zucch1/infotainment#12), and v1.0 does not wait for that fix (owner
-  decision, 2026-12-28). With the receiver's files on a disk frozen for 35
+  seconds (zucch1/infotainment#12). The owner said on 2026-12-28 that the fix may
+  not come soon, so v1.0 is planned without it. With the receiver's files on a disk frozen for 35
   seconds, projection kept running and a lost connection came back, over USB and
   Wi-Fi. A receiver that starts during a stall waits until the disk answers
   ([#90](https://github.com/zucch1/android-auto-jetson/issues/90#issuecomment-8159968986)). The wired two-hour soak passed with its logs in RAM.
