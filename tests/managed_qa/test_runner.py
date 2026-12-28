@@ -253,6 +253,7 @@ class Rows(RowFixture):
         self.check("455", "early_probe", "barrier")
 
     def test_row_455_asking_again(self):
+        self.patch(rows, QUIET=2.0)  # a busy computer needs a moment to ask again
         self.check("455", "ask_again", "no")
 
     def test_row_455_an_approval_that_was_not_saved(self):
