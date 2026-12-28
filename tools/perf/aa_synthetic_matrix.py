@@ -337,20 +337,36 @@ def wait_event(path: Path, kind: str, timeout: float, stop: StopFlag, alive) -> 
             return found
 
 
-def engine_clocks(root: Path = Path("/sys/class/devfreq")) -> dict:
-    """[now, lowest allowed, highest allowed] in MHz. Decode times depend on them, and jetson_clocks pins them."""
+CLOCKS = ("cpu", "gpu", "emc", "nvdec", "vic")
+
+
+def clocks_mhz(system: Path = Path("/sys")) -> dict:
+    """[now, lowest allowed, highest allowed] in MHz. Decode and draw times depend on them, and
+    jetson_clocks pins the CPU, GPU and memory (EMC) until a restart. The CPU is its slowest cluster now."""
+    def read(directory: Path, scale: float, name: str) -> list[float]:
+        return [int((directory / name.format(part)).read_text()) / scale for part in ("cur", "min", "max")]
+
     clocks = {}
-    for name in ("nvdec", "vic", "gpu"):
-        for device in root.glob(f"*.{name}"):
+    engines = {"gpu": "*.gpu", "emc": "bwmgr", "nvdec": "*.nvdec", "vic": "*.vic"}
+    for name, pattern in engines.items():
+        for device in (system / "class/devfreq").glob(pattern):
             try:
-                clocks[name] = [int((device / f"{part}_freq").read_text()) / 1e6 for part in ("cur", "min", "max")]
+                clocks[name] = read(device, 1e6, "{}_freq")
             except (OSError, ValueError):
                 continue
+    try:
+        clusters = [read(policy, 1e3, "scaling_{}_freq")
+                    for policy in (system / "devices/system/cpu/cpufreq").glob("policy*")]
+    except (OSError, ValueError):
+        clusters = []
+    if clusters:
+        now, floor, ceiling = zip(*clusters)
+        clocks["cpu"] = [min(now), min(floor), max(ceiling)]
     return clocks
 
 
 def sample(pid: int) -> dict:
-    """RSS, CPU ticks per thread, engine clocks and temperatures of one moment."""
+    """RSS, CPU ticks per thread, clocks and temperatures of one moment."""
     threads = {}
     for task in Path(f"/proc/{pid}/task").glob("*"):
         try:
@@ -360,7 +376,7 @@ def sample(pid: int) -> dict:
         except (OSError, ValueError, IndexError):
             continue
     return {"monotonic_ns": time.monotonic_ns(), "rss_mb": _rss_mb(pid), "ticks": _cpu_ticks(pid),
-            "threads": threads, "clocks_mhz": engine_clocks(),
+            "threads": threads, "clocks_mhz": clocks_mhz(),
             "temps_c": {zone.zone: zone.temp_c for zone in _thermal_zones()}}
 
 
@@ -609,7 +625,7 @@ EXPECTED = {"display_cpu_pct_one_core": "/proc was unreadable", "display_rss_mb"
             "gpu_pct": "tegrastats printed no GPU load", "nvdec_pct": "tegrastats printed no NVDEC load",
             "vic_pct": "tegrastats printed no VIC load", "emc_pct": "tegrastats printed no EMC load",
             "vdd_in_w": "tegrastats printed no VDD_IN", "peak_temp_c": "no readable thermal zone",
-            "clocks_mhz": "no readable engine clock",
+            "clocks_mhz": "no readable clock",
             "per_frame": "the raster paths do not count their copies"}
 
 
@@ -864,7 +880,7 @@ def table(cells: list[Cell], results: dict[str, dict], terms: dict, summary: dic
               "| Cell | Outcome | Received / presented / not presented | Worst 60 s fps | Decode p50 / p95 / max ms "
               "| Schedule to drawn p50 / p99 / max ms | Schedule to painted or swapped p50 / p99 / max ms "
               "| Display CPU % of a core | RSS max MB | Copies / bytes / uploads per frame "
-              "| GPU / NVDEC / VIC / EMC % | GPU / NVDEC / VIC MHz | VDD_IN W | Peak °C |", "|" + "---|" * 14]
+              "| GPU / NVDEC / VIC / EMC % | CPU / GPU / EMC / NVDEC / VIC MHz | VDD_IN W | Peak °C |", "|" + "---|" * 14]
     notes = []
     for cell in cells:
         result = results.get(cell.name)
@@ -882,7 +898,7 @@ def table(cells: list[Cell], results: dict[str, dict], terms: dict, summary: dic
         loads = [_cells_text(metrics.get(name), "mean") if metrics.get(name) else "unreadable"
                  for name in ("gpu_pct", "nvdec_pct", "vic_pct", "emc_pct")]
         clocks = [f"{clock['mean']:.0f}{' (pinned)' if clock['pinned'] else ''}" if clock else "unreadable"
-                  for clock in ((metrics.get("clocks_mhz") or {}).get(name) for name in ("gpu", "nvdec", "vic"))]
+                  for clock in ((metrics.get("clocks_mhz") or {}).get(name) for name in CLOCKS)]
         lines.append("| " + " | ".join([
             cell.name, title,
             f"{frames['received']} / {frames['presented']} / {sum(frames['not_presented'].values())}",
