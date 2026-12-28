@@ -80,11 +80,11 @@ installed-system qualification tracked in
   [docs/qualification/wired-perf-runbook.md](qualification/wired-perf-runbook.md).
   Moving-map soak tooling is merged
   ([#152](https://github.com/zucch1/android-auto-jetson/issues/152)).
-- **Still open, outside this evidence:** Jetson SSD stalls
-  ([#90](https://github.com/zucch1/android-auto-jetson/issues/90)); the two-hour
-  soak kept its logs in RAM to avoid them. The Jetson sound-server stall
+- **Jetson stalls, outside this evidence:** The two-hour soak kept its logs in
+  RAM to avoid SSD stalls. Projection was tested separately through a 35-second
+  disk stall ([#90](https://github.com/zucch1/android-auto-jetson/issues/90#issuecomment-8159968986)). The sound-server stall
   ([#154](https://github.com/zucch1/android-auto-jetson/issues/154)) did not
-  occur in the soaks.
+  occur in the soaks and is closed.
 
 ## Wireless evidence
 
@@ -187,7 +187,7 @@ under `docs/qualification/` or `docs/evidence/`).
 | --- | --- | --- | --- | --- |
 | `30` | Wired end-to-end projection | That the installed package behaves like the tested build `9d3b552f` (`#191`), and live disconnection of a phone whose approval is removed mid-session (host tests only). Live projection passed on that build | `PENDING` | [docs/qualification/wired.md](qualification/wired.md), [#188](https://github.com/zucch1/android-auto-jetson/issues/188) |
 | `31` | Wired reconnect and recovery matrix | Pulling the cable by hand, unlocking the phone's secure lock screen, rejecting a real second phone, malformed input on the Jetson (host tests only), and the plan's 5 s limit for the three restarts (10 s by [owner decision](https://github.com/zucch1/android-auto-jetson/issues/188#issuecomment-8070535593)). The other six cases passed live | `PENDING` | [docs/qualification/wired.md](qualification/wired.md), [docs/qualification/wired-recovery-qa.md](qualification/wired-recovery-qa.md), [#188](https://github.com/zucch1/android-auto-jetson/issues/188) |
-| `32` | Wired performance and 2-hour soak | That projection keeps running through a Jetson NVMe or sound-server stall (`#90`, `#154`). The 30-minute and 2-hour runs passed with logs in RAM | `PENDING` | [docs/qualification/wired.md](qualification/wired.md), [#188](https://github.com/zucch1/android-auto-jetson/issues/188) |
+| `32` | Wired performance and 2-hour soak | That projection keeps running through a stall of the whole Jetson disk; a stall of a test disk passed (`#90`). The 30-minute and 2-hour runs passed with logs in RAM | `PENDING` | [docs/qualification/wired.md](qualification/wired.md), [#188](https://github.com/zucch1/android-auto-jetson/issues/188) |
 | `34` | Reference privileged system helper | Installed-Jetson `/proc/<pid>/exe` digest binding and live receiver-loss AP cleanup timing receipt (host private-bus tests only) | `PENDING` | [docs/system-helper.md](system-helper.md), [#191](https://github.com/zucch1/android-auto-jetson/issues/191) |
 | `35` | Dedicated NetworkManager AP profile | Live firewall isolation, live removal of the profile and firewall rules on rollback, live refusal of an unset country or unusable channel, live PSK rotation with eviction of a revoked phone, and a startup limit that includes the preparation before NetworkManager starts. AP startup and association on channel 36 passed live | `PENDING` | [docs/qualification/wireless.md](qualification/wireless.md), [docs/networkmanager-ap.md](networkmanager-ap.md), [#187](https://github.com/zucch1/android-auto-jetson/issues/187) |
 | `36` | BlueZ custom profile and pairing agent | Until `#187` records a fresh pairing: number comparison on both screens, the helper's bond acknowledgement and the saved approval that follows. Also live rejection of unsolicited pairing and service requests. Reuse of a saved bond passed live | `PENDING` | [docs/task36-bluez.md](task36-bluez.md), [docs/qualification/wireless.md](qualification/wireless.md), [#187](https://github.com/zucch1/android-auto-jetson/issues/187) |
@@ -259,11 +259,12 @@ Every out-of-scope boundary from the original plan and
 - **External HFP prerequisite for wireless handoff:** Wireless admission
   requires an active Bluetooth HFP link owned by infotainment or an explicit
   operator test helper ([docs/qualification/wireless-recovery-qa.md](qualification/wireless-recovery-qa.md)).
-- **Target environment stalls:** Wired audio write stalls
-  ([#154](https://github.com/zucch1/android-auto-jetson/issues/154)) and Jetson
-  NVMe I/O stalls
-  ([#90](https://github.com/zucch1/android-auto-jetson/issues/90)) remain open.
-  The wired two-hour soak passed with its logs in RAM.
+- **Jetson disk stalls:** The Jetson's SSD sometimes stands still for about 30
+  seconds (zucch1/infotainment#12), and v1.0 does not wait for that fix (owner
+  decision, 2026-12-28). With the receiver's files on a disk frozen for 35
+  seconds, projection kept running and a lost connection came back, over USB and
+  Wi-Fi. A receiver that starts during a stall waits until the disk answers
+  ([#90](https://github.com/zucch1/android-auto-jetson/issues/90#issuecomment-8159968986)). The wired two-hour soak passed with its logs in RAM.
 - **Historical head-unit credential in Git history:** Pre-2026-10-10 Git
   history retains a removed public compatibility key; counsel review and local
   copy cleanup remain open before tagging
