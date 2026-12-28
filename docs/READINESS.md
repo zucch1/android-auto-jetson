@@ -80,11 +80,11 @@ installed-system qualification tracked in
   [docs/qualification/wired-perf-runbook.md](qualification/wired-perf-runbook.md).
   Moving-map soak tooling is merged
   ([#152](https://github.com/zucch1/android-auto-jetson/issues/152)).
-- **Still open, outside this evidence:** Jetson SSD stalls
-  ([#90](https://github.com/zucch1/android-auto-jetson/issues/90)); the two-hour
-  soak kept its logs in RAM to avoid them. The Jetson sound-server stall
+- **Jetson stalls, outside this evidence:** The two-hour soak kept its logs in
+  RAM to avoid SSD stalls. Projection was tested separately with its files on
+  a test disk frozen for 35 seconds ([#90](https://github.com/zucch1/android-auto-jetson/issues/90#issuecomment-8159968986)). The sound-server stall
   ([#154](https://github.com/zucch1/android-auto-jetson/issues/154)) did not
-  occur in the soaks.
+  occur in the soaks and is closed.
 
 ## Wireless evidence
 
@@ -114,7 +114,7 @@ recorded Jetson and phone evidence under `docs/qualification/` or
 
 | ID | Area | Status | Evidence |
 | --- | --- | --- | --- |
-| `installed-jetson-e2e` | Installed Jetson E2E & service supervision | `PENDING` | Installed `.deb` on target lags `main`; log-retention sudo setup and post-package soak equivalence remain open in [#191](https://github.com/zucch1/android-auto-jetson/issues/191) and [docs/deploy.md](deploy.md). The documented package build leaves GPU video (`AA_ENABLE_GPU_V4L2`) off, so `automatic` would use software decoding at 720p30, not the qualified 1080p60 path; the owner decides ([#85](https://github.com/zucch1/android-auto-jetson/issues/85), [docs/debian-package.md](debian-package.md)) |
+| `installed-jetson-e2e` | Installed Jetson E2E & service supervision | `PENDING` | Installed `.deb` on target lags `main`; log-retention sudo setup and post-package soak equivalence remain open in [#191](https://github.com/zucch1/android-auto-jetson/issues/191) and [docs/deploy.md](deploy.md). The package for the owner's Jetson is built with GPU video on (owner decision, 2026-12-28), so `automatic` can use the qualified 1080p60 path; no such package is installed yet ([#85](https://github.com/zucch1/android-auto-jetson/issues/85), [docs/debian-package.md](debian-package.md)) |
 | `gpu-zero-copy` | GPU zero-copy decode comparison matrix | `PENDING` | The [synthetic comparison](https://github.com/zucch1/android-auto-jetson/issues/85#issuecomment-8069093810) ran on 2026-12-25: every built path passed at 720p30 and 1080p30, and GPU zero-copy met its 1080p60 and 1440p60 targets except the 7.5 W power target at 1080p60, which needs an owner decision. `gpu_blit` isn't built, and the live phone comparison (PR 10) remains open in [#85](https://github.com/zucch1/android-auto-jetson/issues/85) and [docs/gpu-video.md](gpu-video.md) |
 | `video-profile-1080p60` | Shipped video profile (1080p60) | `OWNER-SIGNED-REDUCED-SCOPE` | 1080p60 passed 30-minute and 2-hour runs on the A26 over Wi-Fi ([docs/qualification/wireless.md](qualification/wireless.md)) and over USB ([docs/qualification/wired.md](qualification/wired.md)). Withdrawn claim: 1440p60 is not qualified for v1.0 ([owner sign-off, 2026-12-26](https://github.com/zucch1/android-auto-jetson/issues/79#issuecomment-8090235163)) |
 | `managed-mode` | Managed mode (infotainment lends hardware) | `PENDING` | Rows 2–7 and 9 merged with host tests only; live phone checks (including [#455](https://github.com/zucch1/android-auto-jetson/issues/455)), row 8 (audio), and row 10 (production enablement) remain open in [#269](https://github.com/zucch1/android-auto-jetson/issues/269) and [docs/resource-handoff.md](resource-handoff.md) |
@@ -187,7 +187,7 @@ under `docs/qualification/` or `docs/evidence/`).
 | --- | --- | --- | --- | --- |
 | `30` | Wired end-to-end projection | That the installed package behaves like the tested build `9d3b552f` (`#191`), and live disconnection of a phone whose approval is removed mid-session (host tests only). Live projection passed on that build | `PENDING` | [docs/qualification/wired.md](qualification/wired.md), [#188](https://github.com/zucch1/android-auto-jetson/issues/188) |
 | `31` | Wired reconnect and recovery matrix | Pulling the cable by hand, unlocking the phone's secure lock screen, rejecting a real second phone, malformed input on the Jetson (host tests only), and the plan's 5 s limit for the three restarts (10 s by [owner decision](https://github.com/zucch1/android-auto-jetson/issues/188#issuecomment-8070535593)). The other six cases passed live | `PENDING` | [docs/qualification/wired.md](qualification/wired.md), [docs/qualification/wired-recovery-qa.md](qualification/wired-recovery-qa.md), [#188](https://github.com/zucch1/android-auto-jetson/issues/188) |
-| `32` | Wired performance and 2-hour soak | That projection keeps running through a Jetson NVMe or sound-server stall (`#90`, `#154`). The 30-minute and 2-hour runs passed with logs in RAM | `PENDING` | [docs/qualification/wired.md](qualification/wired.md), [#188](https://github.com/zucch1/android-auto-jetson/issues/188) |
+| `32` | Wired performance and 2-hour soak | That projection keeps running through a stall of the whole Jetson disk; a stall of a test disk passed (`#90`). The 30-minute and 2-hour runs passed with logs in RAM | `PENDING` | [docs/qualification/wired.md](qualification/wired.md), [#188](https://github.com/zucch1/android-auto-jetson/issues/188) |
 | `34` | Reference privileged system helper | Installed-Jetson `/proc/<pid>/exe` digest binding and live receiver-loss AP cleanup timing receipt (host private-bus tests only) | `PENDING` | [docs/system-helper.md](system-helper.md), [#191](https://github.com/zucch1/android-auto-jetson/issues/191) |
 | `35` | Dedicated NetworkManager AP profile | Live firewall isolation, live removal of the profile and firewall rules on rollback, live refusal of an unset country or unusable channel, live PSK rotation with eviction of a revoked phone, and a startup limit that includes the preparation before NetworkManager starts. AP startup and association on channel 36 passed live | `PENDING` | [docs/qualification/wireless.md](qualification/wireless.md), [docs/networkmanager-ap.md](networkmanager-ap.md), [#187](https://github.com/zucch1/android-auto-jetson/issues/187) |
 | `36` | BlueZ custom profile and pairing agent | Until `#187` records a fresh pairing: number comparison on both screens, the helper's bond acknowledgement and the saved approval that follows. Also live rejection of unsolicited pairing and service requests. Reuse of a saved bond passed live | `PENDING` | [docs/task36-bluez.md](task36-bluez.md), [docs/qualification/wireless.md](qualification/wireless.md), [#187](https://github.com/zucch1/android-auto-jetson/issues/187) |
@@ -259,11 +259,13 @@ Every out-of-scope boundary from the original plan and
 - **External HFP prerequisite for wireless handoff:** Wireless admission
   requires an active Bluetooth HFP link owned by infotainment or an explicit
   operator test helper ([docs/qualification/wireless-recovery-qa.md](qualification/wireless-recovery-qa.md)).
-- **Target environment stalls:** Wired audio write stalls
-  ([#154](https://github.com/zucch1/android-auto-jetson/issues/154)) and Jetson
-  NVMe I/O stalls
-  ([#90](https://github.com/zucch1/android-auto-jetson/issues/90)) remain open.
-  The wired two-hour soak passed with its logs in RAM.
+- **Jetson disk stalls:** The Jetson's SSD sometimes stands still for about 30
+  seconds (zucch1/infotainment#12). The owner said on 2026-12-28 that the fix may
+  not come soon, so v1.0 is planned without it. With the receiver's files on a disk frozen for 35
+  seconds, projection kept running and a lost connection came back, over USB and
+  Wi-Fi. The programs were still in memory, and a stall of the whole system disk
+  was not tested. A receiver that starts during a stall waits until the disk answers
+  ([#90](https://github.com/zucch1/android-auto-jetson/issues/90#issuecomment-8159968986)). The wired two-hour soak passed with its logs in RAM.
 - **Historical head-unit credential in Git history:** Pre-2026-10-10 Git
   history retains a removed public compatibility key; counsel review and local
   copy cleanup remain open before tagging

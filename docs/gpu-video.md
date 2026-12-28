@@ -892,8 +892,9 @@ Each path maps to one of #85's modes. The three GPU paths use the same Qt Quick 
   - **Not run at the time of the decision.** None of these is claimed as passed: any live 1080p60 phone run, on USB
     or Wi-Fi (A/V, 1800 s and 7200 s soaks included); the synthetic gates and targets of §16; and the real-scene
     gates below.
-  - **Builds.** `AA_ENABLE_GPU_V4L2` is still OFF by default, in release packages too, because what is shipped is
-    an open owner decision (§15). Such a build reports `not_built` and stays on software.
+  - **Builds.** `AA_ENABLE_GPU_V4L2` is still OFF by default. The package for the owner's own Jetson is built with it
+    ON (owner decision, 2026-12-28, #191). What is shipped to anyone else is still open (§15). A build without it
+    reports `not_built` and stays on software.
   - **Baseline.** `software` stays the operator baseline and can be chosen explicitly.
 - **Becoming the default.** For every other mode, and as the outstanding evidence for `gpu_zero_copy`: a mode becomes
   eligible for `automatic` only after the synthetic gates (§16), the real-scene gates below, and the live gates that
