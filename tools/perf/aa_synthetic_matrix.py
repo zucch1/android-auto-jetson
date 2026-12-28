@@ -617,7 +617,7 @@ def read_host(samples: list[dict], stats: dict, seconds: int) -> tuple[dict, lis
         for name, readings in clocks.items():
             now, floor, ceiling = zip(*readings)
             metrics["clocks_mhz"][name] = {"mean": sum(now) / len(now), "min": min(now), "max": max(now),
-                                           "pinned": min(floor) >= max(ceiling)}
+                                           "pinned": 0 < max(ceiling) <= min(floor)}
     return metrics, failures
 
 
