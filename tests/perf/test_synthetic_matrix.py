@@ -191,6 +191,32 @@ class Outcomes(Case):
             self.assertNotIn("display_rss_mb", metrics)
             self.assertTrue(failures[0].startswith("rss_unmeasured"), rss)
 
+    def test_the_report_says_which_clocks_were_pinned(self) -> None:
+        def write(directory: Path, name: str, *values: int) -> None:
+            directory.mkdir(parents=True)
+            for part, value in zip(("cur", "min", "max"), values):
+                (directory / name.format(part)).write_text(f"{value}\n")
+
+        with tempfile.TemporaryDirectory() as holder:
+            root = Path(holder)
+            engines, cores = root / "class/devfreq", root / "devices/system/cpu/cpufreq"
+            write(engines / "1.nvdec", "{}_freq", 166400000, 115200000, 524800000)
+            write(engines / "2.vic", "{}_freq", *(435200000,) * 3)
+            write(engines / "bwmgr", "{}_freq", 2133000000, 204000000, 3199000000)
+            write(engines / "3.ofa", "{}_freq", 1, 1, 1)
+            write(engines / "4.gpu", "{}_freq")  # unreadable
+            write(cores / "policy0", "scaling_{}_freq", 1728000, 729600, 1728000)
+            write(cores / "policy4", "scaling_{}_freq", 729600, 729600, 1728000)
+            clocks = matrix.clocks_mhz(root)
+        self.assertEqual(clocks, {"cpu": [729.6, 729.6, 1728], "emc": [2133, 204, 3199],
+                                  "nvdec": [166.4, 115.2, 524.8], "vic": [435.2] * 3})
+        still = {"rss_mb": 1.0, "ticks": None, "threads": {}, "temps_c": {}}
+        metrics, _ = matrix.read_host(
+            [dict(still, monotonic_ns=0, clocks_mhz=clocks),
+             dict(still, monotonic_ns=1, clocks_mhz=dict(clocks, nvdec=[230.4, 115.2, 524.8]))], {}, 5)
+        self.assertEqual(metrics["clocks_mhz"]["nvdec"], {"mean": 198.4, "min": 166.4, "max": 230.4, "pinned": False})
+        self.assertEqual({name for name, clock in metrics["clocks_mhz"].items() if clock["pinned"]}, {"vic"})
+
     def test_the_60_fps_targets_gate_only_the_target_cells(self) -> None:
         result = self.one("1080p60-gpu_zero_copy-run1", "", "--targets", "gpu_zero_copy")
         self.assertEqual(result["outcome"], "FAIL")

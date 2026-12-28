@@ -337,8 +337,36 @@ def wait_event(path: Path, kind: str, timeout: float, stop: StopFlag, alive) -> 
             return found
 
 
+CLOCKS = ("cpu", "gpu", "emc", "nvdec", "vic")
+
+
+def clocks_mhz(system: Path = Path("/sys")) -> dict:
+    """[now, lowest allowed, highest allowed] in MHz. Decode and draw times depend on them, and
+    jetson_clocks pins the CPU, GPU and memory (EMC) until a restart. The CPU is its slowest cluster now."""
+    def read(directory: Path, scale: float, name: str) -> list[float]:
+        return [int((directory / name.format(part)).read_text()) / scale for part in ("cur", "min", "max")]
+
+    clocks = {}
+    engines = {"gpu": "*.gpu", "emc": "bwmgr", "nvdec": "*.nvdec", "vic": "*.vic"}
+    for name, pattern in engines.items():
+        for device in (system / "class/devfreq").glob(pattern):
+            try:
+                clocks[name] = read(device, 1e6, "{}_freq")
+            except (OSError, ValueError):
+                continue
+    try:
+        clusters = [read(policy, 1e3, "scaling_{}_freq")
+                    for policy in (system / "devices/system/cpu/cpufreq").glob("policy*")]
+    except (OSError, ValueError):
+        clusters = []
+    if clusters:
+        now, floor, ceiling = zip(*clusters)
+        clocks["cpu"] = [min(now), min(floor), max(ceiling)]
+    return clocks
+
+
 def sample(pid: int) -> dict:
-    """RSS, CPU ticks per thread and temperatures of one moment."""
+    """RSS, CPU ticks per thread, clocks and temperatures of one moment."""
     threads = {}
     for task in Path(f"/proc/{pid}/task").glob("*"):
         try:
@@ -348,7 +376,8 @@ def sample(pid: int) -> dict:
         except (OSError, ValueError, IndexError):
             continue
     return {"monotonic_ns": time.monotonic_ns(), "rss_mb": _rss_mb(pid), "ticks": _cpu_ticks(pid),
-            "threads": threads, "temps_c": {zone.zone: zone.temp_c for zone in _thermal_zones()}}
+            "threads": threads, "clocks_mhz": clocks_mhz(),
+            "temps_c": {zone.zone: zone.temp_c for zone in _thermal_zones()}}
 
 
 def device_nodes(pid: int) -> list[str]:
@@ -549,7 +578,7 @@ def read_frames(ram: Path, cell: Cell, start_ns: int, warmup: int, seconds: int)
 
 
 def read_host(samples: list[dict], stats: dict, seconds: int) -> tuple[dict, list[str]]:
-    """CPU, memory, power and temperature of the window."""
+    """CPU, memory, clocks, power and temperature of the window."""
     metrics: dict = dict(stats)
     failures: list[str] = []
     if len(samples) >= 2:
@@ -579,6 +608,16 @@ def read_host(samples: list[dict], stats: dict, seconds: int) -> tuple[dict, lis
     temps = [(temp, zone) for item in samples for zone, temp in item["temps_c"].items() if temp is not None]
     if temps:
         metrics["peak_temp_c"] = max(temps)
+    clocks: dict[str, list[list[float]]] = defaultdict(list)
+    for item in samples:
+        for name, reading in item.get("clocks_mhz", {}).items():
+            clocks[name].append(reading)
+    if clocks:
+        metrics["clocks_mhz"] = {}
+        for name, readings in clocks.items():
+            now, floor, ceiling = zip(*readings)
+            metrics["clocks_mhz"][name] = {"mean": sum(now) / len(now), "min": min(now), "max": max(now),
+                                           "pinned": 0 < max(ceiling) <= min(floor)}
     return metrics, failures
 
 
@@ -586,6 +625,7 @@ EXPECTED = {"display_cpu_pct_one_core": "/proc was unreadable", "display_rss_mb"
             "gpu_pct": "tegrastats printed no GPU load", "nvdec_pct": "tegrastats printed no NVDEC load",
             "vic_pct": "tegrastats printed no VIC load", "emc_pct": "tegrastats printed no EMC load",
             "vdd_in_w": "tegrastats printed no VDD_IN", "peak_temp_c": "no readable thermal zone",
+            "clocks_mhz": "no readable clock",
             "per_frame": "the raster paths do not count their copies"}
 
 
@@ -840,23 +880,25 @@ def table(cells: list[Cell], results: dict[str, dict], terms: dict, summary: dic
               "| Cell | Outcome | Received / presented / not presented | Worst 60 s fps | Decode p50 / p95 / max ms "
               "| Schedule to drawn p50 / p99 / max ms | Schedule to painted or swapped p50 / p99 / max ms "
               "| Display CPU % of a core | RSS max MB | Copies / bytes / uploads per frame "
-              "| GPU / NVDEC / VIC / EMC % | VDD_IN W | Peak °C |", "|" + "---|" * 13]
+              "| GPU / NVDEC / VIC / EMC % | CPU / GPU / EMC / NVDEC / VIC MHz | VDD_IN W | Peak °C |", "|" + "---|" * 14]
     notes = []
     for cell in cells:
         result = results.get(cell.name)
         if result is None:
-            lines.append(f"| {cell.name} | not run |" + " |" * 11)
+            lines.append(f"| {cell.name} | not run |" + " |" * 12)
             continue
         title = result["outcome"] + ("" if result["final"] else " (not final)")
         notes += [f"- **{cell.name}: {title}.** " + "; ".join(result["reasons"])] if result["reasons"] else []
         metrics = result.get("metrics")
         if not metrics:
-            lines.append(f"| {cell.name} | {title} |" + " |" * 11)
+            lines.append(f"| {cell.name} | {title} |" + " |" * 12)
             continue
         frames, ends = metrics["frames"], metrics["schedule_to_present_ms"]
         copies = metrics.get("per_frame")
         loads = [_cells_text(metrics.get(name), "mean") if metrics.get(name) else "unreadable"
                  for name in ("gpu_pct", "nvdec_pct", "vic_pct", "emc_pct")]
+        clocks = [f"{clock['mean']:.0f}{' (pinned)' if clock['pinned'] else ''}" if clock else "unreadable"
+                  for clock in ((metrics.get("clocks_mhz") or {}).get(name) for name in CLOCKS)]
         lines.append("| " + " | ".join([
             cell.name, title,
             f"{frames['received']} / {frames['presented']} / {sum(frames['not_presented'].values())}",
@@ -865,7 +907,8 @@ def table(cells: list[Cell], results: dict[str, dict], terms: dict, summary: dic
             _cells_text(ends.get("paint_end") or ends.get("frame_swapped"), "p50", "p99", "max"),
             _cells_text(metrics.get("display_cpu_pct_one_core")), _cells_text(metrics.get("display_rss_mb"), "max"),
             " / ".join(f"{copies[key]['mean']:.0f}" for key in ("cpu_copies", "cpu_copied_bytes", "gl_uploads"))
-            if copies else "unreadable", " / ".join(loads), _cells_text(metrics.get("vdd_in_w"), "mean", digits=2),
+            if copies else "unreadable", " / ".join(loads), " / ".join(clocks),
+            _cells_text(metrics.get("vdd_in_w"), "mean", digits=2),
             _cells_text((metrics.get("peak_temp_c") or [None])[0])]) + " |")
     lines += ["", "## Reasons", "", *notes] if notes else []
     if summary.get("software_first_and_last"):
