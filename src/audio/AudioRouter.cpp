@@ -1057,6 +1057,7 @@ struct AudioRouter::Impl final {
                 run.placed ? run.frames - run.trimmed - run.consumed : run.decoded_frames;
             if (run.awaiting) { ++report.stats.chunks_undecoded; }
         }
+        report.stats.chunks_undecoded += std::exchange(held_packets[role], 0);
         pending[role].clear();
     }
 
@@ -1080,6 +1081,8 @@ struct AudioRouter::Impl final {
     // Lossless, a resampling role: input that is not decoded yet, and the output
     // frames of the part of it whose runs are done already.
     std::array<std::vector<std::byte>, kRoleCount> held_input{};
+    // Packets in held_input that a render step already took off the queue.
+    std::array<std::uint64_t, kRoleCount> held_packets{};
     std::array<std::uint64_t, kRoleCount> held_content{};
     // Lossless, a resampling role: where the content of every parent submitted
     // and not yet returned by the decoder was received, oldest first (held
@@ -1180,6 +1183,7 @@ struct AudioRouter::Impl final {
             }
         }
         report.stats.frames_decoded += frames;
+        held_packets[role] = 0;
     }
 
     // Takes a run without output of its own (the decoder has all of it) off the
@@ -1189,6 +1193,7 @@ struct AudioRouter::Impl final {
         auto& queue = pending[role];
         const bool starts = queue.front().stream_start;
         held_content[role] += queue.front().content_frames;
+        if (queue.front().awaiting) { ++held_packets[role]; }
         queue.pop_front();
         if (!starts) { return; }
         if (queue.empty()) { stream_ended[role] = true; } else { queue.front().stream_start = true; }
@@ -1204,6 +1209,7 @@ struct AudioRouter::Impl final {
         auto& state = playout[role];
         state.decoder_owed = 0;
         const auto input = std::exchange(held_input[role], {});
+        held_packets[role] = 0;
         const bool used = std::exchange(decoder_used[role], false);
         if (!decoders[role] || decoder_stale[role] || (!used && input.empty())) {
             clear_sources(role);
@@ -1872,6 +1878,7 @@ core::Result<void> AudioRouter::submit(const protocol::MessageView& message,
                     queue.pop_back();
                     ++impl_->report.stats.chunks_undecoded;
                 }
+                impl_->report.stats.chunks_undecoded += std::exchange(impl_->held_packets[index], 0);
                 // This packet is the caller's to count, as after any refusal.
                 --impl_->report.stats.chunks_undecoded;
                 impl_->unhold_sources(index, refused);
