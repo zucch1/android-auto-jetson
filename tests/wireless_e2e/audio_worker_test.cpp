@@ -1177,6 +1177,32 @@ TEST(WirelessAudioWorker, RefusedPacketsCountAsUndecoded) {
     EXPECT_EQ(account->stats.chunks_undecoded, 2U);
 }
 
+// The same when a render step took the short packet off the queue first: its input
+// still waits in the router, whether a later packet is refused or the stream is dropped.
+TEST(WirelessAudioWorker, HeldPacketTakenByARenderStepCountsAsUndecoded) {
+    const auto role = proto::ChannelRole::system_audio;
+    const std::vector<std::byte> too_short(2, std::byte{0x11});
+    const std::vector<std::byte> broken(641, std::byte{0x11});
+    for (const bool refused : {true, false}) {
+        auto opened = fake_router(std::make_shared<SinkGate>())(
+            wr::audio_config(audio::SinkBackend::pulse, {}, audio::kWirelessPlayoutDepth));
+        ASSERT_TRUE(opened);
+        auto router = std::move(opened).value();
+        const auto at = audio::AudioRenderWorker::monotonic_now();
+        ASSERT_TRUE(router.submit({{role, 1, at}, too_short}, at));
+        const auto step = router.render_step();
+        ASSERT_TRUE(step);
+        ASSERT_EQ(step.value().completed.size(), 1U);
+        if (refused) {
+            // The refused packet itself is the caller's to count.
+            EXPECT_FALSE(router.submit({{role, 2, at}, broken}, at));
+        } else {
+            router.cancel_pending(role);
+        }
+        EXPECT_EQ(router.report().stats.chunks_undecoded, 1U) << "refused " << refused;
+    }
+}
+
 // #520: replacing a failed sink is slow. The session thread's submit() does not
 // wait for it, the ACK is held until it is done, and the new sink plays the audio.
 TEST(WirelessAudioWorker, SlowSinkReopenDoesNotBlockSubmit) {
