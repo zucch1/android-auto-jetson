@@ -109,7 +109,7 @@ Never substitute a static success hook for backend evidence on hardware.
 Only the disposable host test supplies simulated owners.
 
 **No switch has been made on a real Jetson yet, in either direction.** All three
-programs exist: infotainment's `main` has `retire-infotainment` since 48852a47.
+programs exist: infotainment's `main` has `retire-infotainment` since 8f4f3cf7.
 Do not start a switch outside a disposable image. If a proof is refused, the
 installation stays in `switching`, where nothing starts and going back needs the
 same proofs.
