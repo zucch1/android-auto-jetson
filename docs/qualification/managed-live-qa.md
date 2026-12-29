@@ -121,8 +121,8 @@ prints any that still fails, for you to run by hand. After a reboot, only the Wi
 
 ## Limits
 
-- Row 2's mode switch, power loss and rollback need infotainment's `retire-infotainment`, a provisioned managed
-  installation and a reboot. Until then row 2 checks that the standalone session closed its
+- Row 2's mode switch, power loss and rollback need a provisioned managed installation with
+  infotainment's `retire-infotainment` installed in it, a reboot and the owner's go-ahead. Until then row 2 checks that the standalone session closed its
   [run record](../installation-modes.md#the-run-record), and runs
   `tools/mode/retire.py --check` with `sudo` after the standalone session, which only reads, and shows which claims of
   `retire-helper` and `retire-receiver` are clear ([what each one reads](../installation-modes.md#what-each-claim-rests-on)).
