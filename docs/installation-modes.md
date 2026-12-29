@@ -108,9 +108,11 @@ Retirement includes cancellation or drain of output, and all pending GPU work.
 Never substitute a static success hook for backend evidence on hardware.
 Only the disposable host test supplies simulated owners.
 
-**A switch cannot complete yet, in either direction.** Infotainment has no
-`retire-infotainment`. Do not start one outside a disposable image: it would
-stay in `switching`, where nothing starts and going back needs the same proofs.
+**No switch has been made on a real Jetson yet, in either direction.** All three
+programs exist: infotainment's `main` has `retire-infotainment` since 48852a47.
+Do not start a switch outside a disposable image. If a proof is refused, the
+installation stays in `switching`, where nothing starts and going back needs the
+same proofs.
 
 ### What each claim rests on
 
@@ -201,8 +203,10 @@ installation where no receiver has run yet, start it once and stop it first.
 
 ### What retire-infotainment must prove
 
-Infotainment writes this program. It gets the same call, limits and exact output rule
-as the other two, and must check the same fence. In both directions it proves
+This program is infotainment's: `tools/mode/retire-infotainment` in its repository, with
+its preflight and the refusals that need a reboot in its `docs/retirement.md`. The owner
+installs it as root; provisioning here does not. It gets the same call, limits and exact
+output rule as the other two, and must check the same fence. In both directions it proves
 that infotainment, too, has let go. Its own process having ended proves nothing.
 
 | Claim | What it must show | How |
@@ -227,6 +231,7 @@ set -e
 mode=/etc/android-auto-receiver/mode.py
 /etc/android-auto-receiver/retire-helper --check
 /etc/android-auto-receiver/retire-receiver --check
+/etc/android-auto-receiver/retire-infotainment --check
 /usr/bin/python3 -I "$mode" switch --test-managed-mode managed org.example.Infotainment
 /usr/bin/python3 -I "$mode" launch --test-managed-mode wired
 /usr/bin/python3 -I "$mode" switch --test-managed-mode standalone

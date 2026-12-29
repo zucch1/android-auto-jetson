@@ -254,8 +254,8 @@ def row2(row, bench):
         wrong = [f"{path} {flag}" for path in programs for flag in flags
                  if command(path, flag, timeout=10).returncode != 2]
         row.expect("refuse", not wrong, "; ".join(wrong) or f"{len(programs)} programs, status 2 each time")
-    row.blocked("switch", "needs infotainment's retire-infotainment (docs/installation-modes.md), a provisioned "
-                          "managed test installation and a reboot")
+    row.blocked("switch", "needs a provisioned managed test installation with infotainment's retire-infotainment "
+                          "(docs/installation-modes.md), a reboot and the owner's go-ahead")
     stopped = None
     try:
         standalone(row, bench)
