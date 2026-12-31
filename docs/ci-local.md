@@ -1,5 +1,21 @@
 # Reproducing public CI checks locally
 
+## Fast checks without a build
+
+Run `tools/ci/check-fast.sh` from the repository root, or use the script's
+relative path from a subdirectory. It checks the integration and D-Bus contracts,
+provenance, dependency lock, protobuf audit, qualification privacy and architecture
+boundaries. It stops at the first failure and prints the command and its output.
+
+To run these checks on the current working tree before each push, run
+`tools/ci/install-hooks.sh`. This sets the repository-local `core.hooksPath`
+to `tools/ci/hooks` across linked worktrees. Git then uses hooks from the checked-out
+branch, so enable this only for trusted branches. This overrides global hooks and
+bypasses `.git/hooks/` without editing its files. The installer preserves a different
+local hooks path. Run `tools/ci/install-hooks.sh --uninstall` to remove the setting.
+
+## Public CI checks
+
 The public CI workflow ([`.github/workflows/ci.yml`](../.github/workflows/ci.yml), which is the authority for active CI job names and steps) executes independent checks, including the following:
 
 1. **`ci/host-build-test`**: a gate that requires four `ci/host-build-test-shard (N/4)` jobs and `ci/ipc-bench-600`. Each shard runs `cmake --build --preset host-dev` and one quarter of `ctest --preset host-dev` (`-I N,,4`, from `.github/actions/host-build-test-shard`). `ci/ipc-bench-600` runs `ipc-bench-happy-600`; PR runs skip it when benchmark sources and build commands are unchanged vs base.
