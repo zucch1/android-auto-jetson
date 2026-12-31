@@ -160,6 +160,15 @@ human-mediated during explicit enrollment only, never automatically approved.
    test mock keeps the daemon's side of each socket open, as bluetoothd does, so the
    tests see the phone's EOF only after a shutdown.
 
+8. **Unregistering the AA profile can hang Bluetooth (#535, #544).** On the Jetson's
+   kernel 6.8, closing the profile's listening RFCOMM socket while a phone is
+   connecting deadlocks the kernel. `bluetoothd`, and all Bluetooth with it, then
+   hangs until a reboot. So never call `UnregisterProfile`, or stop or restart
+   `bluetoothd`, while a phone may be connecting. The helper keeps the profile registered in
+   managed mode (#536) and waits for a safe moment when it stops (#545). See
+   [system-helper.md](system-helper.md#stopping-the-helper) for how, and for the
+   cases that stay exposed.
+
 Cancellation/failed trust confirmation discards the bound observation. Ordinary
 Invalidate/teardown quiets the adapter and closes sockets but never RemoveDevice.
 Before deletion, PairingPolicy/WiredPhoneControl captures the immutable full identity

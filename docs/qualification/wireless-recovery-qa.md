@@ -110,6 +110,12 @@ with a smaller `60` ms USB buffer and stop-and-wait `max_unacked 1`, #228;
   in the router, so replacing the sink route also starts fresh.
   The captured 48 kHz media bypasses resampling. Decoder-held splits retain
   the baseline and reserve, but these captures cannot qualify split timing.
+  This replaced a plan to raise the fixed depth to 150 ms (#428). That build
+  failed its 30-minute live stage (r6) with 2 underruns against an allowance
+  of 1: phone Wi-Fi scans held single chunks 235-239 ms behind normal, longer
+  than in any earlier run. The adaptive build (#433, r7) passed the same stage
+  with none. The length of these gaps varies between runs, so one passing run
+  at a fixed depth does not show that the depth is enough.
 - **Underrun**. A late chunk re-anchors at the configured depth (120 ms for
   adaptive media). The burst may already carry a backlog. Adding the full
   reserve here could add 60 ms of silence and write lateness. The ordinary

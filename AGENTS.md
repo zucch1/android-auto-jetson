@@ -8,6 +8,8 @@ Android Auto receiver for NVIDIA Jetson, in C++20 with Python tooling. [README.m
 - **Writing a client, or touching D-Bus, `video.sock` or `input.sock`:** [docs/INTEGRATION-CONTRACT.md](docs/INTEGRATION-CONTRACT.md). It is about 180 KB, so search its headings and read one section.
 - **Finding what's planned or unfinished:** the [v1.0 tracker](https://github.com/zucch1/android-auto-jetson/issues/196). Docs with a "Historical" or "Stale" banner record the past; the code wins.
 - **A build or test that fails before your code runs:** the host requirements in [docs/HOST_BUILD.md](docs/HOST_BUILD.md).
+- **Building in a new worktree or on the Jetson:** the [gotchas in docs/HOST_BUILD.md](docs/HOST_BUILD.md#worktree-and-jetson-gotchas).
+- **About to open a PR:** the [recurring defect classes in docs/CONTRIBUTING.md](docs/CONTRIBUTING.md#pre-pr-checklist-recurring-defect-classes).
 - **A CI job that fails:** [docs/ci-local.md](docs/ci-local.md) and [docs/CONTRIBUTING.md](docs/CONTRIBUTING.md).
 
 Example client: `tools/dummy-display/`. Phone-free receiver: `tools/aa-test-receiver/`. Receivers: `tools/wired-receiver/`, `tools/wireless-receiver/`.
@@ -57,6 +59,8 @@ These need no build and finish in seconds. Run the ones that match your change:
 
 - Starting a real receiver or `aa-system-helper`, running `tools/deploy/`, or running a live script in `tools/perf/` or `tools/wired-qa/`. These take over a phone, the Wi-Fi, Bluetooth or a Jetson.
 - Merging, or changing repository rules.
+
+Subagents and delegates never do any of these themselves. Hand the step back to whoever gave you the task.
 
 ## Conventions
 
