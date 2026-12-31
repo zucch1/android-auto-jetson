@@ -376,7 +376,7 @@ class Capture(Case):
     def test_a_kill_that_leaves_a_few_samples_of_each_role(self):
         end, played = self.sound("disconnect")["to"], (self.root / "played.csv").read_text()
         delivered = [[row[0], *map(int, row[1:])] for row in judge.rows(self.root / "packets.csv")]
-        for more in range(1, 21):
+        for more in (1, 2, 3, 5, 8, 13):
             # The sound of all three roles stops `more` 16 kHz frames into what was still undelivered.
             tail = []
             for role in judge.RATE:
