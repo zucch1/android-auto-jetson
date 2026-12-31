@@ -18,7 +18,8 @@ class ManagedBluetooth final : public ipc::ResourceProofHooks {
     static constexpr auto bluetooth = ipc::ResourceKind::bluetooth;
 
 public:
-    explicit ManagedBluetooth(helper::BusClient& helper) : helper_(helper) {}
+    explicit ManagedBluetooth(helper::BusClient& helper)
+        : helper_(helper), owner_generation_(helper.owner_generation()) {}
 
     bool handles(ipc::ResourceKind kind) const override { return kind == bluetooth; }
 
@@ -41,7 +42,7 @@ public:
             return Error{ErrorCode::session_illegal_transition};
         if (probe_.valid()) (void)probe_.get(); // Drain idle sample before issuing a new effect.
         const auto baseline = helper_.bluetooth_baseline();
-        if (!baseline) {
+        if (!baseline || owner_generation_ != helper_.owner_generation()) {
             lost(grants, "helper_unavailable");
             return Error{ErrorCode::helper_unavailable};
         }
@@ -108,13 +109,22 @@ public:
     void poll(ipc::ResourceGrantCore& grants) {
         const auto now = Clock::now();
         grants.poll_deadlines(now);
+        // The other radio or bond reconciliation may have observed the
+        // restart first. Invalidate idle grants and outstanding samples too.
+        const auto generation = helper_.owner_generation();
+        if (owner_generation_ != generation) {
+            owner_generation_ = generation;
+            lost(grants, "helper_unavailable");
+            next_probe_ = {};
+        }
         const auto fence = grants.pending_retire_fence(bluetooth);
         if (probe_.valid()) {
             if (probe_.wait_for(std::chrono::seconds{0}) != std::future_status::ready) return;
             const auto result = probe_.get();
             if (result.owner_changed) active_owner_.clear();
             if (!result.baseline) retire_needed_ = true;
-            if (fence != probing_ || (retire_needed_ && result.baseline)) return;
+            if (probe_generation_ != helper_.owner_generation() ||
+                fence != probing_ || (retire_needed_ && result.baseline)) return;
             if (!fence) {
                 if (result.baseline == Baseline::pending) {
                     next_probe_ = now + std::chrono::milliseconds{200};
@@ -142,6 +152,7 @@ public:
         const auto expected_owner = active_owner_;
         retire_needed_ = false;
         probing_ = fence;
+        probe_generation_ = generation;
         probe_ = std::async(std::launch::async, [this, need_retire, expected_owner]() -> ProbeResult {
             if (need_retire && !helper_.retire_bluetooth()) return {std::nullopt, false};
             const auto proof = helper_.bluetooth_baseline();
@@ -160,6 +171,7 @@ private:
         bool owner_changed{};
     };
     helper::BusClient& helper_;
+    std::uint64_t owner_generation_, probe_generation_{};
     std::optional<Fence> use_, probing_;
     std::string active_owner_;
     bool retire_needed_{};

@@ -31,6 +31,9 @@ public:
     core::Result<State> unregister_profile();
     core::Result<State> retire_bluetooth();
     std::string helper_owner() const;
+    // Nonblocking invalidation for both managed baseline pollers. Another
+    // transaction (including bond reconciliation) can adopt a new owner.
+    std::uint64_t owner_generation() const noexcept;
     core::Result<void> release_ap(Source source);
     core::Result<State> status(Action action);
     [[nodiscard]] bool connected() const;
