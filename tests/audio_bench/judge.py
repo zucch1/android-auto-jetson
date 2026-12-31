@@ -19,9 +19,14 @@ FRAMES = {1: 2048, 2: 768, 3: 768}
 # docs/resource-handoff.md section 4.3, and docs/capability-gate.md for the CPU.
 P99_MS, WORST_MS, UNKNOWN_MS, LATENCY_MS, CAP_MS, CPU_PERCENT = 5, 10, 100, 200, 700, 50
 ROUTE_MS = 150  # the bench's mixer opens a new output for this long
-# Steady state begins again when what was delivered before the sound came back has been played.
-SETTLE_MS = LATENCY_MS
-SLICE_NS = 12_700_000  # locate's longest slice
+# Steady state begins again this long after a fault's silence: the prototype's stall term. Until the
+# deliveries from before a long stall have been played, its timeline drops every schedule.
+SETTLE_MS = 500
+SLICE_NS = 18_100_000  # locate's longest slice, the last one of a 16 kHz delivery
+# A new generation withdraws the schedule and gives it again in the messages right after. The source
+# reads them every 2 ms, so for two readings the old one still counts, if it had not run out.
+HANDOVER_NS = 4 * MS
+EDGE_NS = 2 * MS  # a cycle's nominal start may lie just before the fault that kept it empty
 # Section 4.3 names these conditions. A plan without one of them is not a pass.
 CONDITIONS = ("steady", "guidance", "source_stall", "consumer_stall", "route", "beyond_cap", "disconnect", "after")
 NOT_JUDGED = [
@@ -42,12 +47,14 @@ def rows(path):
 class Errors:
     """Absolute errors in whole microseconds. Time without evidence counts as an infinite one."""
 
-    def __init__(self):
-        self.counts, self.missing = Counter(), 0
+    def __init__(self, sounds):
+        self.counts, self.missing, self.where, self.sounds = Counter(), 0, [], sounds
 
-    def add(self, error):
+    def add(self, error, segment, at):
         if error is None:
             self.missing += 1
+            if len(self.where) < 5:
+                self.where.append([segment, round((at - self.sounds[segment]["from"]) / MS, 1)])
         else:
             self.counts[math.ceil(abs(error) / 1000)] += 1
 
@@ -60,7 +67,7 @@ class Errors:
                 p99 = size / 1000
                 break
         worst = None if self.missing or not self.counts else max(self.counts) / 1000
-        return {"p99_ms": p99, "worst_ms": worst, "checked": total, "without_evidence": self.missing}
+        return {"p99_ms": p99, "worst_ms": worst, "checked": total, "without_evidence": self.missing, "first_at_ms": self.where}
 
     def passed(self):
         v = self.values()
@@ -72,7 +79,8 @@ class Timeline:
 
     def __init__(self, path):
         self.rows, self.next = rows(path), None
-        self.ranges, self.observed, self.barriers, self.holds = {}, None, [], 0
+        self.ranges, self.observed, self.barriers = {}, None, []
+        self.before = (-math.inf, {}, None)  # when a generation took over, and what it replaced
         self.step()
 
     def step(self):
@@ -90,6 +98,10 @@ class Timeline:
                 self.observed = (at, valid)
                 seen(at, first, end, start, stop)
             else:
+                if kind == 3 and route and self.barriers and self.barriers[-1][1] == route:
+                    self.before = (at, self.ranges, self.observed)
+                else:
+                    self.before = (-math.inf, {}, None)
                 self.ranges, self.observed = {}, None
                 if kind == 3:
                     self.barriers.append((at, route))
@@ -97,16 +109,21 @@ class Timeline:
 
     def error(self, content, heard):
         """Signed error of the schedule in force at `heard`, or None without one."""
-        for (first, end), (valid, start, stop) in self.ranges.items():
-            # 48 kHz positions round to within half a frame of the content time.
-            if first <= content + 11_000 < end and heard < valid:
-                return heard - (start + (content - first) * (stop - start) / (end - first))
+        for ranges in self.ranges, self.before[1] if heard - self.before[0] <= HANDOVER_NS else {}:
+            for (first, end), (valid, start, stop) in ranges.items():
+                # 48 kHz positions round to within half a frame of the content time.
+                if first <= content + 11_000 < end and heard < valid:
+                    return heard - (start + (content - first) * (stop - start) / (end - first))
         return None
+
+    def position_known(self, heard):
+        old = self.before[2] if heard - self.before[0] <= HANDOVER_NS else None
+        return any(o and heard < o[1] for o in (self.observed, old))
 
 
 def silence_of(fault, sound):
     """The silence this fault caused, or None: [from, to]. A killed consumer never comes back."""
-    kind, value, at = fault["kind"], fault["ms"] * MS, fault["at"]
+    kind, value, at = fault["kind"], fault["ms"] * MS, fault["at"] - EDGE_NS
     if kind == "kill":
         return [sound["to"], None] if at <= sound["to"] <= at + 100 * MS else None
     for begin, end, before, after, _ in sound["silences"]:
@@ -168,7 +185,7 @@ def score(root, run, located):
 
     # One pass over the sound in time order, with the source's timeline beside it.
     timeline = Timeline(root / "timeline.csv")
-    schedule, observed = Errors(), Errors()
+    schedule, observed = Errors(sounds), Errors(sounds)
     latency, hold, late = {}, {}, 0
     recent, epochs, drift = deque(), {}, {}
     passed = {}  # per segment: silences so far, how much of them was a wait, and when the last one ended
@@ -191,10 +208,10 @@ def score(root, run, located):
         if near:
             for heard, content, name in near:
                 if judged(name, heard):
-                    observed.add(heard - (start + (content - first) * (stop - start) / (end - first)))
+                    observed.add(heard - (start + (content - first) * (stop - start) / (end - first)), name, heard)
         elif recent and judged(recent[-1][2], at) and at - recent[-1][0] < 100 * MS:
             if end - first >= SLICE_NS:
-                observed.add(None)
+                observed.add(None, recent[-1][2], at)
             else:
                 short[0] += 1  # next to a silence: no slice begins in so little sound
 
@@ -226,10 +243,10 @@ def score(root, run, located):
         extra = explained_ms(fault, silence) if silence and silence[1] and at >= silence[1] else 0
         latency[name] = max(latency.get(name, 0), at - arrival - extra)
         if judged(name, at):
-            schedule.add(timeline.error(content, at))
+            schedule.add(timeline.error(content, at), name, at)
             # The first position of a sound can only be reported once it has left the output.
-            if at - quiet[2] > 100 * MS and not (timeline.observed and at < timeline.observed[1]):
-                observed.add(None)
+            if at - quiet[2] > 100 * MS and not timeline.position_known(at):
+                observed.add(None, name, at)
         if name.startswith("steady"):
             late = max(late, arrival - phone)
             d = drift.setdefault(name, {"role": role, "low": math.inf, "high": -math.inf, "n": 0, "sums": [0.0] * 4})

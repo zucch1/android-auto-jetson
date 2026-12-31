@@ -109,8 +109,7 @@ class Child:
             raise Blocked(f"{self.name} failed with status {status}")
 
     def cpu_seconds(self):
-        fields = Path(f"/proc/{self.process.pid}/stat").read_text().rsplit(") ", 1)[1].split()
-        return (int(fields[11]) + int(fields[12])) / os.sysconf("SC_CLK_TCK")
+        return time.clock_gettime((~self.process.pid << 3) | 2)  # clock_getcpuclockid(3)
 
 
 def run(*argv):

@@ -212,6 +212,23 @@ class Judge(Case):
         self.edit("timeline", lambda r: [*r[:6], r[6] + 12 * MS, r[7] + 12 * MS] if r[1] == 1 else r)
         self.rejects("schedule_error")
 
+    def handover(self, ms):
+        """A new generation replaces the schedule and gives it again only `ms` later."""
+        at = self.sound("steady")["from"] + 5001 * MS
+        rows = [list(map(int, row)) for row in judge.rows(self.root / "timeline.csv")]
+        again = [[at + ms * MS, *r[1:]] for r in rows if r[1] in (1, 2) and at - 40 * MS < r[0] <= at]
+        rows = [r for r in rows if not at < r[0] <= at + ms * MS] + [[at, 3, 1, 0, 0, 0, 0, 0]] + again
+        rows.sort(key=lambda r: r[0])
+        (self.root / "timeline.csv").write_text("".join(",".join(map(str, r)) + "\n" for r in rows))
+
+    def test_a_schedule_that_is_replaced_in_time(self):
+        self.handover(3)
+        self.assertEqual(self.judge()["verdict"], "pass")
+
+    def test_a_schedule_that_is_replaced_late(self):
+        self.handover(25)
+        self.rejects("schedule_error", "observed_position")
+
     # 2. Accounting
     def lose(self, segment, channel, count=3):
         """10 ms slices of media that nobody heard, well before the end."""
