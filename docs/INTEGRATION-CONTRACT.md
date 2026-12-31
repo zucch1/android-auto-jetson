@@ -411,6 +411,11 @@ The receiver takes no inhibitor.
    proof still blocks re-grant, and a new session needs a fresh `StartSession`.
    After receiver restart, register again and read the new incarnation and raised
    startup barrier. Never replay an old resume against a new incarnation.
+   The receiver proves only its own side of `screen`: retire any decoder and GPU
+   work left from the old incarnation before granting `screen` in the new one.
+   `screen` stays `unproven` while a worker of the old receiver is still alive;
+   the receiver logs `screen_baseline_blocked` once and `screen_baseline_cleared`
+   when that ends.
 
 The test grantor supports `release-all <deadline_ms> sleep`, `resources` and
 `resume <barrier>`. The separate experimental audio fixture does not supply

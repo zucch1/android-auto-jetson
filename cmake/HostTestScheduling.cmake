@@ -78,6 +78,10 @@ foreach(test IN LISTS host_tests)
     if(test MATCHES "^wireless_e2e_")
         set_property(TEST "${test}" APPEND PROPERTY LABELS wireless_e2e)
     endif()
+    # These tests contend for the per-UID managed screen socket even on private buses.
+    if(test MATCHES "^(wireless_receiver_cli_production|managed_qa_start_ManagedRun|managed_qa_runner_RealPrograms)$")
+        set_property(TEST "${test}" APPEND PROPERTY RESOURCE_LOCK aa_managed_screen)
+    endif()
     # These routes share the default user-session PipeWire/Pulse runtime.
     if(test MATCHES "^audio_pipeline_")
         set_property(TEST "${test}" APPEND PROPERTY RESOURCE_LOCK aa_session_audio)

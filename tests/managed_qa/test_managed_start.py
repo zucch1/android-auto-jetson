@@ -6,6 +6,7 @@ helper and no radio. The bench binaries take over nothing here: they run on a
 private bus, with an empty phone store and private sockets.
 """
 import contextlib
+import errno
 import fcntl
 import json
 import os
@@ -276,6 +277,21 @@ class ManagedRun(unittest.TestCase):
             listeners(True)
             self.assertIn("ok", grantor.send(stop))
             listeners(False)
+
+    def test_screen_waits_for_the_previous_media_owner(self):
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as previous:
+            previous.bind(f"\0aa-managed-screen-{os.getuid()}")
+            receiver = self.receiver()
+            receiver.wait(f'"event":"screen_baseline_blocked","errno":{errno.EADDRINUSE}')
+            grantor = Child(self, [BIN / "aa-test-grantor"], self.env)
+            grantor.wait("ok registered")
+            self.assertIn("ok resume", grantor.send("resume"))
+            self.assertIn("screen.state=unproven", grantor.send("resources"))
+            self.assertIn("err grant", grantor.send("grant screen"))
+        grantor.ask("resources", "screen.state=idle")
+        receiver.wait('"event":"screen_baseline_cleared"')
+        self.assertEqual(receiver.text.count("screen_baseline_blocked"), 1)
+        self.assertIn("ok grant", grantor.send("grant screen"))
 
     def test_the_real_supervisor_runs_managed_with_the_test_grantor(self):
         receiver = self.receiver()

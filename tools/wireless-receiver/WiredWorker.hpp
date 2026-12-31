@@ -240,7 +240,8 @@ public:
                              const config::Screen& screen = {},
                              bool night = false,
                              const std::vector<std::string>& runtime_arguments = {},
-                             bool managed_screen_gate = false) {
+                             int screen_lease = -1) {
+        const bool managed_screen_gate = screen_lease >= 0;
         if (alive()) return false;
         close_handoff();
         int handoff[2]{-1, -1};
@@ -294,6 +295,9 @@ public:
         const bool started = actions_ready && handoff_source >= 0 && input_source >= 0 &&
                              ::posix_spawn_file_actions_adddup2(&actions, handoff_source, 3) == 0 &&
                              ::posix_spawn_file_actions_adddup2(&actions, input_source, 4) == 0 &&
+                             // dup2 onto itself clears CLOEXEC only in this worker.
+                             (!managed_screen_gate ||
+                              ::posix_spawn_file_actions_adddup2(&actions, screen_lease, screen_lease) == 0) &&
                              ::posix_spawnattr_setsigmask(&attributes, &mask) == 0 &&
                              ::posix_spawnattr_setflags(&attributes, POSIX_SPAWN_SETSIGMASK) == 0 &&
                              ::posix_spawn(&child, executable.c_str(), &actions, &attributes,

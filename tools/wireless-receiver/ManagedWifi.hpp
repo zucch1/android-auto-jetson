@@ -17,7 +17,8 @@ class ManagedWifi final : public ipc::ResourceProofHooks {
     static constexpr auto wifi = ipc::ResourceKind::wifi;
 
 public:
-    explicit ManagedWifi(helper::BusClient& helper) : helper_(helper) {}
+    explicit ManagedWifi(helper::BusClient& helper)
+        : helper_(helper), owner_generation_(helper.owner_generation()) {}
 
     bool handles(ipc::ResourceKind kind) const override { return kind == wifi; }
 
@@ -43,7 +44,7 @@ public:
         // Recheck after named reconnect, which can adopt a new helper owner.
         // Never activate against the previous owner's baseline.
         const auto baseline = helper_.ap_baseline();
-        if (!baseline) {
+        if (!baseline || owner_generation_ != helper_.owner_generation()) {
             lost(grants, "helper_unavailable");
             return Error{ErrorCode::helper_unavailable};
         }
@@ -108,6 +109,14 @@ public:
     void poll(ipc::ResourceGrantCore& grants) {
         const auto now = Clock::now();
         grants.poll_deadlines(now);
+        // The other radio or bond reconciliation may have observed the
+        // restart first. Invalidate idle grants and outstanding samples too.
+        const auto generation = helper_.owner_generation();
+        if (owner_generation_ != generation) {
+            owner_generation_ = generation;
+            lost(grants, "helper_unavailable");
+            next_probe_ = {};
+        }
         const auto fence = grants.pending_retire_fence(wifi);
         if (probe_.valid()) {
             if (probe_.wait_for(std::chrono::seconds{0}) != std::future_status::ready) return;
@@ -115,7 +124,8 @@ public:
             // A superseding revoke still needs a failed release retried.
             // A late acquisition also requires a new release before proof.
             if (!result) release_needed_ = true;
-            if (fence != probing_ || (release_needed_ && result)) return;
+            if (probe_generation_ != helper_.owner_generation() ||
+                fence != probing_ || (release_needed_ && result)) return;
             if (!fence) {
                 // Idle/granted health check. A missing proof owner invalidates
                 // the previous baseline even before a phone is selected.
@@ -142,6 +152,7 @@ public:
         const auto release = release_needed_ ? std::optional{source()} : std::nullopt;
         release_needed_ = false;
         probing_ = fence;
+        probe_generation_ = generation;
         probe_ = std::async(std::launch::async, [this, release]() -> std::optional<Baseline> {
             if (release && !helper_.release_ap(*release)) return std::nullopt;
             const auto proof = helper_.ap_baseline();
@@ -152,6 +163,7 @@ public:
 private:
     helper::Source source() const { return {use_->grant.registration.value, use_->operation}; }
     helper::BusClient& helper_;
+    std::uint64_t owner_generation_, probe_generation_{};
     std::optional<Fence> use_, probing_;
     bool release_needed_{};
     Clock::time_point next_probe_{}, next_status_{};
