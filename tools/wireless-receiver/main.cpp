@@ -6,6 +6,7 @@
 #include "IdrGate.hpp"
 #include "Options.hpp"
 #include "Runtime.hpp"
+#include "ScreenBaseline.hpp"
 #include "Supervisor.hpp"
 #include "WiredWorker.hpp"
 #include "WorkerStatus.hpp"
@@ -259,6 +260,7 @@ int run_managed(const Options& options, trust::ApprovedPhoneStore& store, helper
     WirelessAudioLifecycle wireless_audio;
     // Attachment numbers and pending screen retirement span selections,
     // even though each managed selection gets fresh listeners.
+    ScreenBaseline screen_baseline;
     ManagedVideoBroker video_broker;
     std::optional<ProjectionSockets> sockets;
     ipc::ControlBusService* bus_ptr = nullptr;
@@ -455,12 +457,10 @@ int run_managed(const Options& options, trust::ApprovedPhoneStore& store, helper
     std::error_code path_error;
 #ifdef AA_MANAGED_QA
     policy.wireless = qa::radio;
-    // A fresh process has no earlier screen or audio work to retire (row 8 and
-    // row 10 own the real reports). A USB run also has no radio backend; a
-    // radio run gets those two proofs from the helper.
+    // Audio awaits row 8. Only the isolated USB bench omits both radio backends.
     auto& core = *bus.value().service().resource_grants();
-    for (auto kind : ipc::kAllResources) {
-        if (qa::radio && (kind == ipc::ResourceKind::wifi || kind == ipc::ResourceKind::bluetooth)) continue;
+    for (auto kind : {ipc::ResourceKind::audio, ipc::ResourceKind::wifi, ipc::ResourceKind::bluetooth}) {
+        if (qa::radio && kind != ipc::ResourceKind::audio) continue;
         const auto fence = core.pending_retire_fence(kind);
         if (!fence || !core.report_baseline_clean(*fence)) return 3;
     }
@@ -568,7 +568,7 @@ int run_managed(const Options& options, trust::ApprovedPhoneStore& store, helper
             if (!screen || !wired.start(wired_executable, candidate, store_path,
                                         sockets->input.native_handle(), profiles, *screen,
                                         day_night.night(), runtime_settings.wired_worker_arguments(),
-                                        bus.value().service().resource_grants() != nullptr)) {
+                                        screen_baseline.descriptor())) {
                 margins.end();
                 video_settings.end_phone();
                 return false;
@@ -707,8 +707,8 @@ int run_managed(const Options& options, trust::ApprovedPhoneStore& store, helper
             if (qa::radio)
 #endif
             {
-            wifi.poll(*grants);
-            bluetooth.poll(*grants);
+                wifi.poll(*grants);
+                bluetooth.poll(*grants);
             }
         }
         const auto remaining = std::chrono::ceil<std::chrono::milliseconds>(
@@ -716,6 +716,13 @@ int run_managed(const Options& options, trust::ApprovedPhoneStore& store, helper
         const std::int64_t slice_cap =
             (sockets && video_broker.has_pending_handshake(sockets->video)) ? 5 : 50;
         const core::Milliseconds wait{std::clamp<std::int64_t>(remaining, 0, slice_cap)};
+        // Keep the control bus and both radio proofs live while an orphan
+        // still owns media. Do not open listeners or launch another worker.
+        if (auto* grants = bus.value().service().resource_grants();
+            grants && !screen_baseline.poll(*grants, video_broker, sockets.has_value())) {
+            if (!bus.value().cycle(wait)) return 3;
+            continue;
+        }
         if (const auto exit = supervisor.step(wait)) {
             supervisor.stop_approval();
             wired.stop();
@@ -781,24 +788,31 @@ int receiver_main(int argc, char **argv) {
         report("system helper connection", helper.error().code());
         return 3;
     }
-    using namespace std::chrono_literals;
-    // Leave one second of the startup budget for the final status RPC.
-    const auto retry_until = Runtime::Clock::now() + 4s;
 #ifdef AA_MANAGED_QA
-    if (qa::radio)
+    const auto policy = ipc::resource_mode_from_admission(config::mode::Admission::test, qa::kConsumer);
+#else
+    // Installation admission still permits only standalone projection until row 10.
+    const auto policy = ipc::resource_mode_from_admission(config::mode::Admission::standalone);
 #endif
-    for (auto delay = 50ms;; delay = std::min(delay * 2, 500ms)) {
-        const auto status = helper.value()->status(aa::helper::Action::ap_status);
-        if (status)
-            break;
-        const auto error = status.error().code();
-        if (error == ErrorCode::helper_unavailable && helper.value()->connected() &&
-            Runtime::Clock::now() + delay < retry_until) {
-            std::this_thread::sleep_for(delay);
-            continue;
+    using namespace std::chrono_literals;
+    // Managed startup polls both fenced baselines even on a USB-first
+    // selection. A late helper must not prevent the control bus from starting.
+    if (policy->mode == ipc::ResourceMode::standalone) {
+        // Leave one second of the startup budget for the final status RPC.
+        const auto retry_until = Runtime::Clock::now() + 4s;
+        for (auto delay = 50ms;; delay = std::min(delay * 2, 500ms)) {
+            const auto status = helper.value()->status(aa::helper::Action::ap_status);
+            if (status)
+                break;
+            const auto error = status.error().code();
+            if (error == ErrorCode::helper_unavailable && helper.value()->connected() &&
+                Runtime::Clock::now() + delay < retry_until) {
+                std::this_thread::sleep_for(delay);
+                continue;
+            }
+            report("org.custom.AndroidAutoSystemHelper AP status", error);
+            return 3;
         }
-        report("org.custom.AndroidAutoSystemHelper AP status", error);
-        return 3;
     }
     struct sigaction action {};
     action.sa_handler = on_signal;
@@ -826,12 +840,6 @@ int receiver_main(int argc, char **argv) {
                             tools::installed_run_marker(store_file, "wireless")};
     tools::RecordedRun recorded_run{record};
     if (options->pairing_only) {
-#ifdef AA_MANAGED_QA
-        const auto policy = ipc::resource_mode_from_admission(config::mode::Admission::test, qa::kConsumer);
-#else
-        // Installation admission still permits only standalone projection until row 10.
-        const auto policy = ipc::resource_mode_from_admission(config::mode::Admission::standalone);
-#endif
         return run_managed(*options, store, *helper.value(), receiver, ids, phones, deadline, output, *policy,
                            recorded_run.totals);
     }

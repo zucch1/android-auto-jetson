@@ -277,6 +277,18 @@ class ManagedRun(unittest.TestCase):
             self.assertIn("ok", grantor.send(stop))
             listeners(False)
 
+    def test_screen_waits_for_the_previous_media_owner(self):
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as previous:
+            previous.bind(f"\0aa-managed-screen-{os.getuid()}")
+            self.receiver()
+            grantor = Child(self, [BIN / "aa-test-grantor"], self.env)
+            grantor.wait("ok registered")
+            self.assertIn("ok resume", grantor.send("resume"))
+            self.assertIn("screen.state=unproven", grantor.send("resources"))
+            self.assertIn("err grant", grantor.send("grant screen"))
+        grantor.ask("resources", "screen.state=idle")
+        self.assertIn("ok grant", grantor.send("grant screen"))
+
     def test_the_real_supervisor_runs_managed_with_the_test_grantor(self):
         receiver = self.receiver()
         grantor = Child(self, [BIN / "aa-test-grantor"], self.env)

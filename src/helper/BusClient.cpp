@@ -225,6 +225,9 @@ core::Result<State> BusClient::retire_bluetooth() {
     if (!lock.try_lock_until(until) || Clock::now() >= until) return Error{ErrorCode::timeout};
     return impl_->execute({Action::retire_bluetooth, 0, 0}, until);
 }
+std::uint64_t BusClient::owner_generation() const noexcept {
+    return impl_->owner_generation.load();
+}
 std::string BusClient::helper_owner() const {
     const std::lock_guard lock{impl_->mutex};
     return impl_->helper_owner;

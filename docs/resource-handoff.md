@@ -141,7 +141,16 @@ Each part has one proof owner. Anything ambiguous stays `unproven` until resolve
 | `screen` | infotainment, receiver | The receiver: gate closed (§4.4), queued units and input dropped and counted, no unit forwarded since. Infotainment: decoder and GPU released in its own process. |
 
 After the receiver restarts, every resource begins `unproven` until its proof owners report a clean baseline for the
-new binding. For the helper part that needs a small read-only member (sketch `GetBaselineV1`).
+new binding. The supervisor polls both helper baselines (`GetBaselineV1`, `GetBluetoothBaselineV1`) even
+before selection and during USB use. A change of helper owner invalidates both samples.
+
+For `screen`, the startup report covers the receiver side. Before opening listeners, the receiver checks
+its gate and attachment state and binds a per-UID abstract Unix socket. Every managed wired media worker
+inherits that socket alongside the input listener and holds it even if its parent is killed. Until the bind
+succeeds, the new receiver keeps dispatching control calls with `screen` unproven and leaves media closed.
+An old socket pathname alone proves nothing. The receiver cannot inspect decoder or GPU work in infotainment.
+Infotainment must retire any such work before granting `screen` in the new incarnation. Attachment numbers
+and `ConfirmScreenRetired` apply only within their original incarnation (§4.4).
 
 ### 2.4 Authorization
 
@@ -165,7 +174,7 @@ Nothing about grants is persisted. Cached desired settings may drive a fresh req
 |---|---|
 | Screen app | Same phone session and speaker timeline. Gate closed; old video and input fenced until a new attachment. |
 | Daemon (receiver and helper live) | Registration retired at once, all grants revoking. A returning daemon gets fresh authority and no re-grant is accepted until old effects are proven clean (G3). |
-| Receiver | The phone loses its transport. A new receiver starts every resource `unproven` and reconciles the AP and profile with the helper before any grant. Restarting the receiver before the helper's sweep cannot skip cleanup. |
+| Receiver | The phone loses its transport. A new receiver starts every resource `unproven` and requires each helper baseline before granting that radio. Restarting the receiver before the helper's sweep cannot skip cleanup. |
 | Helper | New privileged operations are refused. Old helper results are invalid. `wifi` and `bluetooth` stay `unproven` until a returning helper reports its baseline. Wired and unrelated grants keep going. A returning helper starts without a managed profile request (§3.3). |
 | Daemon and receiver | In either restart order: fresh registration, plus a barrier on the old helper cleanup. |
 | Helper plus either peer, or all three | Every pending effect stays `unproven` until the new backend owner reports a safe baseline. No saved grant, comparison, stream report or result restores authority. A known quarantine blocks the uplink restore and is visible to infotainment. |
@@ -527,7 +536,7 @@ receiver methods takes the next receiver minor when it lands. Rows marked "helpe
 They have no install rule, a package build refuses the option, and the shipped programs keep refusing managed mode.
 They run only while their launcher holds the exclusive lock on `/etc/android-auto-receiver`. Every installed program
 holds that lock shared, so the two never run together, and `mode.conf` is not changed. The bench uses the shared `StartSession` listener path (§4.4).
-It still reports its own screen and audio baselines clean. In a USB run it also reports both radio baselines
+It uses the shared screen proof and still assumes a clean audio baseline pending row 8. In a USB run it also reports both radio baselines
 clean because there is no radio backend. There a `wifi` or `bluetooth` grant touches nothing and its release
 needs no proof. A radio run gets those proofs from the helper.
 

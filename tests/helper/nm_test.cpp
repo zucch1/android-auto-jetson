@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "../../src/helper/nm/Platform.hpp"
 #include "../../tools/wireless-receiver/ManagedWifi.hpp"
+#include "../../tools/wireless-receiver/ManagedBluetooth.hpp"
 #include "../../src/helper/crypto_adapter/Crypto.hpp"
 #include <aa/helper/BusClient.hpp>
 #include <aa/helper/BusService.hpp>

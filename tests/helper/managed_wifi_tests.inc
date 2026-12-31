@@ -1,5 +1,86 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Runs only against the private NM, BlueZ and firewall fixtures.
+TEST_F(NmDaemon, BothManagedBaselinesFollowTheHelperDuringFirstUsbSelection) {
+    using ipc::ResourceKind;
+    using ipc::ResourceState;
+    constexpr auto wifi = ResourceKind::wifi;
+    constexpr auto bluetooth = ResourceKind::bluetooth;
+    const std::vector<std::string> args{std::string{AA_HELPER_BUILD} + "/aa-system-helper",
+        "--private-bus", address, directory.string(), "--combined", (directory / "commands").string(), "--managed"};
+    auto connection = BusClient::private_bus_for_test(address, *store);
+    ASSERT_TRUE(connection);
+    client = std::move(connection.value());
+    wireless_receiver::ManagedWifi ap{*client};
+    wireless_receiver::ManagedBluetooth bt{*client};
+    wireless_receiver::ManagedResourceHooks hooks{&ap, &bt};
+    ipc::test::FakePeerCredentials credentials;
+    ipc::test::RecordingEventSink events;
+    ipc::test::SequencePairingIds ids;
+    ipc::test::RecordingPhoneDirectory phones;
+    ipc::ProjectionPolicy policy;
+    ipc::ControlServiceDeps deps{credentials, events, ids, phones};
+    deps.resource_proof_hooks = &hooks;
+    deps.projection_policy = &policy;
+    const ipc::BusName sender{":1.40"}, name{"org.custom.Consumer"};
+    credentials.add_connection(sender, ::getuid());
+    credentials.set_owner(name, sender);
+    phones.listed_phones = std::vector<std::map<std::string, std::string>>{
+        {{"phone_id", "7"}, {"transport", "wired"}}};
+    ipc::ControlService service{{::getuid(), true, {ipc::ResourceMode::managed, name.value}, 42}, deps};
+    const auto registration = service.register_consumer(sender, name);
+    ASSERT_TRUE(registration);
+    const auto owner = registration.value();
+    auto& grants = *service.resource_grants();
+    const auto poll = [&] { ap.poll(grants); bt.poll(grants); };
+    const auto both = [&](ResourceState state) {
+        return grants.state_of(wifi) == state && grants.state_of(bluetooth) == state;
+    };
+    ASSERT_TRUE(grants.resume_grants(42, 1, Clock::now()));
+    ASSERT_TRUE(eventually([&] {
+        poll();
+        const auto fields = grants.get_resources(owner, Clock::now());
+        return fields.at("wifi.reason") == "helper_unavailable" &&
+               fields.at("bluetooth.reason") == "helper_unavailable";
+    }));
+    EXPECT_TRUE(both(ResourceState::unproven));
+    ASSERT_TRUE(service.start_session(sender, 42, "wired", {7}));
+    const auto selected = service.selected_session();
+    ASSERT_TRUE(selected);
+    daemon.start(args);
+    ASSERT_TRUE(eventually([&] { poll(); return both(ResourceState::idle); }, 6s));
+    for (const auto* kind : {"wifi", "bluetooth"})
+        ASSERT_TRUE(grants.grant_resource(owner, 42, kind, 0, 0, {}, Clock::now()));
+
+    // A fast replacement between health samples. Reconciliation adopts
+    // the new owner before either poller can see an RPC failure.
+    daemon.stop();
+    daemon.start(args);
+    ASSERT_TRUE(eventually([&] { return client->reconcile_bonds({}, true).has_value(); }));
+    poll();
+    EXPECT_TRUE(both(ResourceState::unproven));
+    ASSERT_TRUE(eventually([&] { poll(); return both(ResourceState::idle); }, 6s));
+    EXPECT_EQ(service.selected_session(), selected);
+    EXPECT_EQ(nm->starts, 0);
+}
+
+TEST_F(NmDaemon, BothManagedBaselinesWithHelperAlreadyRunning) {
+    daemon.start({std::string{AA_HELPER_BUILD} + "/aa-system-helper", "--private-bus", address,
+                  directory.string(), "--combined", (directory / "commands").string(), "--managed"});
+    auto connection = BusClient::private_bus_for_test(address, *store);
+    ASSERT_TRUE(connection);
+    client = std::move(connection.value());
+    ASSERT_TRUE(eventually([&] { return client->status(Action::ap_status).has_value(); }));
+    wireless_receiver::ManagedWifi ap{*client};
+    wireless_receiver::ManagedBluetooth bt{*client};
+    ipc::ResourceGrantCore grants{43};
+    ASSERT_TRUE(eventually([&] {
+        ap.poll(grants);
+        bt.poll(grants);
+        return grants.state_of(ipc::ResourceKind::wifi) == ipc::ResourceState::idle &&
+               grants.state_of(ipc::ResourceKind::bluetooth) == ipc::ResourceState::idle;
+    }, 6s));
+}
+
 TEST_F(NmDaemon, ManagedWifiRequiresCleanBaselineAndFreshBootstrapAfterRevoke) {
     start();
     using ipc::ResourceKind;

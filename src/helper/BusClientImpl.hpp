@@ -4,6 +4,7 @@
 #include <aa/helper/BusService.hpp>
 #include "../ipc/dbus_adapter/BusConnection.hpp"
 #include "RevocationLog.hpp"
+#include <atomic>
 #include <mutex>
 
 namespace aa::helper {
@@ -18,6 +19,14 @@ struct BusClient::Impl {
     std::optional<Source> active_source;
     std::optional<Source> ap_source;
     std::string helper_owner;
+    std::atomic<std::uint64_t> owner_generation{};
+    void replace_owner(std::string owner) {
+        pending.clear();
+        active_source.reset();
+        ap_source.reset();
+        if (!helper_owner.empty()) ++owner_generation;
+        helper_owner = std::move(owner);
+    }
     std::uint32_t helper_uid{};
     // The helper incarnation (unique name) that last reconciled `reconciled_set` successfully.
     std::string reconciled_owner;
@@ -36,7 +45,7 @@ struct BusClient::Impl {
         if (!helper_owner.empty() && helper_owner != owner.value().value) {
             const auto uid = bus.get_connection_unix_uid(owner.value());
             if (!uid || uid.value() != helper_uid) return Error{ErrorCode::helper_rejected};
-            pending.clear(); active_source.reset(); ap_source.reset(); helper_owner = owner.value().value;
+            replace_owner(owner.value().value);
         }
         // Only exact BlueZ addresses can name a helper bond; any other stored wireless identity
         // (never produced by the helper) matches nothing, so leaving it out changes nothing,
@@ -101,11 +110,11 @@ struct BusClient::Impl {
         if (!owner) return Clock::now() >= until ? Error{ErrorCode::timeout} : unavailable("owner lookup", owner.error());
         const auto uid = bus.get_connection_unix_uid(owner.value());
         if (!uid || uid.value() != helper_uid) {
-            pending.clear(); active_source.reset(); ap_source.reset(); helper_owner.clear();
+            replace_owner({});
             return Error{Clock::now() >= until ? ErrorCode::timeout : ErrorCode::helper_rejected};
         }
         if (!helper_owner.empty() && helper_owner != owner.value().value) {
-            pending.clear(); active_source.reset(); ap_source.reset(); helper_owner = owner.value().value;
+            replace_owner(owner.value().value);
             return Error{ErrorCode::helper_rejected};
         }
         helper_owner = owner.value().value;

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "../../tools/wired-receiver/VideoOutlet.hpp"
 #include "../../tools/wireless-receiver/ManagedVideo.hpp"
+#include "../../tools/wireless-receiver/ScreenBaseline.hpp"
 #include "../../tools/wireless-receiver/WiredWorker.hpp"
 
 #include "../../tools/media_playout_options.hpp"
@@ -23,6 +24,7 @@
 #include <fcntl.h>
 #include <gtest/gtest.h>
 #include <poll.h>
+#include <sys/prctl.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
@@ -335,6 +337,55 @@ TEST(ManagedWiredWorker, ClearAndWithdrawalWaitForWorkerAndDiscardPeriodLimitedF
         ::close(pair[0]);
         ::close(pair[1]);
     }
+}
+
+TEST(ManagedWiredWorker, OrphanKeepsScreenUnprovenAfterSupervisorIsKilled) {
+    Scratch scratch;
+    ASSERT_FALSE(scratch.path.empty());
+    const auto script = scratch.path / "worker";
+    // Report successful exec over the inherited input descriptor. Stay
+    // alive despite handoff EOF, like a worker blocked in a device call.
+    std::ofstream{script} << "#!/bin/sh\necho ready >&4\nexec sleep 10\n";
+    ASSERT_EQ(::chmod(script.c_str(), 0700), 0);
+    int ready[2];
+    ASSERT_EQ(::pipe2(ready, O_CLOEXEC), 0);
+    // Reap the orphan here instead of leaving it to the host's init.
+    int previous{};
+    ASSERT_EQ(::prctl(PR_GET_CHILD_SUBREAPER, &previous), 0);
+    ASSERT_EQ(::prctl(PR_SET_CHILD_SUBREAPER, 1), 0);
+    const auto supervisor = ::fork();
+    if (supervisor == 0) {
+        if (::setpgid(0, 0) != 0) ::_exit(1);
+        aa::ipc::ResourceGrantCore grants{41};
+        wr::ManagedVideoBroker video;
+        wr::ScreenBaseline baseline;
+        wr::WiredWorker worker;
+        if (!baseline.poll(grants, video, false) ||
+            !worker.start(script, {{17}, "1-2.3"}, scratch.path / "store", ready[1],
+                          aa::config::default_video_profiles(), {}, false, {}, baseline.descriptor())) ::_exit(2);
+        for (;;) ::pause();
+    }
+    ASSERT_GT(supervisor, 0);
+    ::close(ready[1]);
+    pollfd event{ready[0], POLLIN, 0};
+    EXPECT_EQ(::poll(&event, 1, 2000), 1);
+    EXPECT_NE(event.revents & POLLIN, 0);
+    ::close(ready[0]);
+    EXPECT_EQ(::kill(supervisor, SIGKILL), 0);
+    EXPECT_EQ(::waitpid(supervisor, nullptr, 0), supervisor);
+
+    aa::ipc::ResourceGrantCore fresh{42};
+    wr::ManagedVideoBroker video;
+    wr::ScreenBaseline baseline;
+    constexpr auto screen = aa::ipc::ResourceKind::screen;
+    EXPECT_FALSE(baseline.poll(fresh, video, false));
+    EXPECT_EQ(fresh.state_of(screen), aa::ipc::ResourceState::unproven);
+    EXPECT_EQ(::kill(-supervisor, SIGKILL), 0);
+    EXPECT_GT(::waitpid(-supervisor, nullptr, 0), 0);
+    EXPECT_EQ(::prctl(PR_SET_CHILD_SUBREAPER, previous), 0);
+    EXPECT_FALSE(baseline.poll(fresh, video, true));
+    EXPECT_TRUE(baseline.poll(fresh, video, false));
+    EXPECT_EQ(fresh.state_of(screen), aa::ipc::ResourceState::idle);
 }
 
 TEST(ManagedWiredWorker, UnacknowledgedWithdrawalReapsTheWorker) {
