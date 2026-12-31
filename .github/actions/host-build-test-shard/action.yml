@@ -50,7 +50,7 @@ runs:
         echo "identity=$identity" >> "$GITHUB_OUTPUT"
     - name: Restore and save compiler objects (shard 1)
       if: inputs.save-ccache == 'true'
-      uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: ${{ runner.temp }}/ccache
         key: ccache-${{ runner.os }}-${{ runner.arch }}-${{ steps.compiler.outputs.identity }}-${{ hashFiles('CMakeLists.txt', 'CMakePresets.json', 'cmake/**', 'deps/manifest.lock') }}-${{ github.sha }}
@@ -61,7 +61,7 @@ runs:
           ccache-${{ runner.os }}-${{ runner.arch }}-${{ steps.compiler.outputs.identity }}-
     - name: Restore compiler objects (shards 2-4)
       if: inputs.save-ccache != 'true'
-      uses: actions/cache/restore@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: ${{ runner.temp }}/ccache
         key: ccache-${{ runner.os }}-${{ runner.arch }}-${{ steps.compiler.outputs.identity }}-${{ hashFiles('CMakeLists.txt', 'CMakePresets.json', 'cmake/**', 'deps/manifest.lock') }}-${{ github.sha }}
@@ -82,7 +82,7 @@ runs:
         echo 'CCACHE_COMPILERCHECK=content' >> "$GITHUB_ENV"
         echo 'CCACHE_NODIRECT=true' >> "$GITHUB_ENV"
     - name: Restore locked GoogleTest archive cache
-      uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: ${{ runner.temp }}/aa-deps
         key: googletest-${{ hashFiles('deps/manifest.lock') }}

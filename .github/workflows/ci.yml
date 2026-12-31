@@ -38,7 +38,7 @@ jobs:
       done: ${{ steps.complete.outputs.done }}
     steps:
       - name: Check out source
-        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
           # Full history: tls_posture_key_scan_reencodings re-derives the known
@@ -62,7 +62,7 @@ jobs:
       done: ${{ steps.complete.outputs.done }}
     steps:
       - name: Check out source
-        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
           fetch-depth: 0
@@ -82,7 +82,7 @@ jobs:
       done: ${{ steps.complete.outputs.done }}
     steps:
       - name: Check out source
-        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
           fetch-depth: 0
@@ -102,7 +102,7 @@ jobs:
       done: ${{ steps.complete.outputs.done }}
     steps:
       - name: Check out source
-        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
           fetch-depth: 0
@@ -182,7 +182,7 @@ jobs:
       done: ${{ steps.complete.outputs.done }}
     steps:
       - name: Check out source
-        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
           fetch-depth: 0
@@ -201,7 +201,7 @@ jobs:
             gstreamer1.0-plugins-good gstreamer1.0-pipewire dbus-daemon \
             qt6-base-dev qt6-declarative-dev libegl-dev binutils ccache
       - name: Restore locked GoogleTest archive cache
-        uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/aa-deps
           key: googletest-${{ hashFiles('deps/manifest.lock') }}
@@ -259,7 +259,7 @@ jobs:
           echo "identity=$identity" >> "$GITHUB_OUTPUT"
       - name: Restore compiler objects
         if: steps.classify.outputs.decision != 'unchanged'
-        uses: actions/cache/restore@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/ccache
           key: ccache-${{ runner.os }}-${{ runner.arch }}-${{ steps.compiler.outputs.identity }}-${{ hashFiles('CMakeLists.txt', 'CMakePresets.json', 'cmake/**', 'deps/manifest.lock') }}-${{ github.sha }}
@@ -300,7 +300,7 @@ jobs:
     timeout-minutes: 40
     steps:
       - name: Check out source
-        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - name: Provision host release build dependencies
@@ -323,7 +323,7 @@ jobs:
           identity="$( { g++-13 --version; sha256sum "$(readlink -f "$(command -v g++-13)")"; } | sha256sum | cut -d ' ' -f 1)"
           echo "identity=$identity" >> "$GITHUB_OUTPUT"
       - name: Restore compiler objects
-        uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/ccache
           # Keep release and debug objects in separate caches. Preprocessing checks current includes.
@@ -332,7 +332,7 @@ jobs:
             ccache-release-${{ runner.os }}-${{ runner.arch }}-${{ steps.compiler.outputs.identity }}-${{ hashFiles('CMakeLists.txt', 'CMakePresets.json', 'cmake/**', 'deps/manifest.lock') }}-
             ccache-release-${{ runner.os }}-${{ runner.arch }}-${{ steps.compiler.outputs.identity }}-
       - name: Restore locked GoogleTest archive cache
-        uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/aa-deps
           key: googletest-${{ hashFiles('deps/manifest.lock') }}
@@ -379,7 +379,7 @@ jobs:
     timeout-minutes: 15
     steps:
       - name: Check out source
-        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - name: Provision public synthetic cross fixture dependencies
@@ -398,7 +398,7 @@ jobs:
           set -euo pipefail
           python3 -B tests/media/cross_decode_overlay.py --scratch "$RUNNER_TEMP/decode-overlay-cross"
       - name: Restore locked GoogleTest archive cache
-        uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/aa-deps
           key: googletest-${{ hashFiles('deps/manifest.lock') }}
@@ -450,7 +450,7 @@ jobs:
     timeout-minutes: 10
     steps:
       - name: Check out the default branch (validator code)
-        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           # Literal: an empty `ref` would make actions/checkout silently fall back to the
           # event ref (the PR merge commit).
@@ -458,7 +458,7 @@ jobs:
           path: base
           persist-credentials: false
       - name: Check out the tree under test (data only)
-        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           path: pr
           persist-credentials: false
@@ -509,7 +509,7 @@ jobs:
             *) echo "ci/base-validators result '$BASE_RESULT' on '$EVENT' does not allow ci/provenance-lint"; exit 1 ;;
           esac
       - name: Check out source
-        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
           # Fetch both parents of the synthetic PR merge commit for HEAD^1 / HEAD^2 verification.
@@ -608,7 +608,7 @@ jobs:
     timeout-minutes: 20
     steps:
       - name: Check out source
-        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - name: Provision aarch64 cross toolchain for the fixture cross build
@@ -623,7 +623,7 @@ jobs:
             g++-aarch64-linux-gnu pkg-config binutils
           aarch64-linux-gnu-g++ --version
       - name: Restore locked GoogleTest archive cache
-        uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/aa-deps
           key: googletest-${{ hashFiles('deps/manifest.lock') }}
