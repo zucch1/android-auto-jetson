@@ -266,7 +266,11 @@ public:
         if (auto* apply = ports_.service().live_apply()) apply->tick(ports_.service().viewport(), now());
         // Installation-managed requests never enter standalone arbitration.
         if (ports_.service().resource_grants()) {
-            return step_managed();
+            const auto result = step_managed();
+            // Wireless borrows the sockets across nested bus dispatch. Only
+            // release them once the run (or wired stop) has returned.
+            release_stale_media();
+            return result;
         }
         auto& policy = ports_.policy;
         const auto state = ports_.service().state();
@@ -607,6 +611,13 @@ private:
         ports_.report("wired enrolment probe", ErrorCode::transport_unavailable);
     }
 
+    void release_stale_media() {
+        if (!wired_ && media_selection_ && media_selection_ != ports_.service().selected_session()) {
+            ports_.release_media();
+            media_selection_.reset();
+        }
+    }
+
     // A controlled restart (#495) ends the run like any other, with the same
     // screen, Wi-Fi and Bluetooth retirement, but keeps the selection and its
     // projection. The next turns then start that selection through the checks
@@ -618,12 +629,24 @@ private:
         auto& service = ports_.service();
         auto& active = ports_.policy.active_transport;
         scan_managed_usb();
-        if (ports_.service_video) ports_.service_video();
         const auto selected = service.selected_session();
+        // A waiting request can be replaced between turns. Never pass its
+        // queued connections to a new selection, even for the same phone.
+        release_stale_media();
+        if (selected && !media_selection_ && !worker_retiring_) {
+            if (auto opened = ports_.policy.check_ready(); !opened) {
+                service.end_session(*selected);
+                ports_.report("managed projection media", opened.error().code());
+                return std::nullopt;
+            }
+            media_selection_ = selected;
+            if (service.selected_session() != selected) return std::nullopt;
+        }
+        if (media_selection_ && media_selection_ == selected && ports_.service_video) ports_.service_video();
         const auto& approved = ports_.approved();
         if (wired_) {
             bool restart = false;
-            if (selected != worker_selection_ || !approved_phone(approved, wired_->phone)) {
+            if (selected != media_selection_ || !approved_phone(approved, wired_->phone)) {
                 ports_.stop_wired();
             } else if (ports_.wired_running()) {
                 if (!restart_requested_) {
@@ -645,8 +668,7 @@ private:
             // ConfirmScreenRetired there would finish the retirement and leave
             // nothing that tells the video owner to close it.
             if (ports_.service_video) ports_.service_video();
-            if (!restart) service.end_session(*worker_selection_);
-            worker_selection_.reset();
+            if (!restart) service.end_session(*media_selection_);
             wired_.reset();
             active.reset();
             return std::nullopt;
@@ -679,7 +701,6 @@ private:
             }
             restart_requested_ = false;
             wired_ = *candidate;
-            worker_selection_ = selected;
             active = selected->transport;
             return std::nullopt;
         }
@@ -810,7 +831,7 @@ private:
     TransportArbiter arbiter_;
     std::optional<core::ConsumerId> request_{};
     std::optional<WiredCandidate> wired_{};
-    std::optional<ipc::SessionSelection> worker_selection_{};
+    std::optional<ipc::SessionSelection> media_selection_{};
     std::vector<WiredCandidate> attached_{};
     std::optional<WiredCandidate> last_wired_{};
     Clock::time_point next_scan_{};

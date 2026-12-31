@@ -441,6 +441,12 @@ Today's `pulsesink` fails the per-stream and timing requirements and stays stand
     calls `ConfirmScreenRetired` for the old generation: its decoder and GPU work is finished or released. Process
     death alone is not enough (G4). The AAP session and the audio go on meanwhile.
   - Toggle escalation runs only while the gate is open. A failed restore while it is closed does not end the session.
+- **Media listeners belong to the managed selection** (#269). On either transport the supervisor opens
+  `video.sock` and `input.sock` before starting the transport, even when waiting for the named USB phone.
+  An open failure ends that request and closes any partial listener. On cancellation, replacement or run end,
+  the supervisor closes both after the transport stops using them. A controlled restart keeps the selection
+  and its listeners. Screen revoke alone closes the gate, leaving the phone session and listeners available.
+  Attachment numbers and pending retirement survive listener replacement.
 - **The supervised wired child** gets explicit pause and resume from the supervisor. A managed session starts with
   the gate closed and no video consumer, on either transport. That is the start path a connect-automatically setting
   and a retried transport both need.
@@ -520,10 +526,10 @@ receiver methods takes the next receiver minor when it lands. Rows marked "helpe
 `aa-qa-helper` and `aa-qa-display`, built from the shipped sources with `-DAA_MANAGED_QA=ON` (`cmake/ManagedQA.cmake`).
 They have no install rule, a package build refuses the option, and the shipped programs keep refusing managed mode.
 They run only while their launcher holds the exclusive lock on `/etc/android-auto-receiver`. Every installed program
-holds that lock shared, so the two never run together, and `mode.conf` is not changed. The bench receiver differs from
-a row 10 receiver in two ways: it opens the media listeners at startup, because managed mode has no call that does so
-yet, and it reports its own screen and audio baselines clean, plus the radio ones in a USB run, which has no radio. There a
-`wifi` or `bluetooth` grant touches nothing and its release needs no proof.
+holds that lock shared, so the two never run together, and `mode.conf` is not changed. The bench uses the shared `StartSession` listener path (§4.4).
+It still reports its own screen and audio baselines clean. In a USB run it also reports both radio baselines
+clean because there is no radio backend. There a `wifi` or `bluetooth` grant touches nothing and its release
+needs no proof. A radio run gets those proofs from the helper.
 
 `tools/managed-qa/managed_qa.py` drives rows 2, 4-7 and 9 of the table, #455 and #496 with these programs and judges
 them; [the runbook](qualification/managed-live-qa.md) says how.

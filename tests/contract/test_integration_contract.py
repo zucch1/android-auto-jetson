@@ -88,6 +88,7 @@ COPIED_FILES = (
     "tools/wired-enrol/main.cpp",
     "tools/wired-receiver/main.cpp",
     "tools/wireless-receiver/Runtime.hpp",
+    "tools/wireless-receiver/Supervisor.hpp",
     "tools/wireless-receiver/ServiceDescription.hpp",
     "tools/wireless-receiver/AdmissionEvents.hpp",
     "tools/wireless-receiver/Options.hpp",

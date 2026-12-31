@@ -1,13 +1,13 @@
 <!-- SPDX-License-Identifier: GPL-3.0-or-later -->
 # Android Auto Infotainment Integration Contract
 
-- **Contract version:** `1.26.0`
+- **Contract version:** `1.26.1`
 - **Receiver D-Bus contract:** `org.custom.AndroidAutoReceiver1` (`1.31.0`)
 - **System helper D-Bus contract:** `org.custom.AndroidAutoSystemHelper1` (`1.10.0`)
 - **Video socket ABI:** `AF_UNIX` `SOCK_SEQPACKET`, protocol version `1` (data header v1 / v2 profile-bearing)
 - **Input socket ABI:** `AF_UNIX` `SOCK_SEQPACKET`, protocol version `1`
 
-Document version `1.26.0` covers receiver `1.31.0` and helper `1.10.0`, including [managed Bluetooth keep-profile](#managed-bluetooth) (#535), [approving a phone on a slow disk](#approving-a-phone-on-a-slow-disk) (#90), [driving limits](#driving-limits) (#431), [saving on a slow disk](#saving-on-a-slow-disk) (#392), the [controlled restart in managed mode](#controlled-restart-in-managed-mode) (#495), [automatic GPU video](#automatic-video) (#186), the 1080p60 offer for [`nvdec_cpu`](#1080p60-with-nvdec_cpu) (#483), [touch scaling in the receiver](#display-geometry-and-input-mapping) (#486), [managed wired approval](#managed-wired-approval) (#455), [managed sleep](#managed-sleep), [token-bound managed input admission](#managed-screen-gate-and-two-consumers) (#441) and [managed Bluetooth](#managed-bluetooth) (#269).
+Document version `1.26.1` covers receiver `1.31.0` and helper `1.10.0`, including [managed Bluetooth keep-profile](#managed-bluetooth) (#535), [approving a phone on a slow disk](#approving-a-phone-on-a-slow-disk) (#90), [driving limits](#driving-limits) (#431), [saving on a slow disk](#saving-on-a-slow-disk) (#392), the [controlled restart in managed mode](#controlled-restart-in-managed-mode) (#495), [automatic GPU video](#automatic-video) (#186), the 1080p60 offer for [`nvdec_cpu`](#1080p60-with-nvdec_cpu) (#483), [touch scaling in the receiver](#display-geometry-and-input-mapping) (#486), [managed wired approval](#managed-wired-approval) (#455), [managed sleep](#managed-sleep), [token-bound managed input admission](#managed-screen-gate-and-two-consumers) (#441) and [managed Bluetooth](#managed-bluetooth) (#269).
 
 This document is the versioned integration boundary between `zucch1/android-auto-jetson` (Android Auto receiver, AA) and `zucch1/infotainment` (Mazda6 head unit, on the Jetson at `~/Desktop/infotainment`). `tools/contract/check_integration.py` enforces agreement between this document and the in-tree source for the contract SemVer and section structure, receiver and system-helper D-Bus XML and C++ identity constants (`Contract.hpp`, `BusService.hpp`), custom receiver error names and max D-Bus message size, AF_UNIX video/input framing constants, the documented field offsets in the video-frame, input and limits encoders plus the video-frame decoder's timestamp read, and socket paths; for the helper's `aa-system-helper.service` it enforces the single-valued `[Service]`/`[Unit]`/`[Install]` directives it names (service user/group, `ExecStart`, `StateDirectory`, `LimitCORE`, `NoNewPrivileges`, `Requires=`/`After=dbus.service`, `WantedBy=multi-user.target`) and the **effective** `UnsetEnvironment=` list (a later empty assignment resets it); for `aa-receiver.service` it checks the documented session and restart directives in Section 5; for `org.custom.AndroidAutoSystemHelper.conf` it enforces the **effective** policy — evaluated in document order, last matching rule wins — as default-deny for reference plus a root-only `own` allow, and fails closed on any policy shape it does not model; and it requires every in-tree backticked file path to exist. It does not verify every decoder field offset or the ordering of decoder reads (the encode/decode round trip is covered by the video codec and input socket unit tests under tests/, not by this checker), wildcard D-Bus rules or top-level directives other than `<policy>` such as `<include>`/`<includedir>` (both rejected as unsupported), the unit hardening directives outside the checks above, D-Bus policy rules outside that modelled shape or bus-name scope, or any behavioural prose, runtime sequence, or external `zucch1/infotainment` checklist item — those are reviewed manually.
 
@@ -526,6 +526,16 @@ and retains its existing start and takeover behaviour.
    required grant also fences pending work. A late completion cannot retire a
    newer request. After a run ends a fresh start is required, except after a
    [controlled restart](#controlled-restart-in-managed-mode).
+4. On either transport, connect to `video.sock` and `input.sock` after requesting
+   the session. The supervisor (`tools/wireless-receiver/Supervisor.hpp`) opens
+   both listeners before launching the transport, including while waiting for
+   an absent USB phone. The reply can precede the bind, so retry connection
+   while the request is current. If either listener fails to open, or the
+   head-unit credential can't be loaded, the receiver closes any partial listener
+   and emits `StateChanged(stopped)`. The cause is only in the receiver's log. A
+   fresh `StartSession` is needed. When the request ends or is replaced, the listeners
+   close as the old transport unwinds. Reconnect for the new request. A controlled
+   restart keeps the listeners. Revoking only the screen leaves them available.
 
 Rows 3–7 and 9 have landed for host/test verification (managed screen gate, Wi-Fi, Bluetooth, and sleep retirement); production audio (row 8) and production managed startup enablement (row 10) remain disabled.
 

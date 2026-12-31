@@ -248,6 +248,35 @@ class ManagedRun(unittest.TestCase):
         child.wait('"event":"ready"')
         return child
 
+    def test_media_listeners_belong_to_the_selection_even_while_waiting_for_usb(self):
+        receiver = self.receiver({"kind": "wired", "usb_vendor_id": "18d1", "usb_product_id": "4ee1",
+                                  "usb_serial": "TEST0001", "aoa_manufacturer": "Android",
+                                  "aoa_model": "Android Auto", "aoa_serial": "TEST0001", "port_context": "1-1"})
+        grantor = Child(self, [BIN / "aa-test-grantor"], self.env)
+        grantor.wait("ok registered")
+        self.assertIn("ok resume", grantor.send("resume"))
+
+        def listeners(opened):
+            deadline = time.monotonic() + 3
+            for path in (self.video, self.input):
+                while not (path.is_socket() if opened else not path.exists()):
+                    if time.monotonic() >= deadline:
+                        self.fail(f"{path}: expected listener open={opened}")
+                    time.sleep(0.02)
+
+        listeners(False)
+        # Fail the second bind. The first listener must go away and a fresh start must work.
+        self.input.touch()
+        self.assertIn("ok start", grantor.send("start wired 1"))
+        receiver.wait("projection sockets")
+        self.assertFalse(self.video.exists())
+        self.input.unlink()
+        for stop in ("start wired 0", "release-all 1000 sleep"):
+            self.assertIn("ok start", grantor.send("start wired 1"))
+            listeners(True)
+            self.assertIn("ok", grantor.send(stop))
+            listeners(False)
+
     def test_the_real_supervisor_runs_managed_with_the_test_grantor(self):
         receiver = self.receiver()
         grantor = Child(self, [BIN / "aa-test-grantor"], self.env)
@@ -290,7 +319,7 @@ class ManagedRun(unittest.TestCase):
         self.assertIn("ipc_stale_incarnation", grantor.send("resume 1"))  # still speaks to the old receiver
         self.assertIn("barrier=1 ", grantor.send("resources"))
 
-    def test_the_display_makes_no_call_reserved_for_the_consumer(self):
+    def display_without_a_phone(self):
         # The approved phone never comes, so the screen waits for video for as long as it likes.
         self.receiver({"kind": "wired", "usb_vendor_id": "18d1", "usb_product_id": "4ee1", "usb_serial": "TEST0001",
                        "aoa_manufacturer": "Android", "aoa_model": "Android Auto", "aoa_serial": "TEST0001",
@@ -307,6 +336,20 @@ class ManagedRun(unittest.TestCase):
                                f"--test-input-token-fd={theirs.fileno()}", "--test-only-autostart",
                                "--test-only-control-stdin", "--video-path=software", "--video-socket", self.video,
                                "--input-socket", self.input], self.env, pass_fds=(theirs.fileno(),))
+        return grantor, display
+
+    def test_a_screen_connection_ends_with_its_session(self):
+        grantor, _ = self.display_without_a_phone()
+        # The display attaches again by itself, to listeners that belong to the new session.
+        grantor.ask("resources", "screen.attachment=1 ")
+        for attachment in (2, 3):
+            self.assertIn("ok start", grantor.send("start wired 1"))
+            grantor.ask("resources", f"screen.attachment={attachment} ")
+        self.assertIn("ok start", grantor.send("start wired 0"))
+        grantor.ask("resources", "screen.attachment=0 ")
+
+    def test_the_display_makes_no_call_reserved_for_the_consumer(self):
+        grantor, display = self.display_without_a_phone()
         display.ask("status", '"state":"projecting"')
         time.sleep(4)  # longer than the wait before the display would ask for a keyframe
         self.assertIn('"state":"projecting"', display.send("status"))

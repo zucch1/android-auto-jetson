@@ -237,7 +237,6 @@ core::Result<void> check_projection_credentials() {
 struct ProjectionSockets final {
     ipc::VideoServer video;
     ipc::InputServer input;
-    ManagedVideoBroker video_broker{};
     // The generation last queued for the wired worker. A receive failure
     // exits the worker, and its replacement gets the current generation.
     std::uint64_t wired_video_generation{0};
@@ -258,6 +257,9 @@ int run_managed(const Options& options, trust::ApprovedPhoneStore& store, helper
                 Runtime::Clock::time_point deadline, DiagnosticOutput& diagnostic_output,
                 const ipc::ResourceModePolicy& mode_policy, tools::RunTotals& totals) {
     WirelessAudioLifecycle wireless_audio;
+    // Attachment numbers and pending screen retirement span selections,
+    // even though each managed selection gets fresh listeners.
+    ManagedVideoBroker video_broker;
     std::optional<ProjectionSockets> sockets;
     ipc::ControlBusService* bus_ptr = nullptr;
     ipc::VideoSettings video_settings{options.store_dir / "video-settings",
@@ -267,6 +269,19 @@ int run_managed(const Options& options, trust::ApprovedPhoneStore& store, helper
     }
     ipc::ProjectionPolicy policy{};
     policy.video = &video_settings;
+    // Before the first poll, so no consumer is ever accepted unserialized.
+    video_broker.set_serialized(mode_policy.mode == ipc::ResourceMode::managed);
+    video_broker.set_error_reporter([&bus_ptr](const char* what, ErrorCode code) {
+        report(what, code);
+        log_line_nonblocking(
+            "{\"event\":\"video_consumer_setup_failed\",\"operation\":\"" +
+            std::string{what} + "\",\"error\":\"" + std::string{to_string(code)} + "\"}");
+        if (bus_ptr != nullptr) {
+            bus_ptr->service().emit_diagnostic(
+                ipc::DiagnosticSeverity::error, "video_consumer_setup_failed",
+                bus_ptr->service().registered_consumer().value);
+        }
+    });
     policy.check_ready = [&]() -> core::Result<void> {
         if (auto credentials = check_projection_credentials(); !credentials) return credentials.error();
         // A quick pairing_only -> projection_ready toggle can arrive before the
@@ -278,25 +293,12 @@ int run_managed(const Options& options, trust::ApprovedPhoneStore& store, helper
             return Error{ErrorCode::session_illegal_transition};
         }
         sockets.emplace(std::move(opened.value()));
-        // Before the first poll, so no consumer is ever accepted unserialized.
-        sockets->video_broker.set_serialized(mode_policy.mode == ipc::ResourceMode::managed);
-        sockets->video_broker.set_error_reporter([&bus_ptr](const char* what, ErrorCode code) {
-            report(what, code);
-            log_line_nonblocking(
-                "{\"event\":\"video_consumer_setup_failed\",\"operation\":\"" +
-                std::string{what} + "\",\"error\":\"" + std::string{to_string(code)} + "\"}");
-            if (bus_ptr != nullptr) {
-                bus_ptr->service().emit_diagnostic(
-                    ipc::DiagnosticSeverity::error, "video_consumer_setup_failed",
-                    bus_ptr->service().registered_consumer().value);
-            }
-        });
         return {};
     };
     policy.before_start_projection = [&]() -> core::Result<void> {
         if (!sockets) return {};
-        auto released = sockets->video_broker.release_connection(&sockets->video);
-        sockets->wired_video_generation = sockets->video_broker.generation();
+        auto released = video_broker.release_connection(&sockets->video);
+        sockets->wired_video_generation = video_broker.generation();
         if (!released) {
             report("video listener drain", released.error().code());
             return released.error();
@@ -452,10 +454,6 @@ int run_managed(const Options& options, trust::ApprovedPhoneStore& store, helper
 
     std::error_code path_error;
 #ifdef AA_MANAGED_QA
-    // Row 10 decides what opens the media listeners in managed mode:
-    // SetProjectionMode refuses it there, and nothing else does yet (#269).
-    if (!policy.check_ready()) return 3;
-    policy.ready = true;
     policy.wireless = qa::radio;
     // A fresh process has no earlier screen or audio work to retire (row 8 and
     // row 10 own the real reports). A USB run also has no radio backend; a
@@ -493,7 +491,7 @@ int run_managed(const Options& options, trust::ApprovedPhoneStore& store, helper
         if (!sockets) return;
         auto& service = bus.value().service();
         if (service.resource_grants()) {
-            sync_managed_video_broker(sockets->video_broker, service, wired.running());
+            sync_managed_video_broker(video_broker, service, wired.running());
             if (!wired.running()) {
                 if (service.screen_retiring_attachment() != 0 && !wired.exiting()) {
                     service.report_screen_receiver_retired();
@@ -501,13 +499,13 @@ int run_managed(const Options& options, trust::ApprovedPhoneStore& store, helper
                 return;
             }
             if (!wired.sync_navigation_focus(service.phone_navigation_focus())) return;
-            const bool open = service.screen_gate_open() && sockets->video_broker.has_connection();
+            const bool open = service.screen_gate_open() && video_broker.has_connection();
             if (open) {
-                const auto gen = sockets->video_broker.generation();
+                const auto gen = video_broker.generation();
                 if (gen != sockets->wired_video_generation) {
-                    if (!wired.send_video_client(sockets->video_broker.client_fd(),
-                                                 sockets->video_broker.state_fd(),
-                                                 sockets->video_broker.limits())) {
+                    if (!wired.send_video_client(video_broker.client_fd(),
+                                                 video_broker.state_fd(),
+                                                 video_broker.limits())) {
                         return;
                     }
                     sockets->wired_video_generation = gen;
@@ -524,12 +522,12 @@ int run_managed(const Options& options, trust::ApprovedPhoneStore& store, helper
         if (!wired.running()) return;
         if (!wired.sync_navigation_focus(service.phone_navigation_focus())) return;
         if (!wired.sync_screen(service.screen_generation())) return;
-        const auto gen = sockets->video_broker.generation();
+        const auto gen = video_broker.generation();
         if (gen == sockets->wired_video_generation) return;
-        if (sockets->video_broker.has_connection()) {
-            if (wired.send_video_client(sockets->video_broker.client_fd(),
-                                        sockets->video_broker.state_fd(),
-                                        sockets->video_broker.limits())) {
+        if (video_broker.has_connection()) {
+            if (wired.send_video_client(video_broker.client_fd(),
+                                        video_broker.state_fd(),
+                                        video_broker.limits())) {
                 sockets->wired_video_generation = gen;
             }
         } else if (wired.clear_video_client()) {
@@ -605,18 +603,22 @@ int run_managed(const Options& options, trust::ApprovedPhoneStore& store, helper
             if (!sockets) return 3;
             return run_wireless_projection(options, receiver, helper, bus.value(), named,
                                            deadline, sockets->video, sockets->input, totals, keep,
-                                           &sockets->video_broker, &wireless_audio,
+                                           &video_broker, &wireless_audio,
                                            bus.value().service().resource_grants() ? &wifi : nullptr,
                                            bus.value().service().resource_grants() ? &bluetooth : nullptr);
         },
         [live_receiver] { return !live_receiver->session() && !live_receiver->bootstrapping(); },
-        [&] { sockets.reset(); },
+        [&] {
+            (void)video_broker.release_connection();
+            if (managed_mode) sync_managed_video_broker(video_broker, bus.value().service(), false);
+            sockets.reset();
+        },
         [] { return running.load(); },
         [](const char* what, ErrorCode code) { report(what, code); },
         Supervisor::Clock::now,
         [&] {
             if (!sockets) return;
-            (void)sockets->video_broker.poll(sockets->video);
+            (void)video_broker.poll(sockets->video);
             sync_wired_video();
             if (!wired.running()) return;
             sync_wired_location();
@@ -640,11 +642,11 @@ int run_managed(const Options& options, trust::ApprovedPhoneStore& store, helper
         },
         [&] {
             if (!sockets) return;
-            if (auto released = sockets->video_broker.release_connection(&sockets->video);
+            if (auto released = video_broker.release_connection(&sockets->video);
                 !released) {
                 report("video listener drain", released.error().code());
             }
-            sockets->wired_video_generation = sockets->video_broker.generation();
+            sockets->wired_video_generation = video_broker.generation();
         },
         [&] { wireless_audio.reap(); },
         [&] {
@@ -712,7 +714,7 @@ int run_managed(const Options& options, trust::ApprovedPhoneStore& store, helper
         const auto remaining = std::chrono::ceil<std::chrono::milliseconds>(
             deadline - Runtime::Clock::now()).count();
         const std::int64_t slice_cap =
-            (sockets && sockets->video_broker.has_pending_handshake(sockets->video)) ? 5 : 50;
+            (sockets && video_broker.has_pending_handshake(sockets->video)) ? 5 : 50;
         const core::Milliseconds wait{std::clamp<std::int64_t>(remaining, 0, slice_cap)};
         if (const auto exit = supervisor.step(wait)) {
             supervisor.stop_approval();

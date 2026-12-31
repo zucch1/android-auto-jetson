@@ -526,6 +526,7 @@ TEST(ManagedSupervisor, SleepFencesWirelessWaitAndLiveLinkUntilProof) {
         };
         h.step(3);
         EXPECT_EQ(h.wireless_runs, 1U);
+        EXPECT_EQ(h.releases, 1U);
         const auto fence = grants.pending_retire_fence(ipc::ResourceKind::wifi);
         ASSERT_TRUE(fence);
         ASSERT_TRUE(grants.report_proof(*fence, false, "quarantine", now));
@@ -557,6 +558,7 @@ TEST(ManagedSupervisor, RevokeForgetAndReleaseFenceWaitsAndPreventRetries) {
     h.step(3);
     EXPECT_EQ(h.wireless_runs, 1U);
     EXPECT_EQ(h.worker_starts, 0U);
+    EXPECT_EQ(h.releases, 1U);
     EXPECT_FALSE(h.service.selected_session());
     ASSERT_TRUE(h.service.start_session(h.owner, 42, "wired", {7}));
     const auto old = h.service.selected_session();
@@ -636,6 +638,7 @@ TEST(ManagedSupervisor, ManagedWiredStartsClosedWithoutConsumerAndSyncsExplicitP
     // Revoking screen removes use at once and pauses the worker without stopping it.
     ASSERT_TRUE(h.service.revoke_resource(h.owner, 42, "screen", screen_grant.value(), 500, "user"));
     h.step();
+    EXPECT_EQ(h.releases, 0U);
     EXPECT_TRUE(h.worker_running);
     EXPECT_FALSE(h.service.screen_gate_open());
     EXPECT_EQ(synced_screen_generations.back() % 2, 1U);
@@ -1132,6 +1135,90 @@ unsigned stopped_events(const Harness& h) {
     }));
 }
 
+TEST(ManagedListeners, WiredWaitOwnsListenersUntilClearedAndNextStartOpensFresh) {
+    Harness h{fast_policy(), true, kManaged};
+    prepare_managed(h);
+    unsigned opens = 0;
+    h.policy.check_ready = [&] { ++opens; return aa::core::Result<void>{}; };
+    h.step();
+    EXPECT_EQ(opens, 0U);
+    ASSERT_TRUE(h.service.start_session(h.owner, 42, "wired", {7}));
+    h.step(2);
+    EXPECT_EQ(opens, 1U);
+    EXPECT_EQ(h.worker_starts, 0U);
+    ASSERT_TRUE(h.service.start_session(h.owner, 42, "wired", {}));
+    h.step(2);
+    EXPECT_EQ(h.releases, 1U);
+
+    h.attach();
+    h.on_worker_start = [&] { EXPECT_EQ(opens, 2U); };
+    ASSERT_TRUE(h.service.start_session(h.owner, 42, "wired", {7}));
+    h.step();
+    ASSERT_TRUE(h.worker_running);
+    h.worker_running = false;
+    h.step(2);
+    EXPECT_EQ(h.releases, 2U);
+    EXPECT_FALSE(h.service.selected_session());
+}
+
+TEST(ManagedListeners, ReleaseAllDuringOpenCancelsDispatchAndClosesListeners) {
+    Harness h{fast_policy(), true, kManaged};
+    prepare_managed(h);
+    h.attach();
+    h.policy.check_ready = [&] {
+        EXPECT_TRUE(h.service.release_all(h.owner, 42, 1000, "sleep"));
+        return aa::core::Result<void>{};
+    };
+    ASSERT_TRUE(h.service.start_session(h.owner, 42, "wired", {7}));
+    h.step(2);
+    EXPECT_EQ(h.worker_starts, 0U);
+    EXPECT_EQ(h.releases, 1U);
+    EXPECT_FALSE(h.service.selected_session());
+}
+
+TEST(ManagedListeners, FailedOpenEndsOnlyThisRequestAndFailedSpawnReleasesMedia) {
+    Harness h{fast_policy(), true, kManaged};
+    prepare_managed(h);
+    h.attach();
+    const auto stopped = stopped_events(h);
+    h.policy.check_ready = []() -> aa::core::Result<void> {
+        return aa::Error{ErrorCode::session_illegal_transition};
+    };
+    ASSERT_TRUE(h.service.start_session(h.owner, 42, "wired", {7}));
+    h.step(2);
+    EXPECT_FALSE(h.service.selected_session());
+    EXPECT_EQ(h.worker_starts, 0U);
+    EXPECT_EQ(stopped_events(h), stopped + 1);
+    h.policy.check_ready = [] { return aa::core::Result<void>{}; };
+    h.spawn_fails = true;
+    ASSERT_TRUE(h.service.start_session(h.owner, 42, "wired", {7}));
+    h.step();
+    EXPECT_EQ(h.releases, 1U);
+    EXPECT_EQ(stopped_events(h), stopped + 2);
+}
+
+TEST(ManagedListeners, WirelessKeepsBorrowedSocketsUntilRunReturnsThenReopensForReplacement) {
+    Harness h{fast_policy(), true, kManaged};
+    prepare_managed(h);
+    unsigned opens = 0;
+    h.policy.check_ready = [&] { ++opens; return aa::core::Result<void>{}; };
+    h.wireless = [&](const wr::WirelessKeep&) {
+        EXPECT_EQ(opens, h.wireless_runs);
+        if (opens == 1) {
+            EXPECT_TRUE(h.service.start_session(h.owner, 42, "wireless", {9}));
+            EXPECT_EQ(h.releases, 0U);
+        }
+        return 1;
+    };
+    ASSERT_TRUE(h.service.start_session(h.owner, 42, "wireless", {8}));
+    h.step();
+    EXPECT_EQ(h.releases, 1U);
+    h.step();
+    EXPECT_EQ(h.wireless_runs, 2U);
+    EXPECT_EQ(h.releases, 2U);
+    EXPECT_FALSE(h.service.selected_session());
+}
+
 TEST(ManagedRestart, WiredKeepsTheSelectionAndRetiresTheScreen) {
     Harness h{fast_policy(), true, kManaged};
     prepare_managed(h);
@@ -1167,6 +1254,7 @@ TEST(ManagedRestart, WiredKeepsTheSelectionAndRetiresTheScreen) {
     h.step(5);
     EXPECT_EQ(h.worker_starts, 2U);  // one request, one restart
     EXPECT_EQ(h.worker_stops, 1U);
+    EXPECT_EQ(h.releases, 0U);
     EXPECT_EQ(stopped_events(h), stopped);
 }
 
