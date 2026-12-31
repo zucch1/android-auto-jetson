@@ -1533,7 +1533,9 @@ mask droughts, so these runs cannot qualify buffering or audio latency.
 Infotainment owns consumer buffering policy and must validate it with
 the real mixer. Standalone buffering is unchanged.
 Real audiod, physical latency, lighting and paint alignment, output loss
-and the choice of transport still require qualification.
+and the choice of transport still require qualification. A loopback
+bench on this prototype chooses the transport
+([resource handoff §4.3](resource-handoff.md#43-audio)).
 
 ---
 

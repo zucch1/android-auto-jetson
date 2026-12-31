@@ -352,7 +352,7 @@ user prompt. The transaction:
 ### 4.3 Audio
 
 This document fixes ownership, the grant and the requirements. The audio protocol gets its own document under #235
-after the bench test below. Shared memory, track metadata and the microphone stay out.
+after the bench tests below. Shared memory, track metadata and the microphone stay out.
 
 **Ownership.** Infotainment owns mixing, ducking, focus decisions, routing, volume, output and clock. In managed mode
 AA does not mix, duck, resample or rate-correct. Its `pulsesink` path, the sink-side hold, retime and rate correction
@@ -401,16 +401,25 @@ registration, with one presentation clock. A cumulative position snapshot with e
 over a reply per record, if it meets the timing requirements. Native PipeWire streams from AA are the alternative.
 Today's `pulsesink` fails the per-stream and timing requirements and stays standalone only.
 
-**Bench test (before the audio document).**
+**Order of the bench tests** (owner decision, 2026-12-31):
+1. **Choose the transport on a loopback bench**, on one machine and without external hardware. It captures the
+   monitor of the sink. `tests/audio_bench/bench.py` runs it and judges the limits below that a loopback can judge.
+2. **Capture the line output externally, once, on the chosen transport.** This stays required. It comes before the
+   contract is frozen and before production.
+
+A sink's monitor shows what the mixer handed to the sink. It cannot show what the HDMI device or the screen adds
+after that: their delay, their own clock, or sound they lose. Only the external run judges that part.
+
 - **Same conditions for both options:** native playback, mixer and lighting inputs, sink, source blocks, buffering
   matrix and stall points.
 - **What the PipeWire option must show first:** distinguishable PCM, timestamps, discontinuities and bounded pressure
-  reach infotainment before its mixer.
+  reach infotainment before its mixer. [Shown for one configuration](#pipewire-gate).
 - **Measurement method:**
-  - correlated audio markers, with the line output captured externally;
-  - video paint and lighting timing synchronized to that capture;
+  - correlated audio markers, captured at the sink's monitor on the loopback bench, and at the line output in the
+    external run;
+  - video paint and lighting timing synchronized to the external capture;
   - steady drift and CPU;
-  - at least 2.5 h, past the 1.5-2.3 h degradation window of #80.
+  - at least 2.5 h, past the 1.5-2.3 h degradation window of #80, in both tests.
 - **Conditions covered:** a route change, producer and consumer stall, disconnect, guidance without media, and
   recovery beyond 700 ms.
 - **Pass criteria, fixed before the run** [P]:
@@ -422,6 +431,39 @@ Today's `pulsesink` fails the per-stream and timing requirements and stays stand
 - **Allowed results:** the socket option passes, the PipeWire option passes, or **neither passes**. If neither
   passes, the audio document records what failed and the owner decides.
 - Raw captures stay out of evidence exports (`tools/qualification/check_privacy.py`).
+
+| Limit | Loopback bench | External run |
+|---|---|---|
+| Schedule error p99 and worst | against the sink's monitor | against the line output |
+| `unknown` after a stall or route change | yes | yes |
+| Exact accounting, checked sample by sample | yes | markers |
+| Audio latency | from delivery in AA to the sink | to the line output |
+| Steady drift | without a device clock | with the device clock |
+| CPU | the bench's AA side only | the real receiver |
+| A/V, paint and lighting | no | yes |
+
+#### PipeWire gate
+
+Checked with small experiments on PipeWire 1.0.5 and WirePlumber 0.4.17 (x86-64 host, private session), sending 300
+records through one 16 kHz role stream. The bench then runs all three roles with the working configuration:
+
+| Set-up | Result |
+|---|---|
+| Ordinary audio stream | **Fails.** The link carries 32-bit float at the graph rate, so guidance is resampled, and no metadata is negotiated: no timestamp, no discontinuity. |
+| Stream in `passthrough` port mode (`adapter.auto-port-config`) | Samples bit-exact at each role's own rate. Timestamp, sequence number, discontinuity flag and a private 96-byte record header arrive with every buffer. |
+| The same, consumer stopped for 1 s | **Loses about 100 records without an error**, as the next cycle overwrites the last. |
+| The same, but AA starts a cycle only after `trigger_done` for the one before | No loss, and AA is held after one record. |
+| The same, buffers taken in the consumer's main thread while that is blocked | **Loses about 100 records.** The consumer must copy them in PipeWire's data thread. |
+
+So the gate is met by one configuration only, and it depends on three rules that PipeWire does not enforce. PipeWire
+also has no path back for schedules, positions and credits, so this option still needs the socket for those, and any
+client of the same user can open or link to its streams, while the socket belongs to one registration.
+
+#### Still open for the audio document
+
+The prototype returns a credit once the delivery has been heard. With the wired default of one credit, the next
+delivery then arrives only after the last one has ended, so playback cannot keep up on either transport. Wired needs
+more credits or an earlier return.
 
 ### 4.4 Screen, video and GPU
 
@@ -518,7 +560,7 @@ receiver methods takes the next receiver minor when it lands. Rows marked "helpe
 | 5 | Screen gate on both transports; start without a video consumer; two consumers | receiver | Hide and show, and kill the UI 10 times: same AAP session, no transport or audio reset, no decode or input while hidden, fresh frames on return. A disconnected but live UI, and a crash with GPU work pending: the new attachment waits for the confirmation |
 | 6 | `wifi` grant, `release_ap`, proof, `GetBaselineV1` | receiver, helper | Revoke at 1, 5 and 30 min: time to proof; uplink return; re-grant bootstrap |
 | 7 | Bluetooth managed: no agent or quiet, named observation, adoption, `LookupPhone` | receiver, helper | An infotainment-paired A26 adopted; a second bonded device present; `bluetooth` revoke during a session (profile stays registered and refuses the phone, #535) |
-| 8 | Audio bench, then the audio document, then the audio implementation | receiver, audio ABI | The bench criteria of §4.3 |
+| 8 | Loopback bench to choose the transport, then the external line capture on it, then the audio document, then the audio implementation | receiver, audio ABI | The bench criteria of §4.3 |
 | 9 | `ReleaseAll`, `ResumeGrants`, sleep | receiver | Suspend and resume with a live session; consecutive sleep and abort cycles; a delayed old `ResumeGrants`; a receiver restart under the barrier |
 | 10 | Allow managed in production | — | Full managed run with infotainment |
 

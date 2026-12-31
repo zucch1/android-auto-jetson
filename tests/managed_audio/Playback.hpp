@@ -7,6 +7,8 @@
 #include <cerrno>
 #include <deque>
 #include <algorithm>
+#include <functional>
+#include <span>
 #include <poll.h>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -58,6 +60,10 @@ class Playback final {
         Bytes samples;
     };
     std::optional<Decode> decoding_;
+
+    ssize_t transmit(const Bytes& bytes) {
+        return carrier ? carrier(bytes) : send(fd_, bytes.data(), bytes.size(), MSG_NOSIGNAL);
+    }
 
     void split(unsigned i, Stream stream, std::span<const std::byte> samples) {
         while (!samples.empty()) {
@@ -113,6 +119,10 @@ class Playback final {
     }
 
 public:
+    // Bench only (tests/audio_bench). Another carrier for the same records, with
+    // send(2)'s result and errno, and a tap on the timeline reports.
+    std::function<ssize_t(std::span<const std::byte>)> carrier;
+    std::function<void(const Timeline::Report&)> tap;
     Timeline timeline{[this] { return timing_live(); }};
     bool timed() const { return version_ == 2; }
     explicit Playback(unsigned window) : window_(window) {}
@@ -218,6 +228,7 @@ private:
             for (unsigned i = 0; i < bytes.size(); ++i)
                 v[i / 8] |= Id{bytes[i]} << (8 * (i % 8));
             if (timed() && size == static_cast<ssize_t>(sizeof v)) {
+                if (tap) tap(v);
                 if (!closing_ && !timeline.receive(v))
                     ledger_.fault.emplace("fault", "invalid_timeline");
                 continue;
@@ -241,7 +252,7 @@ public:
         }
         while (!queue_.empty()) {
             const auto& packet = queue_.front();
-            const auto n = send(fd_, packet.bytes.data(), packet.bytes.size(), MSG_NOSIGNAL);
+            const auto n = transmit(packet.bytes);
             if (n < 0 && errno == EINTR) continue;
             if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) return;
             if (n != static_cast<ssize_t>(packet.bytes.size())) {
