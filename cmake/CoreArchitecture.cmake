@@ -63,6 +63,7 @@ set_tests_properties(architecture_boundary_cpp_smoke PROPERTIES TIMEOUT 60)
 set(AA_BOUNDARY_CASES
     project-scan
     neg-qt neg-gstreamer neg-bluez neg-networkmanager neg-aasdk neg-protobuf
+    neg-protobuf-generated neg-protobuf-aap
     neg-openssl neg-whitespace neg-tls-leak neg-src-outside-adapter
     neg-qt-quoted neg-gstreamer-quoted neg-tls-quoted neg-quoted-after-comment
     allow-tls-legacy allow-src-adapter allow-commented-include)

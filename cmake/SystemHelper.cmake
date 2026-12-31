@@ -13,7 +13,7 @@ set_target_properties(aa_aaw_proto PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUI
 target_include_directories(aa_aaw_proto PUBLIC "${CMAKE_CURRENT_BINARY_DIR}")
 target_link_libraries(aa_aaw_proto PUBLIC protobuf::libprotobuf)
 add_library(aa_system_helper STATIC
-    src/helper/bluetooth_bootstrap/Bootstrap.cpp
+    src/helper/bluetooth_bootstrap/aaw_adapter/Bootstrap.cpp
     src/helper/bluetooth_bootstrap/AawFrame.cpp
     src/helper/Identity.cpp src/helper/SystemHelper.cpp src/helper/BusService.cpp
     src/helper/Comparison.cpp src/helper/ComparisonClient.cpp

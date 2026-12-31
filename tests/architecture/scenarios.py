@@ -119,6 +119,14 @@ NEGATIVE_CASES: dict[str, tuple[str, str]] = {
         "protobuf",
         "#include<google/protobuf/message.h>\n",
     ),
+    "neg-protobuf-generated": (
+        "protobuf",
+        '#include "Bootstrap.pb.h"\n',
+    ),
+    "neg-protobuf-aap": (
+        "protobuf",
+        "#include <aap_protobuf/service/Service.hpp>\n",
+    ),
     "neg-openssl": (
         "openssl",
         "#pragma once\n# include <openssl/ssl.h>\n",
@@ -141,8 +149,7 @@ NEGATIVE_CASES: dict[str, tuple[str, str]] = {
     ),
 }
 
-# Path shape per negative case: public headers for families, sources for the
-# protobuf/no-space variant.
+# Exercise both public headers and sources outside private adapters.
 NEGATIVE_PATHS = {
     "neg-qt": "include/aa/protocol/Screen.hpp",
     "neg-gstreamer": "include/aa/audio/Pipeline.hpp",
@@ -150,6 +157,8 @@ NEGATIVE_PATHS = {
     "neg-networkmanager": "include/aa/helper/Network.hpp",
     "neg-aasdk": "include/aa/protocol/Link.hpp",
     "neg-protobuf": "src/session/Codec.cpp",
+    "neg-protobuf-generated": "src/helper/bluetooth_bootstrap/Bootstrap.cpp",
+    "neg-protobuf-aap": "include/aa/protocol/Link.hpp",
     "neg-openssl": "include/aa/transport/Transport.hpp",
     "neg-whitespace": "include/aa/session/Session.hpp",
     "neg-qt-quoted": "include/aa/protocol/Screen.hpp",
@@ -235,6 +244,8 @@ def case_allow_src_adapter(root: Path) -> int:
         "src/protocol/aasdk_adapter/Codec.cpp",
         "#include <aasdk/SomeType.hpp>\n"
         "#include <google/protobuf/message.h>\n"
+        '#include "Bootstrap.pb.h"\n'
+        "#include <aap_protobuf/service/Service.hpp>\n"
         "# include <openssl/ssl.h>\n",
     )
     # When/Then: private adapters may use external implementations.

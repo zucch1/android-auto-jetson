@@ -6075,7 +6075,7 @@
    "covering_findings": [],
    "detail": "enum has no counterpart by explicit mapping, name or structure",
    "entity_citations": [
-    "src/helper/bluetooth_bootstrap/Bootstrap.cpp"
+    "src/helper/bluetooth_bootstrap/aaw_adapter/Bootstrap.cpp"
    ],
    "entity_kind": "enum",
    "entity_used_by_receiver": true,
@@ -6089,7 +6089,7 @@
    "oaa": "",
    "oaa_value": null,
    "receiver_citations": [
-    "src/helper/bluetooth_bootstrap/Bootstrap.cpp"
+    "src/helper/bluetooth_bootstrap/aaw_adapter/Bootstrap.cpp"
    ],
    "severity": "low-medium",
    "source": {
@@ -17459,7 +17459,7 @@
    ],
    "detail": "enum value 10 exists only in OAA",
    "entity_citations": [
-    "src/helper/bluetooth_bootstrap/Bootstrap.cpp",
+    "src/helper/bluetooth_bootstrap/aaw_adapter/Bootstrap.cpp",
     "src/protocol/aasdk_adapter/WifiProjectionAdapter.cpp"
    ],
    "entity_kind": "enum",
@@ -20791,7 +20791,7 @@
    "covering_findings": [],
    "detail": "proto2 vs proto3 (analysis input, not itself a wire difference)",
    "entity_citations": [
-    "src/helper/bluetooth_bootstrap/Bootstrap.cpp"
+    "src/helper/bluetooth_bootstrap/aaw_adapter/Bootstrap.cpp"
    ],
    "entity_kind": "message",
    "entity_used_by_receiver": true,
@@ -20805,7 +20805,7 @@
    "oaa": "oaa.proto.messages.WifiStartRequest",
    "oaa_value": "proto3",
    "receiver_citations": [
-    "src/helper/bluetooth_bootstrap/Bootstrap.cpp"
+    "src/helper/bluetooth_bootstrap/aaw_adapter/Bootstrap.cpp"
    ],
    "severity": "low",
    "source": {
@@ -22690,7 +22690,7 @@
    "covering_findings": [],
    "detail": "required/optional/implicit presence differs (bytes identical when present)",
    "entity_citations": [
-    "src/helper/bluetooth_bootstrap/Bootstrap.cpp"
+    "src/helper/bluetooth_bootstrap/aaw_adapter/Bootstrap.cpp"
    ],
    "entity_kind": "message",
    "entity_used_by_receiver": true,
@@ -22704,7 +22704,7 @@
    "oaa": "oaa.proto.messages.WifiInfoResponse",
    "oaa_value": "optional",
    "receiver_citations": [
-    "src/helper/bluetooth_bootstrap/Bootstrap.cpp"
+    "src/helper/bluetooth_bootstrap/aaw_adapter/Bootstrap.cpp"
    ],
    "severity": "medium",
    "source": {
@@ -24697,7 +24697,7 @@
    "covering_findings": [],
    "detail": "required/optional/implicit presence differs (bytes identical when present)",
    "entity_citations": [
-    "src/helper/bluetooth_bootstrap/Bootstrap.cpp"
+    "src/helper/bluetooth_bootstrap/aaw_adapter/Bootstrap.cpp"
    ],
    "entity_kind": "message",
    "entity_used_by_receiver": true,
@@ -24711,7 +24711,7 @@
    "oaa": "oaa.proto.messages.WifiInfoResponse",
    "oaa_value": "optional",
    "receiver_citations": [
-    "src/helper/bluetooth_bootstrap/Bootstrap.cpp"
+    "src/helper/bluetooth_bootstrap/aaw_adapter/Bootstrap.cpp"
    ],
    "severity": "medium",
    "source": {
@@ -25480,7 +25480,7 @@
    ],
    "detail": "value 0 is named differently; may be a rename or a semantic conflict - not mechanically decidable",
    "entity_citations": [
-    "src/helper/bluetooth_bootstrap/Bootstrap.cpp",
+    "src/helper/bluetooth_bootstrap/aaw_adapter/Bootstrap.cpp",
     "src/protocol/aasdk_adapter/WifiProjectionAdapter.cpp"
    ],
    "entity_kind": "enum",
@@ -26393,7 +26393,7 @@
    "covering_findings": [],
    "detail": "required/optional/implicit presence differs (bytes identical when present)",
    "entity_citations": [
-    "src/helper/bluetooth_bootstrap/Bootstrap.cpp"
+    "src/helper/bluetooth_bootstrap/aaw_adapter/Bootstrap.cpp"
    ],
    "entity_kind": "message",
    "entity_used_by_receiver": true,
@@ -26407,7 +26407,7 @@
    "oaa": "oaa.proto.messages.WifiInfoResponse",
    "oaa_value": "optional",
    "receiver_citations": [
-    "src/helper/bluetooth_bootstrap/Bootstrap.cpp"
+    "src/helper/bluetooth_bootstrap/aaw_adapter/Bootstrap.cpp"
    ],
    "severity": "medium",
    "source": {
@@ -27390,7 +27390,7 @@
    "covering_findings": [],
    "detail": "required/optional/implicit presence differs (bytes identical when present)",
    "entity_citations": [
-    "src/helper/bluetooth_bootstrap/Bootstrap.cpp"
+    "src/helper/bluetooth_bootstrap/aaw_adapter/Bootstrap.cpp"
    ],
    "entity_kind": "message",
    "entity_used_by_receiver": true,
@@ -27404,7 +27404,7 @@
    "oaa": "oaa.proto.messages.WifiStartRequest",
    "oaa_value": "optional",
    "receiver_citations": [
-    "src/helper/bluetooth_bootstrap/Bootstrap.cpp"
+    "src/helper/bluetooth_bootstrap/aaw_adapter/Bootstrap.cpp"
    ],
    "severity": "medium",
    "source": {
@@ -29063,7 +29063,7 @@
    "covering_findings": [],
    "detail": "uint32 vs int32 share wire type varint",
    "entity_citations": [
-    "src/helper/bluetooth_bootstrap/Bootstrap.cpp"
+    "src/helper/bluetooth_bootstrap/aaw_adapter/Bootstrap.cpp"
    ],
    "entity_kind": "message",
    "entity_used_by_receiver": true,
@@ -29077,7 +29077,7 @@
    "oaa": "oaa.proto.messages.WifiStartResponse",
    "oaa_value": "int32",
    "receiver_citations": [
-    "src/helper/bluetooth_bootstrap/Bootstrap.cpp"
+    "src/helper/bluetooth_bootstrap/aaw_adapter/Bootstrap.cpp"
    ],
    "severity": "medium",
    "source": {
@@ -37726,7 +37726,7 @@
    "covering_findings": [],
    "detail": "field name differs and is not a normalised rename: same number and wire type, meaning not mechanically comparable (rename or semantic change)",
    "entity_citations": [
-    "src/helper/bluetooth_bootstrap/Bootstrap.cpp"
+    "src/helper/bluetooth_bootstrap/aaw_adapter/Bootstrap.cpp"
    ],
    "entity_kind": "message",
    "entity_used_by_receiver": true,
@@ -37740,7 +37740,7 @@
    "oaa": "oaa.proto.messages.WifiInfoResponse",
    "oaa_value": "passphrase",
    "receiver_citations": [
-    "src/helper/bluetooth_bootstrap/Bootstrap.cpp"
+    "src/helper/bluetooth_bootstrap/aaw_adapter/Bootstrap.cpp"
    ],
    "severity": "low-medium",
    "source": {
@@ -38583,7 +38583,7 @@
    "covering_findings": [],
    "detail": "required/optional/implicit presence differs (bytes identical when present)",
    "entity_citations": [
-    "src/helper/bluetooth_bootstrap/Bootstrap.cpp"
+    "src/helper/bluetooth_bootstrap/aaw_adapter/Bootstrap.cpp"
    ],
    "entity_kind": "message",
    "entity_used_by_receiver": true,
@@ -38597,7 +38597,7 @@
    "oaa": "oaa.proto.messages.WifiInfoResponse",
    "oaa_value": "optional",
    "receiver_citations": [
-    "src/helper/bluetooth_bootstrap/Bootstrap.cpp"
+    "src/helper/bluetooth_bootstrap/aaw_adapter/Bootstrap.cpp"
    ],
    "severity": "medium",
    "source": {
@@ -39035,7 +39035,7 @@
    "covering_findings": [],
    "detail": "enum types are not a matched pair",
    "entity_citations": [
-    "src/helper/bluetooth_bootstrap/Bootstrap.cpp"
+    "src/helper/bluetooth_bootstrap/aaw_adapter/Bootstrap.cpp"
    ],
    "entity_kind": "message",
    "entity_used_by_receiver": true,
@@ -39049,7 +39049,7 @@
    "oaa": "oaa.proto.messages.WifiInfoResponse",
    "oaa_value": "oaa.proto.enums.WifiSecurityMode.Enum",
    "receiver_citations": [
-    "src/helper/bluetooth_bootstrap/Bootstrap.cpp"
+    "src/helper/bluetooth_bootstrap/aaw_adapter/Bootstrap.cpp"
    ],
    "severity": "medium",
    "source": {
@@ -41361,7 +41361,7 @@
    "covering_findings": [],
    "detail": "names equal after case/underscore/prefix normalisation",
    "entity_citations": [
-    "src/helper/bluetooth_bootstrap/Bootstrap.cpp",
+    "src/helper/bluetooth_bootstrap/aaw_adapter/Bootstrap.cpp",
     "src/protocol/aasdk_adapter/WifiProjectionAdapter.cpp"
    ],
    "entity_kind": "enum",
@@ -41378,7 +41378,7 @@
     "SECURITY_WPA2_PERSONAL"
    ],
    "receiver_citations": [
-    "src/helper/bluetooth_bootstrap/Bootstrap.cpp",
+    "src/helper/bluetooth_bootstrap/aaw_adapter/Bootstrap.cpp",
     "src/protocol/aasdk_adapter/WifiProjectionAdapter.cpp"
    ],
    "severity": "low",
@@ -48245,7 +48245,7 @@
    "covering_findings": [],
    "detail": "names equal after case/underscore/prefix normalisation",
    "entity_citations": [
-    "src/helper/bluetooth_bootstrap/Bootstrap.cpp",
+    "src/helper/bluetooth_bootstrap/aaw_adapter/Bootstrap.cpp",
     "src/protocol/aasdk_adapter/WifiProjectionAdapter.cpp"
    ],
    "entity_kind": "enum",
@@ -49335,7 +49335,7 @@
    "covering_findings": [],
    "detail": "names equal after case/underscore/prefix normalisation",
    "entity_citations": [
-    "src/helper/bluetooth_bootstrap/Bootstrap.cpp",
+    "src/helper/bluetooth_bootstrap/aaw_adapter/Bootstrap.cpp",
     "src/protocol/aasdk_adapter/WifiProjectionAdapter.cpp"
    ],
    "entity_kind": "enum",
@@ -50988,7 +50988,7 @@
    "covering_findings": [],
    "detail": "names equal after case/underscore/prefix normalisation",
    "entity_citations": [
-    "src/helper/bluetooth_bootstrap/Bootstrap.cpp",
+    "src/helper/bluetooth_bootstrap/aaw_adapter/Bootstrap.cpp",
     "src/protocol/aasdk_adapter/WifiProjectionAdapter.cpp"
    ],
    "entity_kind": "enum",
@@ -51853,7 +51853,7 @@
    "covering_findings": [],
    "detail": "enum types are not a matched pair",
    "entity_citations": [
-    "src/helper/bluetooth_bootstrap/Bootstrap.cpp"
+    "src/helper/bluetooth_bootstrap/aaw_adapter/Bootstrap.cpp"
    ],
    "entity_kind": "message",
    "entity_used_by_receiver": true,
@@ -51867,7 +51867,7 @@
    "oaa": "oaa.proto.messages.WifiInfoResponse",
    "oaa_value": "oaa.proto.enums.WifiAccessPointType.Enum",
    "receiver_citations": [
-    "src/helper/bluetooth_bootstrap/Bootstrap.cpp"
+    "src/helper/bluetooth_bootstrap/aaw_adapter/Bootstrap.cpp"
    ],
    "severity": "medium",
    "source": {
@@ -51979,7 +51979,7 @@
    "covering_findings": [],
    "detail": "field name differs and is not a normalised rename: same number and wire type, meaning not mechanically comparable (rename or semantic change)",
    "entity_citations": [
-    "src/helper/bluetooth_bootstrap/Bootstrap.cpp"
+    "src/helper/bluetooth_bootstrap/aaw_adapter/Bootstrap.cpp"
    ],
    "entity_kind": "message",
    "entity_used_by_receiver": true,
@@ -51993,7 +51993,7 @@
    "oaa": "oaa.proto.messages.WifiInfoResponse",
    "oaa_value": "ap_type",
    "receiver_citations": [
-    "src/helper/bluetooth_bootstrap/Bootstrap.cpp"
+    "src/helper/bluetooth_bootstrap/aaw_adapter/Bootstrap.cpp"
    ],
    "severity": "low-medium",
    "source": {
@@ -52509,7 +52509,7 @@
    "covering_findings": [],
    "detail": "names equal after case/underscore/prefix normalisation",
    "entity_citations": [
-    "src/helper/bluetooth_bootstrap/Bootstrap.cpp",
+    "src/helper/bluetooth_bootstrap/aaw_adapter/Bootstrap.cpp",
     "src/protocol/aasdk_adapter/WifiProjectionAdapter.cpp"
    ],
    "entity_kind": "enum",
@@ -54127,7 +54127,7 @@
    "covering_findings": [],
    "detail": "names equal after case/underscore/prefix normalisation",
    "entity_citations": [
-    "src/helper/bluetooth_bootstrap/Bootstrap.cpp",
+    "src/helper/bluetooth_bootstrap/aaw_adapter/Bootstrap.cpp",
     "src/protocol/aasdk_adapter/WifiProjectionAdapter.cpp"
    ],
    "entity_kind": "enum",
@@ -54664,7 +54664,7 @@
    "covering_findings": [],
    "detail": "aap_protobuf.aaw.Status vs int32 share wire type varint",
    "entity_citations": [
-    "src/helper/bluetooth_bootstrap/Bootstrap.cpp"
+    "src/helper/bluetooth_bootstrap/aaw_adapter/Bootstrap.cpp"
    ],
    "entity_kind": "message",
    "entity_used_by_receiver": true,
@@ -54678,7 +54678,7 @@
    "oaa": "oaa.proto.messages.WifiStartResponse",
    "oaa_value": "int32",
    "receiver_citations": [
-    "src/helper/bluetooth_bootstrap/Bootstrap.cpp"
+    "src/helper/bluetooth_bootstrap/aaw_adapter/Bootstrap.cpp"
    ],
    "severity": "medium",
    "source": {
@@ -54930,7 +54930,7 @@
    "covering_findings": [],
    "detail": "names equal after case/underscore/prefix normalisation",
    "entity_citations": [
-    "src/helper/bluetooth_bootstrap/Bootstrap.cpp",
+    "src/helper/bluetooth_bootstrap/aaw_adapter/Bootstrap.cpp",
     "src/protocol/aasdk_adapter/WifiProjectionAdapter.cpp"
    ],
    "entity_kind": "enum",
@@ -56335,7 +56335,7 @@
    "covering_findings": [],
    "detail": "names equal after case/underscore/prefix normalisation",
    "entity_citations": [
-    "src/helper/bluetooth_bootstrap/Bootstrap.cpp",
+    "src/helper/bluetooth_bootstrap/aaw_adapter/Bootstrap.cpp",
     "src/protocol/aasdk_adapter/WifiProjectionAdapter.cpp"
    ],
    "entity_kind": "enum",
@@ -57410,7 +57410,7 @@
    ],
    "detail": "enum value 11 exists only in OAA",
    "entity_citations": [
-    "src/helper/bluetooth_bootstrap/Bootstrap.cpp",
+    "src/helper/bluetooth_bootstrap/aaw_adapter/Bootstrap.cpp",
     "src/protocol/aasdk_adapter/WifiProjectionAdapter.cpp"
    ],
    "entity_kind": "enum",
@@ -57685,7 +57685,7 @@
    "covering_findings": [],
    "detail": "required/optional/implicit presence differs (bytes identical when present)",
    "entity_citations": [
-    "src/helper/bluetooth_bootstrap/Bootstrap.cpp"
+    "src/helper/bluetooth_bootstrap/aaw_adapter/Bootstrap.cpp"
    ],
    "entity_kind": "message",
    "entity_used_by_receiver": true,
@@ -57699,7 +57699,7 @@
    "oaa": "oaa.proto.messages.WifiStartRequest",
    "oaa_value": "optional",
    "receiver_citations": [
-    "src/helper/bluetooth_bootstrap/Bootstrap.cpp"
+    "src/helper/bluetooth_bootstrap/aaw_adapter/Bootstrap.cpp"
    ],
    "severity": "medium",
    "source": {
@@ -57750,7 +57750,7 @@
    "covering_findings": [],
    "detail": "names equal after case/underscore/prefix normalisation",
    "entity_citations": [
-    "src/helper/bluetooth_bootstrap/Bootstrap.cpp",
+    "src/helper/bluetooth_bootstrap/aaw_adapter/Bootstrap.cpp",
     "src/protocol/aasdk_adapter/WifiProjectionAdapter.cpp"
    ],
    "entity_kind": "enum",
@@ -60572,7 +60572,7 @@
    "covering_findings": [],
    "detail": "required/optional/implicit presence differs (bytes identical when present)",
    "entity_citations": [
-    "src/helper/bluetooth_bootstrap/Bootstrap.cpp"
+    "src/helper/bluetooth_bootstrap/aaw_adapter/Bootstrap.cpp"
    ],
    "entity_kind": "message",
    "entity_used_by_receiver": true,
@@ -60586,7 +60586,7 @@
    "oaa": "oaa.proto.messages.WifiStartResponse",
    "oaa_value": "optional",
    "receiver_citations": [
-    "src/helper/bluetooth_bootstrap/Bootstrap.cpp"
+    "src/helper/bluetooth_bootstrap/aaw_adapter/Bootstrap.cpp"
    ],
    "severity": "medium",
    "source": {
@@ -63857,7 +63857,7 @@
    "covering_findings": [],
    "detail": "field name differs and is not a normalised rename: same number and wire type, meaning not mechanically comparable (rename or semantic change)",
    "entity_citations": [
-    "src/helper/bluetooth_bootstrap/Bootstrap.cpp"
+    "src/helper/bluetooth_bootstrap/aaw_adapter/Bootstrap.cpp"
    ],
    "entity_kind": "message",
    "entity_used_by_receiver": true,
@@ -63871,7 +63871,7 @@
    "oaa": "oaa.proto.messages.WifiInfoResponse",
    "oaa_value": "bssid",
    "receiver_citations": [
-    "src/helper/bluetooth_bootstrap/Bootstrap.cpp"
+    "src/helper/bluetooth_bootstrap/aaw_adapter/Bootstrap.cpp"
    ],
    "severity": "low-medium",
    "source": {
@@ -161557,7 +161557,7 @@
     "oaa_entities": 15,
     "oaa_retracted_diffs": 3,
     "receiver_files": [
-     "src/helper/bluetooth_bootstrap/Bootstrap.cpp",
+     "src/helper/bluetooth_bootstrap/aaw_adapter/Bootstrap.cpp",
      "src/protocol/aasdk_adapter/MediaConfiguration.cpp",
      "src/protocol/aasdk_adapter/WifiProjectionAdapter.cpp"
     ],
@@ -161601,7 +161601,7 @@
     "oaa_entities": 23,
     "oaa_retracted_diffs": 1,
     "receiver_files": [
-     "src/helper/bluetooth_bootstrap/Bootstrap.cpp"
+     "src/helper/bluetooth_bootstrap/aaw_adapter/Bootstrap.cpp"
     ],
     "total": 41,
     "used_by_receiver": 16,
