@@ -327,7 +327,7 @@ def percentile(values, share):
 def score(bench, located):
     schedule = Schedule(bench.root)
     errors, times, heard, submitted, packets = array("d"), array("d"), {}, {}, 0
-    latency, hold, missing, unscheduled, spans = 0, {}, {}, 0, {}
+    latency, late, hold, missing, unscheduled, spans = 0, 0, {}, {}, 0, {}
     for name, role, frames, found, content, phone, arrival, at in rows(bench.root / "slices.csv"):
         role, frames, found, content, phone, arrival, at = map(int, (role, frames, found, content, phone, arrival, at))
         submitted[name] = submitted.get(name, 0) + frames
@@ -339,6 +339,7 @@ def score(bench, located):
         hold[name] = max(hold.get(name, 0), at - phone)
         if name.startswith("steady"):
             latency = max(latency, at - arrival)
+            late = max(late, arrival - phone)
             error = schedule.error(content, at)
             if error is None:
                 unscheduled += 1
@@ -417,6 +418,8 @@ def score(bench, located):
         "limits": limits,
         # Section 4.3: past the 700 ms cap is a measured failure until the owner approves otherwise (#247).
         "beyond_cap": {"verdict": "counted_failure" if beyond else "not_reached", "hold_ms": beyond},
+        # The recording alone gives up to about 0.2 s. More means that this machine stalled the source.
+        "worst_steady_arrival_ms": round(late / MS, 1),
         "holds": schedule.holds,
         # The daemon's own cycles stopped. That is the machine or PipeWire, not the transport.
         "graph_standstills_ms": [e["ms"] for e in bench.events if e["event"] == "standstill"],

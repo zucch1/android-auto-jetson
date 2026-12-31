@@ -98,7 +98,7 @@ double likeness(const Capture& c, const std::vector<int>& slice, const std::vect
     if (pieces.empty() || pieces.back().to < slice.size()) return 0;
     long sum = 0;
     for (const auto& p : pieces)
-        for (auto i = p.from; i < p.to; ++i) sum += slice[i] * c.pcm[p.at + i - p.from];
+        for (auto i = p.from; i < p.to; ++i) sum += long{slice[i]} * c.pcm[p.at + i - p.from];
     return static_cast<double>(sum) / slice[0] / slice[0] / static_cast<double>(slice.size());
 }
 } // namespace

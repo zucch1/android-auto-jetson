@@ -19,6 +19,25 @@ struct Carrier {
     bool idle{true}, streaming{};
 };
 
+// A log kept in memory until the end. Writing it to a busy disk stalled this
+// process for half a second, which then looked like a late phone.
+class Log {
+    char* text_{};
+    std::size_t size_{};
+    std::FILE* file_{};
+
+public:
+    std::FILE* open() { return file_ = open_memstream(&text_, &size_); }
+    bool save(const std::string& path) {
+        const bool kept = !std::fclose(file_);
+        std::ofstream out(path, std::ios::binary);
+        out.write(text_, static_cast<std::streamsize>(size_));
+        out.close();
+        std::free(text_);
+        return kept && out.good();
+    }
+};
+
 class Source {
     Loop loop_;
     const std::string dir_;
@@ -33,6 +52,7 @@ class Source {
     Id knot_{};  // phone microsecond of content time 1 in this grant
     bool known_{}, granted_{};
     unsigned tick_{};
+    std::array<Log, 3> logs_{};
     std::FILE *packets_, *schedules_, *states_;
     std::vector<std::array<Id, 6>> last_{};  // schedules already logged
 
@@ -268,9 +288,7 @@ class Source {
 public:
     Source(const std::string& dir, bool pipewire, const std::string& trace, unsigned window, unsigned block)
         : dir_(dir), pipewire_(pipewire), window_(window), block_(block), playback_(window),
-          packets_(std::fopen((dir + "/packets.csv").c_str(), "w")),
-          schedules_(std::fopen((dir + "/schedules.csv").c_str(), "w")),
-          states_(std::fopen((dir + "/states.csv").c_str(), "w")) {
+          packets_(logs_[0].open()), schedules_(logs_[1].open()), states_(logs_[2].open()) {
         load(trace);
         playback_.tap = [this](const managed::Timeline::Report& r) {
             advance();  // the report may be newer than this tick
@@ -301,8 +319,9 @@ public:
         std::fflush(stdout);
         loop_.run();
         std::fflush(stdout);
-        for (auto* file : {packets_, schedules_, states_}) std::fclose(file);
-        return 0;
+        const bool saved = logs_[0].save(dir_ + "/packets.csv") && logs_[1].save(dir_ + "/schedules.csv") &&
+                           logs_[2].save(dir_ + "/states.csv");
+        return saved ? 0 : 1;
     }
 };
 } // namespace
