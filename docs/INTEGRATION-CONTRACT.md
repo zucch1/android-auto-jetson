@@ -530,9 +530,10 @@ and retains its existing start and takeover behaviour.
    the session. The supervisor (`tools/wireless-receiver/Supervisor.hpp`) opens
    both listeners before launching the transport, including while waiting for
    an absent USB phone. The reply can precede the bind, so retry connection
-   while the request is current. If either listener fails to open, the receiver
-   closes any partial listener and emits `StateChanged(stopped)`. A fresh
-   `StartSession` is needed. When the request ends or is replaced, the listeners
+   while the request is current. If either listener fails to open, or the
+   head-unit credential can't be loaded, the receiver closes any partial listener
+   and emits `StateChanged(stopped)`. The cause is only in the receiver's log. A
+   fresh `StartSession` is needed. When the request ends or is replaced, the listeners
    close as the old transport unwinds. Reconnect for the new request. A controlled
    restart keeps the listeners. Revoking only the screen leaves them available.
 
