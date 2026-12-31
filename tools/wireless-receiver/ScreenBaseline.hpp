@@ -3,6 +3,7 @@
 
 #include "ManagedVideo.hpp"
 #include <aa/ipc/ResourceGrants.hpp>
+#include <cerrno>
 #include <cstddef>
 #include <cstring>
 #include <fcntl.h>
@@ -25,6 +26,9 @@ public:
     ~ScreenBaseline() { if (fd_ >= 0) ::close(fd_); }
 
     [[nodiscard]] int descriptor() const { return fd_; }
+    // The errno that keeps the screen unproven, EADDRINUSE while an earlier
+    // media owner lives. 0 once proven.
+    [[nodiscard]] int error() const { return error_; }
 
     // Called before the first supervisor step. Never supplies retirement
     // proof for a grant or for decoder work in another process.
@@ -38,9 +42,13 @@ public:
             grants.screen_active_attachment() || grants.screen_retiring_attachment()) return false;
 
         const int socket = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
-        if (socket < 0) return false;
+        if (socket < 0) {
+            error_ = errno;
+            return false;
+        }
         // Stay clear of the worker's handoff and input descriptors (3, 4).
         const int fd = ::fcntl(socket, F_DUPFD_CLOEXEC, 5);
+        if (fd < 0) error_ = errno;
         ::close(socket);
         if (fd < 0) return false;
         sockaddr_un address{};
@@ -48,17 +56,23 @@ public:
         const auto name = "aa-managed-screen-" + std::to_string(::getuid());
         std::memcpy(address.sun_path + 1, name.data(), name.size());
         const auto size = static_cast<socklen_t>(offsetof(sockaddr_un, sun_path) + 1 + name.size());
-        if (::bind(fd, reinterpret_cast<const sockaddr*>(&address), size) != 0 ||
-            !grants.report_baseline_clean(*fence)) {
+        if (::bind(fd, reinterpret_cast<const sockaddr*>(&address), size) != 0) {
+            error_ = errno;
             ::close(fd);
             return false;
         }
+        if (!grants.report_baseline_clean(*fence)) {
+            ::close(fd);
+            return false;
+        }
+        error_ = 0;
         fd_ = fd;
         return true;
     }
 
 private:
     int fd_{-1};
+    int error_{};
 };
 
 } // namespace aa::wireless_receiver

@@ -718,10 +718,18 @@ int run_managed(const Options& options, trust::ApprovedPhoneStore& store, helper
         const core::Milliseconds wait{std::clamp<std::int64_t>(remaining, 0, slice_cap)};
         // Keep the control bus and both radio proofs live while an orphan
         // still owns media. Do not open listeners or launch another worker.
-        if (auto* grants = bus.value().service().resource_grants();
-            grants && !screen_baseline.poll(*grants, video_broker, sockets.has_value())) {
-            if (!bus.value().cycle(wait)) return 3;
-            continue;
+        if (auto* grants = bus.value().service().resource_grants()) {
+            const int before = screen_baseline.error();
+            const bool proven = screen_baseline.poll(*grants, video_broker, sockets.has_value());
+            if (const int error = screen_baseline.error(); error != before) {
+                log_line_nonblocking(
+                    error ? "{\"event\":\"screen_baseline_blocked\",\"errno\":" + std::to_string(error) + "}"
+                          : std::string{"{\"event\":\"screen_baseline_cleared\"}"});
+            }
+            if (!proven) {
+                if (!bus.value().cycle(wait)) return 3;
+                continue;
+            }
         }
         if (const auto exit = supervisor.step(wait)) {
             supervisor.stop_approval();
