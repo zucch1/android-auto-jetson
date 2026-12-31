@@ -120,9 +120,11 @@ class Playback final {
 
 public:
     // Bench only (tests/audio_bench). Another carrier for the same records, with
-    // send(2)'s result and errno, and a tap on the timeline reports.
+    // send(2)'s result and errno, and a call before each timeline report.
     std::function<ssize_t(std::span<const std::byte>)> carrier;
-    std::function<void(const Timeline::Report&)> tap;
+    std::function<void()> before_report;
+    // The stream instance of a role, and the frames admitted to it so far.
+    std::pair<Id, Id> admitted(unsigned i) const { return {admitted_[i].epoch, admitted_[i].next}; }
     Timeline timeline{[this] { return timing_live(); }};
     bool timed() const { return version_ == 2; }
     explicit Playback(unsigned window) : window_(window) {}
@@ -228,7 +230,7 @@ private:
             for (unsigned i = 0; i < bytes.size(); ++i)
                 v[i / 8] |= Id{bytes[i]} << (8 * (i % 8));
             if (timed() && size == static_cast<ssize_t>(sizeof v)) {
-                if (tap) tap(v);
+                if (before_report) before_report();
                 if (!closing_ && !timeline.receive(v))
                     ledger_.fault.emplace("fault", "invalid_timeline");
                 continue;

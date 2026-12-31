@@ -88,5 +88,6 @@ int main(int argc, char** argv) {
         return bench::consumer(args[1], args[2] == "pipewire", number(3), args[4]);
     if (args[0] == "capture") return bench::capture(args[1]);
     if (args[0] == "locate") return bench::locate(args[1]);
+    if (args[0] == "render") return bench::render(args[1], args.size() == 3 && args[2] == "mute");
     return 2;
 }

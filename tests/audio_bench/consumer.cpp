@@ -15,6 +15,7 @@
 #include <deque>
 #include <map>
 #include <mutex>
+#include <optional>
 #include <utility>
 
 namespace bench {
@@ -24,8 +25,8 @@ constexpr Id validity = 80 * ms, refresh = 30 * ms, margin = 10 * ms;
 // Content positions and output positions count 48 kHz frames.
 struct Chunk {
     Id epoch{}, first{}, start{};
-    std::vector<float> samples;  // left channel, at 48 kHz
-    Id end() const { return start + samples.size(); }
+    std::vector<float> samples;  // left and right, at 48 kHz
+    Id end() const { return start + samples.size() / 2; }
 };
 struct Role {
     std::deque<Chunk> queue;
@@ -42,8 +43,9 @@ struct Inlet {
     class Consumer* owner{};
     pw_stream* stream{};
 };
+// Content and the output position and time it was given. The time lacks the route's delay.
 struct Range {
-    Id first{}, end{}, sent{};
+    Id first{}, end{}, output{}, start{}, stop{}, sent{};
 };
 struct Watermark {
     Id accepted{}, presented{};
@@ -67,11 +69,14 @@ class Consumer {
     std::deque<std::pair<std::vector<std::byte>, std::vector<std::byte>>> inbox_;
     unsigned route_{};
     bool mapped_{}, playing_{}, moved_{}, begins_fresh_{}, lost_{};
-    Id shift_{}, begin_{}, cursor_{}, mapped_at_{}, route_ready_{};
+    Id shift_{}, begin_{}, cursor_{}, route_ready_{};
     struct Done {
         Id at, epoch, presented;
     };
     std::deque<Done> done_;
+    std::deque<Range> played_;  // cycles handed to the output that have not left it yet
+    std::optional<Range> observed_;  // the last one that has
+    bool draining_{};
 
     std::deque<Range> ranges_;
     Id scheduled_{}, generation_{}, received_{};
@@ -97,18 +102,26 @@ class Consumer {
         const Id at = static_cast<Id>(time.now);
         r.delay = time.rate.denom ? static_cast<Id>(std::max<std::int64_t>(0, time.delay)) * time.rate.num * 1'000'000'000 / time.rate.denom : 0;
         const auto expected = r.anchored_at + span(r.position - r.anchor);
-        if (!r.anchored_at || std::max(at, expected) - std::min(at, expected) > ms) {
+        // The judge must notice delay that builds up while the schedule follows it.
+        const bool slip = inject_ == "delay" && playing_ && r.position > begin_ + 4 * rate && !std::exchange(lost_, true);
+        if (slip || !r.anchored_at || std::max(at, expected) - std::min(at, expected) > ms) {
             // First cycle, or the output stood still: everything after moves.
             // The sink may already be past this cycle, so give it silence only.
             r.anchor = r.position;
             r.anchored_at = at;
             if (&r == &route()) {
+                if (!slip) played_.clear();  // nobody knows when those leave now
                 moved_ = true;
                 shift_ += count;
                 begin_ = std::max(begin_, r.position) + count;
             }
         } else if (&r == &route() && mapped_) {
+            const Id before = std::max(begin_, r.position), first = before - shift_;
             mix(out, count);
+            if (playing_ && cursor_ > first) {
+                const auto leaves = [&](Id position) { return r.anchored_at + span(position - r.anchor); };
+                played_.push_back({first, cursor_, before, leaves(before), leaves(before + cursor_ - first), 0});
+            }
         }
         // Withdraw a schedule that no longer holds now, not at the next tick.
         if (moved_ || (announced_ && !mapped_)) pw_loop_signal_event(loop_.get(), wake_);
@@ -153,11 +166,12 @@ class Consumer {
                 mapped_ = false;
                 return;
             }
-            float sum = 0;
-            for (const auto& role : roles_)
-                if (!role.queue.empty() && role.queue.front().start <= at)
-                    sum += role.queue.front().samples[at - role.queue.front().start];
-            out[2 * i] = out[2 * i + 1] = sum;
+            for (const auto& role : roles_) {
+                if (role.queue.empty() || role.queue.front().start > at) continue;
+                const auto* sample = &role.queue.front().samples[2 * (at - role.queue.front().start)];
+                out[2 * i] += sample[0];
+                if (inject_ != "mute") out[2 * i + 1] += sample[1];
+            }
             cursor_ = at + 1;
         }
     }
@@ -206,10 +220,15 @@ class Consumer {
             }
             chunk.start = role.origin + first * up(number);
             for (std::size_t i = 0; i + step <= size; i += step) {
-                const auto value = static_cast<float>(static_cast<std::int16_t>(word(pcm + i, 2))) / 32768.0F;
-                chunk.samples.insert(chunk.samples.end(), up(number), value);
+                const auto value = [&](std::size_t at) {
+                    return static_cast<float>(static_cast<std::int16_t>(word(pcm + at, 2))) / 32768.0F;
+                };
+                for (unsigned n = 0; n < up(number); ++n) {
+                    chunk.samples.push_back(value(i));
+                    chunk.samples.push_back(value(i + step - 2));
+                }
             }
-            received_ += chunk.samples.size();
+            received_ += chunk.samples.size() / 2;
             // The judge must notice a block that is counted but not heard.
             if (inject_ == "loss" && number == 1 && received_ > 10 * rate && !std::exchange(lost_, true))
                 std::fill(chunk.samples.begin(), chunk.samples.end(), 0.0F);
@@ -251,7 +270,6 @@ class Consumer {
         begin_ = std::max(wanted, r.position + 1);
         shift_ = begin_ - cursor_;
         mapped_ = true;
-        if (!mapped_at_) mapped_at_ = mono();
         barrier(r.number);
     }
 
@@ -263,41 +281,62 @@ class Consumer {
     void barrier(unsigned number) {
         ranges_.clear();
         scheduled_ = cursor_;
-        moved_ = false;
+        moved_ = draining_ = false;
         announced_ = number != 0;
         report({3, number, ++generation_, content_epoch_, 0, 0, 0, 0, 0, 0, 0, 0, 0});
+        if (!number) {
+            played_.clear();
+            observed_.reset();
+            return;
+        }
+        // What the output already holds still leaves as planned.
+        ranges_ = played_;
+        observe();
+    }
+
+    void observe() {
+        const Id now = mono();
+        if (observed_ && now < observed_->stop + route().delay + validity) send_range(2, *observed_, now, validity);
+    }
+
+    void send_range(Id kind, const Range& r, Id now, Id lifetime) {
+        const Id off = kind == 1 && inject_ == "schedule" ? 12 * ms : 0;
+        report({kind, route().number, generation_, content_epoch_, now - base_, now - base_ + lifetime, span(r.first),
+                span(r.end), r.output, r.output + r.end - r.first, r.start + off - base_, r.stop + off - base_, route().delay});
     }
 
     Id leaves(Id content) {
         const auto& r = route();
-        const Id at = r.anchored_at + span(content + shift_ - r.anchor);
-        if (inject_ == "schedule") return at + 12 * ms;
-        if (inject_ == "drift") return at + (at - std::min(at, mapped_at_)) / 2000;  // 500 ppm
-        return at;
+        return r.anchored_at + span(content + shift_ - r.anchor);
     }
 
     void publish() {
-        if (!mapped_) {
-            if (announced_) barrier(0);
-            return;
-        }
-        if (moved_) barrier(route().number);
-        Id end = scheduled_;
-        for (const auto& role : roles_)
-            if (!role.queue.empty()) end = std::max(end, role.queue.back().end());
-        if (end > scheduled_) {
-            ranges_.push_back({scheduled_, end, 0});
-            scheduled_ = end;
-        }
-        while (!ranges_.empty() && ranges_.front().end <= cursor_) ranges_.pop_front();
         const Id now = mono();
+        const auto left = [&](const Range& r) { return r.stop + route().delay <= now; };
+        bool news = false;
+        for (; !played_.empty() && left(played_.front()); played_.pop_front()) observed_ = played_.front(), news = true;
+        if (!mapped_) {
+            // Withdraw the rest at once, and all of it when the output has run dry.
+            if (announced_ && played_.empty()) barrier(0);
+            else if (announced_ && !draining_) barrier(route().number), draining_ = true;
+            if (!announced_) return;
+        } else {
+            if (moved_) barrier(route().number);
+            Id end = scheduled_;
+            for (const auto& role : roles_)
+                if (!role.queue.empty()) end = std::max(end, role.queue.back().end());
+            if (end > scheduled_) {
+                ranges_.push_back({scheduled_, end, scheduled_ + shift_, leaves(scheduled_), leaves(end), 0});
+                scheduled_ = end;
+            }
+        }
+        while (!ranges_.empty() && left(ranges_.front())) ranges_.pop_front();
         for (auto& range : ranges_) {
             if (now - range.sent < refresh) continue;
             range.sent = now;
-            report({1, route().number, generation_, content_epoch_, now - base_, now - base_ + validity,
-                    span(range.first), span(range.end), range.first + shift_, range.end + shift_,
-                    leaves(range.first) - base_, leaves(range.end) - base_, route().delay});
+            send_range(1, range, now, inject_ == "lifetime" ? 1 : validity);
         }
+        if (news) observe();
     }
 
     void acknowledge() {

@@ -7,22 +7,22 @@
 A recorded arrival pattern drives the slice 1-3 prototype over one transport into
 a native mixer that plays to a private null sink. The sink's monitor is captured
 and every sample is matched back to its delivery. Prints one JSON object. Exit
-status: 0 all judged limits passed, 1 a limit failed, 2 the bench could not run.
+status: 0 every limit has evidence and passed, 1 not so, 2 the bench could not run.
+judge.py holds the limits.
 
 Build it with cmake --preset host-dev -DAA_TEST_AUDIO_BENCH=ON and the target
 aa-audio-bench. That needs libpipewire-0.3-dev. TMPDIR takes the raw capture,
-about 0.5 GB an hour, and the bench deletes it at the end.
+about 1 GB an hour, and the bench deletes it at the end.
 
 Without --seconds the run takes about a minute, faults included. With it, the
 fault round runs before and after that much steady playback.
 """
 import argparse
-import bisect
-from array import array
 import json
 import os
 from pathlib import Path
 import queue
+import resource
 import shutil
 import signal
 import socket
@@ -33,9 +33,9 @@ import tempfile
 import threading
 import time
 
+import judge
+
 ROOT = Path(__file__).resolve().parents[2]
-MS = 1_000_000
-RATE = {1: 48000, 2: 16000, 3: 16000}
 SINKS = ("aab-sink-1", "aab-sink-2")
 # docs/resource-handoff.md section 4.3, and docs/capability-gate.md for the CPU.
 P99_MS, WORST_MS, UNKNOWN_MS, LATENCY_MS, CAP_MS, CPU_PERCENT = 5, 10, 100, 200, 700, 50
@@ -46,6 +46,9 @@ NOT_JUDGED = [
     "phone clock drift: the recorded rate and slow wander are removed",
     "a real phone's credits and Wi-Fi, and the real receiver's CPU: only the bench source is measured",
 ]
+# What each fault of the judge must make fail, live.
+INJECT = {"schedule": "schedule_error", "lifetime": "schedule_error", "loss": "accounting", "mute": "accounting",
+          "delay": "drift"}
 # name, roles (bit mask), milliseconds, fault 1.5 s in
 FAULTS = [("guidance", 2, 3000, None), ("source_stall", 7, 4000, ("stall", 400)),
           ("consumer_stall", 7, 4000, ("stop", 300)), ("route", 7, 3000, ("route", 2)),
@@ -121,14 +124,21 @@ class Session:
     def __init__(self, root, log, quantum):
         home = root / "home"
         home.mkdir()
-        for name in list(os.environ):
-            if name.startswith(("PIPEWIRE", "PULSE", "WIREPLUMBER")):
-                del os.environ[name]
-        os.environ.update(HOME=str(home), XDG_RUNTIME_DIR=str(root), XDG_CONFIG_HOME=str(home),
+        # Nothing inherited is trusted. The bus, like the audio daemon, is our own.
+        path = os.environ.get("PATH", os.defpath)
+        os.environ.clear()
+        os.environ.update(PATH=path, HOME=str(home), DBUS_SESSION_BUS_ADDRESS=f"unix:path={root}/bus",
+                          XDG_RUNTIME_DIR=str(root), XDG_CONFIG_HOME=str(home),
                           XDG_STATE_HOME=str(home), PIPEWIRE_RUNTIME_DIR=str(root),
                           PULSE_SERVER=f"unix:{root}/none")
+        self.root, self.daemon = root, None
+        self.bus = subprocess.Popen(["dbus-daemon", "--session", "--nofork", "--nopidfile",
+                                     f"--address=unix:path={root}/bus"], stderr=log)
+        for _ in range(100):
+            if (root / "bus").exists():
+                break
+            time.sleep(0.05)
         self.daemon = Child(["pipewire"], log)
-        self.root = root
         for _ in range(100):
             if (root / "pipewire-0").exists() and run("pw-cli", "info", "0").returncode == 0:
                 break
@@ -141,11 +151,28 @@ class Session:
         if quantum:
             run("pw-metadata", "-n", "settings", "0", "clock.force-quantum", str(quantum))
 
-    def check_private(self):
-        """Refuse to play unless this is our daemon and it holds only our null sinks."""
+    def close(self):
+        for process in (self.daemon and self.daemon.process, self.bus):
+            if process and process.poll() is None:
+                process.kill()
+                process.wait()
+        if self.daemon:
+            self.daemon.thread.join(5)
+            self.daemon.process.stdin.close()
+            self.daemon.process.stdout.close()
+
+    @staticmethod
+    def owner(path):
+        """The process that listens on a socket."""
         with socket.socket(socket.AF_UNIX) as probe:
-            probe.connect(str(self.root / "pipewire-0"))
-            pid = struct.unpack("3i", probe.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))[0]
+            probe.connect(path)
+            return struct.unpack("3i", probe.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))[0]
+
+    def check_private(self):
+        """Refuse to play unless both daemons are ours and ours holds only our null sinks."""
+        address = os.environ.get("DBUS_SESSION_BUS_ADDRESS", "")
+        ours = address == f"unix:path={self.root}/bus" and self.owner(address.split("=", 1)[1]) == self.bus.pid
+        ours = ours and self.owner(f"{os.environ.get('PIPEWIRE_RUNTIME_DIR')}/pipewire-0") == self.daemon.process.pid
         objects = json.loads(run("pw-dump").stdout or "[]")
         kinds = [o["type"].rsplit(":", 1)[-1] for o in objects]
         sinks = []
@@ -153,15 +180,13 @@ class Session:
             props = (item.get("info") or {}).get("props") or {}
             if "Sink" in props.get("media.class", "") or "alsa" in json.dumps(props):
                 sinks.append((props.get("node.name"), props.get("factory.name")))
-        bus = os.environ.get("DBUS_SESSION_BUS_ADDRESS")
         expected = [(name, "support.null-audio-sink") for name in SINKS]
-        if (pid != self.daemon.process.pid or "Device" in kinds or sorted(sinks) != expected
-                or not bus or bus == os.environ.get("AAB_USER_BUS")):
-            raise Blocked(f"the audio session is not private: {sinks}, {kinds.count('Device')} devices")
+        if not ours or "Device" in kinds or sorted(sinks) != expected:
+            raise Blocked(f"the session is not private: own daemons {ours}, {sinks}, {kinds.count('Device')} devices")
 
     @staticmethod
     def link(source, target):
-        """Connect the ports of two nodes in order. A lone target port takes the first."""
+        """Connect the ports of two nodes in order."""
         for _ in range(100):
             ports = [[line for line in run("pw-link", flag).stdout.split("\n") if line.startswith(node)]
                      for flag, node in (("-o", source), ("-i", target))]
@@ -178,7 +203,7 @@ class Bench:
     def __init__(self, options, root, log):
         self.options, self.root, self.log = options, root, log
         self.session = Session(root, log, options.quantum)
-        self.events, self.faults, self.cpu, self.children = [], {}, [], []
+        self.events, self.plan, self.cpu, self.children = [], [], {}, []
         self.source = self.consumer = self.capture = None
 
     def spawn(self, *arguments):
@@ -193,45 +218,50 @@ class Bench:
         for n in (1, 2):
             self.session.link(f"aab-out-{n}:", f"aab-sink-{n}:playback")
         if o.transport == "pipewire":
-            for role in RATE:
+            for role in judge.RATE:
                 self.session.link(f"aab-role-{role}:", f"aab-in-{role}:")
         self.source.wait("granted", 10, self.events)
         time.sleep(0.5)
 
     def usage(self):
         parts = {"source": self.source, "consumer": self.consumer, "pipewire": self.session.daemon}
-        return time.monotonic(), {name: child.cpu_seconds() for name, child in parts.items()}
+        return time.monotonic(), {name: child.cpu_seconds() for name, child in parts.items() if child.process.poll() is None}
 
     def segment(self, name, roles, length, fault=None):
+        planned = {"name": name, "roles": roles, "ms": length, "fault": fault and {"kind": fault[0], "ms": fault[1]}}
+        self.plan.append(planned)
         self.source.send(f"segment {name} {roles} {length}")
         self.source.wait("segment_start", 5, self.events)
-        if name.startswith("steady"):
-            before = self.usage()
+        before = self.usage()
         if fault:
             time.sleep(1.5)
+            # The fault waits until the source knows the schedule and the position.
+            self.source.send("arm")
+            self.source.wait("armed", 5, self.events)
             kind, value = fault
-            self.faults[name] = time.monotonic_ns()
+            at = time.monotonic_ns()
             if kind == "stall":
                 self.source.send(f"stall {value}")
+                at = self.source.wait("stall", 5)["at"]
             elif kind == "stop":
                 self.consumer.process.send_signal(signal.SIGSTOP)
                 time.sleep(value / 1000)
                 self.consumer.process.send_signal(signal.SIGCONT)
             elif kind == "route":
                 self.consumer.send("route 2")
-                self.faults[name] = self.consumer.wait("route", 5)["at"]
+                at = self.consumer.wait("route", 5)["at"]
             elif kind == "kill":
                 self.consumer.process.kill()
                 self.consumer.process.wait()
                 self.consumer.thread.join(5)
                 while not self.consumer.events.empty():
                     self.events.append(self.consumer.events.get() or {"event": "end"})
+            planned["fault"]["at"] = at
         end = self.source.wait("segment_end", length / 1000 + 20, self.events)
         if end["complete"] == bool(fault and fault[0] == "kill"):
             raise Blocked(f"segment {name} ended unexpectedly")
-        if name.startswith("steady"):
-            after = self.usage()
-            self.cpu.append({key: 100 * (after[1][key] - before[1][key]) / (after[0] - before[0]) for key in after[1]})
+        after = self.usage()
+        self.cpu[name] = {key: 100 * (after[1][key] - before[1][key]) / (after[0] - before[0]) for key in after[1]}
         if fault and fault[0] == "kill":
             self.start_consumer()
 
@@ -266,166 +296,11 @@ class Bench:
         return json.loads(located.stdout)
 
     def close(self):
-        for child in [*self.children, self.session.daemon]:
+        for child in self.children:
             if child.process.poll() is None:
                 child.process.kill()
                 child.process.wait()
-
-
-def rows(path):
-    with open(path, encoding="ascii") as file:
-        for line in file:
-            yield line.rstrip("\n").split(",")
-
-
-class Schedule:
-    """What the source knew: schedules as received, withdrawn by each new generation."""
-
-    def __init__(self, root):
-        self.starts, self.periods, self.unknown = [], [], []
-        for row in rows(root / "schedules.csv"):
-            at, kind, route, _, first, end, start, stop = map(int, row)
-            if kind == 3:
-                self.starts.append(at)
-                self.periods.append([])
-                if not route:
-                    self.unknown.append(at)
-            elif kind == 1 and self.periods:
-                self.periods[-1].append((first, end, at, start, stop))
-        self.holds = len(self.unknown)
-        self.states = [(int(at), known == "1") for at, known in rows(root / "states.csv")]
-        self.unknown = sorted(self.unknown + [at for at, known in self.states if not known])
-
-    def error(self, content, heard):
-        """Signed error of the schedule in force when this content was heard, or None."""
-        n = bisect.bisect_right(self.starts, heard) - 1
-        if n < 0:
-            return None
-        ranges = self.periods[n]
-        # 48 kHz positions round to within half a frame of the content time.
-        i = bisect.bisect_right(ranges, (content + 11_000, float("inf"))) - 1
-        if i < 0:
-            return None
-        first, end, at, start, stop = ranges[i]
-        if at > heard or content >= end:
-            return None
-        return heard - (start + (content - first) * (stop - start) / (end - first))
-
-    def unknown_after(self, onset):
-        """Nanoseconds until the source knew it did not know."""
-        before = [known for at, known in self.states if at <= onset]
-        if not before or not before[-1]:
-            return 0
-        i = bisect.bisect_left(self.unknown, onset)
-        return self.unknown[i] - onset if i < len(self.unknown) else None
-
-
-def percentile(values, share):
-    return values[min(len(values) - 1, int(share * len(values)))]
-
-
-def score(bench, located):
-    schedule = Schedule(bench.root)
-    errors, times, heard, submitted, packets = array("d"), array("d"), {}, {}, 0
-    latency, late, hold, missing, unscheduled, spans = 0, 0, {}, {}, 0, {}
-    for name, role, frames, found, content, phone, arrival, at in rows(bench.root / "slices.csv"):
-        role, frames, found, content, phone, arrival, at = map(int, (role, frames, found, content, phone, arrival, at))
-        submitted[name] = submitted.get(name, 0) + frames
-        heard[name] = heard.get(name, 0) + found
-        if found != frames:
-            missing[name] = missing.get(name, 0) + frames - found
-        if not found:
-            continue
-        hold[name] = max(hold.get(name, 0), at - phone)
-        if name.startswith("steady"):
-            latency = max(latency, at - arrival)
-            late = max(late, arrival - phone)
-            error = schedule.error(content, at)
-            if error is None:
-                unscheduled += 1
-            else:
-                errors.append(error / MS)
-                times.append(at / MS)
-        elif any(name.startswith(x) for x in ("source_stall", "beyond_cap")):
-            spans.setdefault(name, []).append((at, at + frames * 10**9 // RATE[role]))
-
-    limits = {}
-
-    def limit(name, passed, **values):
-        limits[name] = {"verdict": "pass" if passed else "fail", **values}
-
-    size = sorted(map(abs, errors)) or [float("inf")]
-    coverage = len(errors) / max(1, len(errors) + unscheduled)
-    limit("schedule_error", percentile(size, 0.99) <= P99_MS and size[-1] <= WORST_MS and coverage >= 0.95,
-          p99_ms=round(percentile(size, 0.99), 3), worst_ms=round(size[-1], 3), max_p99_ms=P99_MS, max_worst_ms=WORST_MS,
-          mean_ms=round(sum(errors) / max(1, len(errors)), 3), scheduled_share=round(coverage, 4), slices=len(errors))
-
-    # Drift over the whole steady run may not use up the p99 limit.
-    count = len(errors)
-    slope = 0.0
-    if count > 1:
-        mt, me = sum(times) / count, sum(errors) / count
-        slope = sum((t - mt) * (e - me) for t, e in zip(times, errors)) / sum((t - mt) ** 2 for t in times)
-    change = slope * (times[-1] - times[0]) if count > 1 else float("inf")
-    span = max(times) - min(times) if count > 1 else 0
-    change = slope * span if count > 1 else float("inf")
-    limit("drift", abs(change) <= P99_MS, ppm=round(slope * 1e6, 3), change_ms=round(change, 3), max_change_ms=P99_MS,
-          steady_s=round(span / 1000, 1))
-    limit("latency", 0 < latency <= LATENCY_MS * MS, worst_ms=round(latency / MS, 1), max_ms=LATENCY_MS)
-
-    if not bench.options.inject:
-        onsets = dict(bench.faults)
-        for name, intervals in spans.items():
-            # AA's own stall starts, for the listener, when the output runs dry.
-            intervals.sort()
-            end, longest = intervals[0][1], 0
-            for start, stop in intervals:
-                if start - end > longest:
-                    longest, onsets[name] = start - end, end
-                end = max(end, stop)
-        waits = {name: schedule.unknown_after(at) for name, at in onsets.items()}
-        limit("unknown_after_fault", len(waits) >= 5 and all(w is not None and w <= UNKNOWN_MS * MS for w in waits.values()),
-              max_ms=UNKNOWN_MS, ms={name: None if w is None else round(w / MS, 1) for name, w in waits.items()})
-
-    # Each ledger covers the segments that ended since the previous one.
-    exact, names, grants = True, [], []
-    for event in bench.events:
-        if event["event"] == "segment_start":
-            names.append(event["name"])
-        elif event["event"] == "ledger":
-            total = {key: int(event[key]) for key in ("submitted", "presented", "discarded", "unknown")}
-            total["heard"] = sum(heard.get(name, 0) for name in names)
-            total["delivered"] = sum(submitted.get(name, 0) for name in names)
-            total["reason"] = event["reason"]
-            exact &= (total["submitted"] == total["presented"] + total["discarded"] + total["unknown"] == total["delivered"]
-                      and total["presented"] <= total["heard"] <= total["presented"] + total["unknown"]
-                      and (event["reason"] == "disconnected" or total["unknown"] == total["discarded"] == 0))
-            grants.append(total)
-            names = []
-    exact &= bool(grants) and not names and not located["unexplained_samples"]
-    exact &= not any(event["event"] == "late_start" for event in bench.events)
-    exact &= bool(bench.options.inject) or all(located["captured_samples"])  # the route change took place
-    limit("accounting", exact, grants=grants, unheard_frames=missing,
-          captured_samples=located["captured_samples"], unexplained_samples=located["unexplained_samples"])
-
-    beyond = {name: round(ns / MS, 1) for name, ns in hold.items() if ns > CAP_MS * MS}
-    limit("hold_cap", all(name.startswith("beyond_cap") for name in beyond), max_ms=CAP_MS,
-          worst_ms=round(max((ns for name, ns in hold.items() if not name.startswith("beyond_cap")), default=0) / MS, 1))
-    cpu = {key: round(max(part[key] for part in bench.cpu), 2) for key in bench.cpu[0]}
-    limit("source_cpu", cpu["source"] <= CPU_PERCENT, percent_of_one_core=cpu, max_percent=CPU_PERCENT)
-    return {
-        "verdict": "pass" if all(x["verdict"] == "pass" for x in limits.values()) else "fail",
-        "limits": limits,
-        # Section 4.3: past the 700 ms cap is a measured failure until the owner approves otherwise (#247).
-        "beyond_cap": {"verdict": "counted_failure" if beyond else "not_reached", "hold_ms": beyond},
-        # The recording alone gives up to about 0.2 s. More means that this machine stalled the source.
-        "worst_steady_arrival_ms": round(late / MS, 1),
-        "holds": schedule.holds,
-        # The daemon's own cycles stopped. That is the machine or PipeWire, not the transport.
-        "graph_standstills_ms": [e["ms"] for e in bench.events if e["event"] == "standstill"],
-        "worst_capture_lag_ms": located["worst_callback_lag_ms"],
-        "not_judged": NOT_JUDGED,
-    }
+        self.session.close()
 
 
 def main():
@@ -438,24 +313,22 @@ def main():
     parser.add_argument("--window", type=int, default=4, help="AAP credits per role; with 1 the prototype cannot keep up, as it returns a credit once heard")
     parser.add_argument("--block", type=int, default=8192, help="largest PCM block in bytes")
     parser.add_argument("--quantum", type=int, default=0, help="force the graph's cycle, in frames")
-    parser.add_argument("--inject", choices=("schedule", "loss", "drift"),
+    parser.add_argument("--inject", choices=tuple(INJECT),
                         help="check the judge: succeed only if it fails this fault and nothing else")
     parser.add_argument("--keep", type=Path, help="keep the raw files in this new directory")
     options = parser.parse_args()
     options.program = options.program.resolve()
     if options.seconds < 0 or (options.inject and options.seconds):
         parser.error("--seconds takes a positive duration, and not with --inject")
-    if "AAB_USER_BUS" not in os.environ:
-        os.environ["AAB_USER_BUS"] = os.environ.get("DBUS_SESSION_BUS_ADDRESS", "none")
-        os.execvp("dbus-run-session", ["dbus-run-session", "--", sys.executable, "-B", *sys.argv])
-
     root = Path(tempfile.mkdtemp(prefix="aab-"))  # mode 0700
     bench = None
     try:
         with open(root / "log", "w", encoding="utf-8") as log:
             bench = Bench(options, root, log)
             located = bench.play()
-        result = score(bench, located)
+        evidence = {"plan": bench.plan, "events": bench.events, "cpu": bench.cpu, "quantum": options.quantum, "inject": options.inject}
+        (root / "run.json").write_text(json.dumps({"run": evidence, "located": located}))
+        result = judge.score(root, evidence, located)
     except (Blocked, OSError, subprocess.SubprocessError) as error:
         print(json.dumps({"verdict": "not_run", "reason": str(error),
                           "log": (root / "log").read_text(errors="replace")[-2000:]}))
@@ -465,16 +338,16 @@ def main():
             bench.close()
         if options.keep:
             options.keep.mkdir(parents=True)
-            for file in (*root.glob("*.csv"), *root.glob("capture.*"), root / "log"):
+            for file in (*root.glob("*.csv"), *root.glob("capture.*"), *root.glob("run.json"), root / "log"):
                 shutil.copy(file, options.keep)
         shutil.rmtree(root)
     settings = {key: getattr(options, key) for key in ("transport", "trace", "depth_ms", "window", "block", "quantum", "seconds")}
-    print(json.dumps({**settings, "inject": options.inject, **result}, indent=1))
+    settings["long_enough_for_section_4_3"] = options.seconds >= 9000
+    peak = {"locate": located["peak_mb"], "judge": resource.getrusage(resource.RUSAGE_SELF).ru_maxrss // 1024}
+    print(json.dumps({**settings, "inject": options.inject, **result, "analysis_peak_mb": peak}, indent=1))
     if options.inject:
         failed = {name for name, x in result["limits"].items() if x["verdict"] == "fail"}
-        expected = {"schedule": [{"schedule_error"}], "loss": [{"accounting"}],
-                    "drift": [{"drift"}, {"drift", "schedule_error"}]}[options.inject]
-        return 0 if failed in expected else 1
+        return 0 if failed == {INJECT[options.inject]} else 1
     return 0 if result["verdict"] == "pass" else 1
 
 

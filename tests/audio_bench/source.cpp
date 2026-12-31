@@ -8,7 +8,9 @@
 #include <sys/un.h>
 
 #include <fstream>
+#include <mutex>
 #include <sstream>
+#include <thread>
 
 namespace bench {
 namespace {
@@ -19,22 +21,42 @@ struct Carrier {
     bool idle{true}, streaming{};
 };
 
-// A log kept in memory until the end. Writing it to a busy disk stalled this
-// process for half a second, which then looked like a late phone.
+// A log that another thread writes. A busy disk stalled this process for half a
+// second when it wrote by itself, which then looked like a late phone.
 class Log {
-    char* text_{};
-    std::size_t size_{};
-    std::FILE* file_{};
+    std::FILE* file_;
+    std::mutex mutex_;
+    std::string text_;
+    bool good_ = true;
+    std::jthread writer_;
+
+    void flush() {
+        std::string text;
+        {
+            const std::scoped_lock lock(mutex_);
+            text.swap(text_);
+        }
+        good_ &= std::fwrite(text.data(), 1, text.size(), file_) == text.size();
+    }
 
 public:
-    std::FILE* open() { return file_ = open_memstream(&text_, &size_); }
-    bool save(const std::string& path) {
-        const bool kept = !std::fclose(file_);
-        std::ofstream out(path, std::ios::binary);
-        out.write(text_, static_cast<std::streamsize>(size_));
-        out.close();
-        std::free(text_);
-        return kept && out.good();
+    explicit Log(const std::string& path) : file_(std::fopen(path.c_str(), "w")) {
+        if (!file_) std::exit(1);
+        writer_ = std::jthread([this](std::stop_token stop) {
+            for (; !stop.stop_requested(); std::this_thread::sleep_for(std::chrono::milliseconds(100))) flush();
+        });
+    }
+    void add(std::initializer_list<Id> values, const std::string& name = {}) {
+        std::string line = name;
+        for (const auto value : values) line += (line.empty() ? "" : ",") + std::to_string(value);
+        const std::scoped_lock lock(mutex_);
+        text_ += line + "\n";
+    }
+    bool close() {
+        writer_.request_stop();
+        writer_.join();
+        flush();
+        return !std::fclose(file_) && good_;
     }
 };
 
@@ -50,11 +72,11 @@ class Source {
     int listener_ = -1;
     Id now_{}, credit_{}, stalled_until_{};
     Id knot_{};  // phone microsecond of content time 1 in this grant
-    bool known_{}, granted_{};
+    unsigned known_ = 4;  // bit 0 the schedule, bit 1 the observed position; 4 before the first look
+    Id known_since_{};
+    bool armed_{}, granted_{};
     unsigned tick_{};
-    std::array<Log, 3> logs_{};
-    std::FILE *packets_, *schedules_, *states_;
-    std::vector<std::array<Id, 6>> last_{};  // schedules already logged
+    Log packets_, timeline_, states_;
 
     struct Segment {
         std::string name;
@@ -197,8 +219,8 @@ class Source {
             if (arrival < due) return;
             std::vector<std::byte> pcm;
             for (unsigned n = 0; n < frames; ++n) {
-                const auto value = static_cast<std::uint16_t>(marker(i + 1, position_[i] + n));
                 for (unsigned c = 0; c < channels(i + 1); ++c) {
+                    const auto value = static_cast<std::uint16_t>(marker(i + 1, position_[i] + n, c));
                     pcm.push_back(static_cast<std::byte>(value & 255));
                     pcm.push_back(static_cast<std::byte>(value >> 8));
                 }
@@ -210,8 +232,9 @@ class Source {
             view.header.peer_timestamp_us = us;
             view.payload = pcm;
             if (!playback_.submit(view, {managed::roles[i], 0, ++credit_, 0})) return;
-            std::fprintf(packets_, "%s,%u,%u,%lu,%lu,%lu,%lu\n", segment_.name.c_str(), i + 1, frames,
-                         position_[i], 1 + (us - knot_) * 1000, phone, arrival);
+            const auto [epoch, end] = playback_.admitted(i);
+            packets_.add({i + 1, frames, position_[i], epoch, end - frames, 1 + (us - knot_) * 1000, phone, arrival},
+                         segment_.name);
             position_[i] += frames;
             ++sent;
         }
@@ -252,9 +275,19 @@ class Source {
         if (++tick_ % 2 == 0) {
             managed::Fields fields;
             playback_.timeline.describe(fields, playback_.timeline.refresh());
-            const bool known = fields.at("route.1.scheduled") != "unknown" || fields.at("route.2.scheduled") != "unknown";
-            if (known != known_) std::fprintf(states_, "%lu,%d\n", mono(), known);
+            const auto told = [&](const char* what) {
+                return fields.at("route.1." + std::string(what)) != "unknown" ||
+                       fields.at("route.2." + std::string(what)) != "unknown";
+            };
+            const unsigned known = (told("scheduled") ? 1u : 0u) | (told("observed") ? 2u : 0u);
+            const Id now = mono();
+            if (known != known_) states_.add({now, known & 1, known >> 1}), known_since_ = now;
             known_ = known;
+            // A fault proves nothing unless both were known when it came.
+            if (armed_ && known == 3 && now - known_since_ >= 100 * ms) {
+                armed_ = false;
+                std::printf("{\"event\":\"armed\"}\n");
+            }
         }
         std::fflush(stdout);
     }
@@ -278,7 +311,11 @@ class Source {
         } else if (verb == "stall") {
             unsigned length = 0;
             words >> length;
-            stalled_until_ = mono() + length * ms;
+            const Id now = mono();
+            stalled_until_ = now + length * ms;
+            std::printf("{\"event\":\"stall\",\"at\":%lu,\"until\":%lu}\n", now, stalled_until_);
+        } else if (verb == "arm") {
+            armed_ = true;
         } else if (verb == "quit") {
             if (granted_) revoke("session_end");
             loop_.quit();
@@ -288,19 +325,12 @@ class Source {
 public:
     Source(const std::string& dir, bool pipewire, const std::string& trace, unsigned window, unsigned block)
         : dir_(dir), pipewire_(pipewire), window_(window), block_(block), playback_(window),
-          packets_(logs_[0].open()), schedules_(logs_[1].open()), states_(logs_[2].open()) {
+          packets_(dir + "/packets.csv"), timeline_(dir + "/timeline.csv"), states_(dir + "/states.csv") {
         load(trace);
-        playback_.tap = [this](const managed::Timeline::Report& r) {
-            advance();  // the report may be newer than this tick
-            const auto [kind, route, generation, epoch, sampled, until, first, end, output, through, start, stop, delay] = r;
-            // A refresh of the same range says nothing new.
-            const std::array<Id, 6> key{kind, generation, first, end, start, stop};
-            if (std::find(last_.begin(), last_.end(), key) != last_.end()) return;
-            last_.push_back(key);
-            if (last_.size() > 64) last_.erase(last_.begin());
-            const auto absolute = [this](Id t) { return t ? t + base_ : 0; };
-            std::fprintf(schedules_, "%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu\n", mono(), kind, route, generation, first, end,
-                         absolute(start) + delay, absolute(stop) + delay);
+        playback_.before_report = [this] { advance(); };  // it may be newer than this tick
+        playback_.timeline.changed = [this](Id kind, Id route, const managed::Range& r) {
+            const auto at = [&](Id t) { return kind == 1 || kind == 2 ? base_ + t : 0; };
+            timeline_.add({mono(), kind, route, at(r.until), r.first, r.end, at(r.start + r.delay), at(r.stop + r.delay)});
         };
     }
 
@@ -319,8 +349,7 @@ public:
         std::fflush(stdout);
         loop_.run();
         std::fflush(stdout);
-        const bool saved = logs_[0].save(dir_ + "/packets.csv") && logs_[1].save(dir_ + "/schedules.csv") &&
-                           logs_[2].save(dir_ + "/states.csv");
+        const bool saved = packets_.close() & timeline_.close() & states_.close();
         return saved ? 0 : 1;
     }
 };

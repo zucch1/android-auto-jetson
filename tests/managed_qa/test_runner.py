@@ -250,6 +250,7 @@ class Rows(RowFixture):
         self.assertEqual((self.status("455", "prompt"), self.status("455", "yes")), ("PASS", "PASS"))
 
     def test_row_455_a_probe_under_the_barrier(self):
+        self.patch(rows, QUIET=2.0)  # a busy computer needs a moment to show the probe
         self.check("455", "early_probe", "barrier")
 
     def test_row_455_asking_again(self):

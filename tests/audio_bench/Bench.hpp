@@ -34,8 +34,9 @@ inline Id mono() {
 // 10 ms can therefore be found in the mixed capture, and nothing can be lost
 // between markers. The amplitudes differ so that no mix of roles is ever zero.
 constexpr int amplitude(unsigned role) { return role == 1 ? 3000 : role == 2 ? 2900 : 2700; }
-inline int marker(unsigned role, Id position) {
-    Id x = position * 8 + role + 0x9e3779b97f4a7c15ull;
+// Media differs between left and right, so a silent or swapped channel shows.
+inline int marker(unsigned role, Id position, unsigned channel) {
+    Id x = position * 8 + role + (channel && role == 1 ? 4 : 0) + 0x9e3779b97f4a7c15ull;
     x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ull;
     x = (x ^ (x >> 27)) * 0x94d049bb133111ebull;
     return (x >> 40) & 1 ? amplitude(role) : -amplitude(role);
@@ -77,6 +78,13 @@ public:
     void commands(std::function<void(const std::string&)> call);
 };
 
+// One block of the capture file's index. The samples are stereo, 16 bit.
+struct Block {
+    Id at;
+    std::uint32_t sink, frames;
+    std::int64_t lag;  // callback time after the graph time
+};
+
 struct StreamSpec {
     std::string name;
     bool output{}, carrier{};  // a carrier passes S16 records through untouched
@@ -91,4 +99,5 @@ int source(const std::string& dir, bool pipewire, const std::string& trace, unsi
 int consumer(const std::string& dir, bool pipewire, unsigned depth_ms, const std::string& inject);
 int capture(const std::string& dir);
 int locate(const std::string& dir);
+int render(const std::string& dir, bool mute_right);
 } // namespace bench

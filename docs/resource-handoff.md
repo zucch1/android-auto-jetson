@@ -404,13 +404,15 @@ Today's `pulsesink` fails the per-stream and timing requirements and stays stand
 **Order of the bench tests** (owner decision, 2026-12-31):
 1. **Choose the transport on a loopback bench**, on one machine and without external hardware. It captures the
    monitor of the sink. `tests/audio_bench/bench.py` runs it and judges the limits below that a loopback can judge.
+   On the Jetson the socket runs first. PipeWire runs only if the socket fails, because it needs the socket anyway and
+   loses audio silently when one of [its three rules](#pipewire-gate) is broken.
 2. **Capture the line output externally, once, on the chosen transport.** This stays required. It comes before the
    contract is frozen and before production.
 
 A sink's monitor shows what the mixer handed to the sink. It cannot show what the HDMI device or the screen adds
 after that: their delay, their own clock, or sound they lose. Only the external run judges that part.
 
-- **Same conditions for both options:** native playback, mixer and lighting inputs, sink, source blocks, buffering
+- **Same conditions for every option that runs:** native playback, mixer and lighting inputs, sink, source blocks, buffering
   matrix and stall points.
 - **What the PipeWire option must show first:** distinguishable PCM, timestamps, discontinuities and bounded pressure
   reach infotainment before its mixer. [Shown for one configuration](#pipewire-gate).
@@ -430,13 +432,16 @@ after that: their delay, their own clock, or sound they lose. Only the external 
   - receiver CPU within its existing gate.
 - **Allowed results:** the socket option passes, the PipeWire option passes, or **neither passes**. If neither
   passes, the audio document records what failed and the owner decides.
+- **No evidence is never a pass.** A limit needs evidence for the whole time it applies to. Missing or expired
+  evidence fails it, and a condition that was left out keeps the run from passing.
 - Raw captures stay out of evidence exports (`tools/qualification/check_privacy.py`).
 
 | Limit | Loopback bench | External run |
 |---|---|---|
 | Schedule error p99 and worst | against the sink's monitor | against the line output |
+| Observed output position | against the sink's monitor | against the line output |
 | `unknown` after a stall or route change | yes | yes |
-| Exact accounting, checked sample by sample | yes | markers |
+| Exact accounting, per stream and channel | every sample | markers |
 | Audio latency | from delivery in AA to the sink | to the line output |
 | Steady drift | without a device clock | with the device clock |
 | CPU | the bench's AA side only | the real receiver |

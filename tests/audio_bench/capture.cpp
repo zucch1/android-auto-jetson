@@ -10,11 +10,6 @@
 
 namespace bench {
 namespace {
-struct Block {
-    Id at;
-    std::uint32_t sink, frames;
-    std::int64_t lag;  // callback time after the graph time
-};
 struct Tap {
     pw_stream* stream{};
     std::uint32_t sink{};
@@ -33,20 +28,20 @@ void process(void* data) {
     pw_stream_get_time_n(tap.stream, &time, sizeof time);
     const auto& d = b->buffer->datas[0];
     const auto* in = reinterpret_cast<const float*>(static_cast<const char*>(d.data) + d.chunk->offset);
-    const auto count = d.chunk->size / 4;
+    const auto count = d.chunk->size / 8;
     const Id now = mono(), before = std::exchange(tap.last, now);
     if (before && now - before > Id{3} * count * 1'000'000'000 / rate) {
         const std::scoped_lock lock(mutex);
         standstills.emplace_back(now, now - before);
     }
     // Silence says nothing, and leaving it out keeps a long run small.
-    if (std::any_of(in, in + count, [](float x) { return x != 0; })) {
+    if (std::any_of(in, in + 2 * count, [](float x) { return x != 0; })) {
         const std::scoped_lock lock(mutex);
         // The monitor passes on, in each graph cycle, what the sink took in the
         // cycle before. Measured at two quantum sizes: always exactly one cycle.
         const auto delay = (time.delay + count) * 1'000'000'000 / rate;
         blocks.push_back({static_cast<Id>(time.now - delay), tap.sink, count, static_cast<std::int64_t>(now) - time.now});
-        for (unsigned i = 0; i < count; ++i)
+        for (unsigned i = 0; i < 2 * count; ++i)
             samples.push_back(static_cast<std::int16_t>(std::lrint(in[i] * 32768.0F)));
     }
     pw_stream_queue_buffer(tap.stream, b);
@@ -61,7 +56,7 @@ int capture(const std::string& dir) {
     events.process = process;
     for (unsigned i = 0; i < 2; ++i) {
         taps[i].sink = i + 1;
-        open_stream(taps[i].stream, loop.get(), {"aab-tap-" + std::to_string(i + 1), false, false, rate, 1}, &events, &taps[i]);
+        open_stream(taps[i].stream, loop.get(), {"aab-tap-" + std::to_string(i + 1), false, false, rate, 2}, &events, &taps[i]);
     }
     auto* index = std::fopen((dir + "/capture.idx").c_str(), "wb");
     auto* pcm = std::fopen((dir + "/capture.pcm").c_str(), "wb");
