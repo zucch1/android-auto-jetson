@@ -248,7 +248,8 @@ struct ProjectionPolicy final {
     bool ready{};
     bool wired{true};
     bool wireless{true};
-    // Validate operator provisioning before entering projection-ready.
+    // Validate provisioning and open media listeners. Standalone does this
+    // on entering projection-ready, managed once per selection in the supervisor.
     std::function<core::Result<void>()> check_ready{};
     // Invoked on StartProjection before acknowledging the request, so the
     // supervisor can invalidate stale queued connections at the request

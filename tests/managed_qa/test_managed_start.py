@@ -248,6 +248,35 @@ class ManagedRun(unittest.TestCase):
         child.wait('"event":"ready"')
         return child
 
+    def test_media_listeners_belong_to_the_selection_even_while_waiting_for_usb(self):
+        receiver = self.receiver({"kind": "wired", "usb_vendor_id": "18d1", "usb_product_id": "4ee1",
+                                  "usb_serial": "TEST0001", "aoa_manufacturer": "Android",
+                                  "aoa_model": "Android Auto", "aoa_serial": "TEST0001", "port_context": "1-1"})
+        grantor = Child(self, [BIN / "aa-test-grantor"], self.env)
+        grantor.wait("ok registered")
+        self.assertIn("ok resume", grantor.send("resume"))
+
+        def listeners(opened):
+            deadline = time.monotonic() + 3
+            for path in (self.video, self.input):
+                while not (path.is_socket() if opened else not path.exists()):
+                    if time.monotonic() >= deadline:
+                        self.fail(f"{path}: expected listener open={opened}")
+                    time.sleep(0.02)
+
+        listeners(False)
+        # Fail the second bind. The first listener must go away and a fresh start must work.
+        self.input.touch()
+        self.assertIn("ok start", grantor.send("start wired 1"))
+        receiver.wait("projection sockets")
+        self.assertFalse(self.video.exists())
+        self.input.unlink()
+        for stop in ("start wired 0", "release-all 1000 sleep"):
+            self.assertIn("ok start", grantor.send("start wired 1"))
+            listeners(True)
+            self.assertIn("ok", grantor.send(stop))
+            listeners(False)
+
     def test_the_real_supervisor_runs_managed_with_the_test_grantor(self):
         receiver = self.receiver()
         grantor = Child(self, [BIN / "aa-test-grantor"], self.env)
