@@ -979,7 +979,12 @@ TEST(AudioBus, ManyPromptsStayReadable) {
             EXPECT_TRUE(rig.say(role, 16));
             rig.stop_channel(role);
         }
-    EXPECT_TRUE(rig.until([&] { audiod.read(); return audiod.streams.size() == 3 * 64; }));
+    // Each of them to its END: settling a stream before that is a protocol fault.
+    EXPECT_TRUE(rig.until([&] {
+        audiod.read();
+        return audiod.streams.size() == 3 * 64 &&
+               std::ranges::all_of(audiod.streams, [](const auto& entry) { return entry.second.end != 0; });
+    }));
     const auto totals = rig.totals(grant); // one D-Bus message
     std::uint64_t listed = 0;
     for (const auto& [key, value] : totals) listed += key.starts_with("stream.") ? 1U : 0U;
