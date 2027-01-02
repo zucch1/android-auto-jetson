@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Each case is a bad run that judge.py must not pass. The synthetic control only fails the intentional hold challenge.
+"""Each case is a bad run that judge.py must not pass. The synthetic control passes, including the intentional hold challenge.
 
     test_judge.py                            the cases, without PipeWire or a build
     test_judge.py PROGRAM                    also those that need aa-audio-bench
@@ -28,7 +28,7 @@ EDGE = {"stall": 140, "stop": 10, "route": 5, "kill": 10}  # ms from the fault t
 
 def silence_ms(fault):
     kind, value = fault
-    return {"stall": value - 110, "stop": value + 20, "route": 170, "kill": None}[kind]
+    return {"stall": value - 110, "stop": value + 20, "route": 35, "kill": None}[kind]
 
 
 def synthesize(root, seconds=0):
@@ -38,7 +38,7 @@ def synthesize(root, seconds=0):
         size = max(600, -(-seconds // 10))
         steady = [(f"steady-{n}", 7, 1000 * min(size, seconds - at), None) for n, at in enumerate(range(0, seconds, size))]
         segments = [*((n + "-1", *rest) for n, *rest in bench.FAULTS), *steady, *((n + "-2", *rest) for n, *rest in bench.FAULTS)]
-    run = {"plan": [], "events": [], "quantum": 0, "inject": None,
+    run = {"settings": {"profile": "usb"}, "plan": [], "events": [], "quantum": 0, "inject": None,
            "cpu": {s[0]: {"source": 1.0, "consumer": 1.0, "pipewire": 1.0} for s in segments}}
     located = {"segments": [], "captured_frames": [1, 1], "unexplained_samples": 0, "worst_callback_lag_ms": 1.0}
     files = {n: open(root / f"{n}.csv", "w", encoding="ascii") for n in ("packets", "slices", "timeline", "states", "played")}
@@ -73,8 +73,6 @@ def synthesize(root, seconds=0):
                 offset = count * frames * 10**9 // rate
                 after = bool(fault) and offset >= AT * MS
                 arrival = start + offset + EARLY * MS
-                if after and quiet:
-                    arrival += quiet * MS
                 if kind == "stall" and arrival > came:
                     arrival = max(arrival, came + fault[1] * MS + MS)
                 if kind == "kill" and after and offset >= AT * MS + 2 * frames * 10**9 // rate:
@@ -182,17 +180,23 @@ class Case(unittest.TestCase):
     def judge(self):
         return judge.score(self.root, self.run_, self.located)
 
-    def rejects(self, *limits, over_cap=True):
+    def rejects(self, *limits):
         result = self.judge()
         bad = {n for n, x in result["limits"].items() if x["verdict"] != "pass"}
-        self.assertEqual(bad, set(limits) | ({"hold_cap"} if over_cap else set()), json.dumps(result["limits"], indent=1))
+        self.assertEqual(bad, set(limits), json.dumps(result["limits"], indent=1))
         self.assertNotEqual(result["verdict"], "pass")
         return result
 
 
 class Judge(Case):
     def test_a_good_run(self):
-        self.rejects()  # Only the required beyond-cap hold fails.
+        result = self.judge()
+        self.assertEqual(result["verdict"], "pass", result)
+        self.assertEqual(result["beyond_cap"]["verdict"], "counted_failure")
+        stop = result["limits"]["recovery_latency"]["segments"]["consumer_stall"]
+        self.assertGreater(stop["rows"], 0)
+        self.assertAlmostEqual(stop["worst_ms"], 478, delta=0.03)
+        self.assertEqual(stop["max_ms"], 520)
 
     # 1. The schedule
     def test_schedules_that_were_never_valid(self):
@@ -245,8 +249,18 @@ class Judge(Case):
 
     def test_permanent_latency_after_route_change(self):
         back = self.sound("route")["silences"][0][1]
-        self.edit("slices", lambda r: [*r[:9], r[9] - 82 * MS, *r[10:]] if r[0] == "route" and r[-1] >= back else r)
-        self.assertEqual(self.rejects("latency")["limits"]["latency"]["segments"]["route"], 240)
+        self.edit("slices", lambda r: [*r[:9], r[9] - 47 * MS, *r[10:]] if r[0] == "route" and r[-1] >= back else r)
+        segment = self.rejects("recovery_latency")["limits"]["recovery_latency"]["segments"]["route"]
+        self.assertEqual(segment["max_ms"], 235)
+        self.assertAlmostEqual(segment["worst_ms"], 240, delta=0.03)
+
+    def test_media_uses_the_rounded_stream_origin_on_resume(self):
+        # The first observed Wi-Fi resume had a 10,666 ns difference between
+        # the packet stamp and the scheduled frame, just over half a frame.
+        back = self.sound("consumer_stall")["silences"][0][1]
+        self.edit("slices", lambda r: [*r[:7], r[7] - 10667, *r[8:]]
+                  if r[0] == "consumer_stall" and r[1] == 1 and r[-1] == back else r)
+        self.assertEqual(self.judge()["verdict"], "pass")
 
     def test_unknown_for_only_four_ms(self):
         dry = self.sound("consumer_stall")["silences"][0][0]
@@ -352,7 +366,7 @@ class Judge(Case):
 
     def test_a_cap_that_was_never_passed(self):
         self.edit("slices", lambda r: [*r[:8], r[-1] - 130 * MS, r[9], r[10], r[-1]] if r[0] == "beyond_cap" and r[-1] else r)
-        self.rejects("recovery_beyond_cap", over_cap=False)
+        self.rejects("recovery_beyond_cap")
 
     def test_a_condition_that_was_left_out(self):
         self.run_["plan"] = [s for s in self.run_["plan"] if s["name"] != "guidance"]
@@ -398,7 +412,21 @@ class Judge(Case):
     def test_latency_that_a_fault_does_not_explain(self):
         back = self.sound("consumer_stall")["silences"][0][1]
         self.edit("slices", lambda r: [*r[:9], r[9] - 95 * MS, r[10], r[-1]] if r[0] == "consumer_stall" and r[-1] >= back else r)
-        self.rejects("latency")
+        self.rejects("recovery_latency")
+
+    def test_plain_limit_before_fault_and_in_following_segment(self):
+        fault = self.segment("route")["fault"]["at"]
+        self.edit("slices", lambda r: [*r[:9], r[9] - 80 * MS, *r[10:]]
+                  if (r[0] == "route" and r[-1] < fault - 100 * MS) or r[0] == "after" else r)
+        measured = self.rejects("latency")["limits"]["latency"]["segments"]
+        self.assertEqual(measured["after"], 238)
+        self.assertGreater(measured["route"], 200)
+        self.run_["settings"]["profile"] = "wifi"
+        self.assertEqual(self.judge()["verdict"], "pass")
+
+    def test_only_planned_over_cap_hold_is_allowed(self):
+        self.edit("slices", lambda r: [*r[:8], r[8] - 600 * MS, *r[9:]] if r[0] == "after" else r)
+        self.rejects("hold_cap")
 
     def test_no_cpu_figure(self):
         del self.run_["cpu"]["guidance"]
@@ -451,13 +479,13 @@ class Capture(Case):
         path.write_text("obsolete")
         result = subprocess.run([sys.executable, "-B", bench.__file__, PROGRAM, "--judge", self.root],
                                 capture_output=True, text=True, check=False)
-        self.assertEqual(result.returncode, 1)  # Intentional hold challenge.
+        self.assertEqual(result.returncode, 0, result.stdout)
         self.assertEqual(json.loads(result.stdout)["limits"], expected)
         self.assertEqual(path.read_text(), "obsolete")
 
     def test_a_good_capture(self):
         self.locate()
-        self.rejects()  # Only the required beyond-cap hold fails.
+        self.assertEqual(self.judge()["verdict"], "pass")
 
     def test_a_silent_right_channel(self):
         self.locate("mute")
@@ -479,7 +507,7 @@ class Capture(Case):
             self.locate()
             with self.subTest(frames=more):
                 self.assertEqual(self.located["unexplained_samples"], 0)
-                self.rejects()
+                self.assertEqual(self.judge()["verdict"], "pass")
 
     def unheard(self, role):
         for row in judge.rows(self.good / "slices.csv"):

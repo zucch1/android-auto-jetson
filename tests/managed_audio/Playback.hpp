@@ -142,7 +142,7 @@ public:
         ledger_.stalled = std::any_of(pending_.begin(), pending_.end(), [&](const auto& q) {
             return !q.empty() && now - q.front().since >= std::chrono::milliseconds(terms_.stall_ms);
         });
-        return active() && healthy() && !ledger_.stalled && !backlog_;
+        return active() && healthy() && !backlog_;
     }
     Fields status() {
         const bool live = timeline.refresh();
@@ -195,7 +195,7 @@ public:
 
 private:
     bool drain_reports(bool allow_drop, std::optional<Clock::time_point> until = {}) {
-        // Fence old ranges before a late watermark can retire a stalled credit.
+        // Invalidate old ranges before clearing a report backlog.
         if (timed()) timeline.refresh();
         backlog_ = false;
         if (fd_ < 0) return true;

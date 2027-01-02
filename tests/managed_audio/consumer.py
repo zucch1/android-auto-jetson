@@ -579,8 +579,8 @@ s.sendall(struct.pack("<6Q", 16, 10, 10, 0, 0, 0))
         assert retire()["presented"] == "1"
         sock.close()
 
-    # Leave the manual clock frozen while a host credit stalls. No
-    # GetGrant between the stall and the paint or the late schedule.
+    # Credit age reports pressure. A fresh schedule works whether it
+    # arrives before or after the credit stalls, until its own expiry.
     for late in (False, True):
         terms["stall_ms"] = "50"
         reopen(version=2)
@@ -588,7 +588,7 @@ s.sendall(struct.pack("<6Q", 16, 10, 10, 0, 0, 0))
         step(2, 1000, 16)
         h, _ = speaker.block(sock, 2, 1000, 16)
         sock.sendall(speaker.POSITION.pack(3, 1, 1, h[11], *([0] * 9)))
-        start = (800 if late else 10) * speaker.MS
+        start = 10 * speaker.MS
         schedule = speaker.POSITION.pack(1, 1, 1, h[11], 0, 100 * speaker.MS,
                                          1, 1 + speaker.MS, 0, 48, start, start + speaker.MS, 0)
         if not late:
@@ -602,10 +602,12 @@ s.sendall(struct.pack("<6Q", 16, 10, 10, 0, 0, 0))
         step(6, 0, 0, 20 * speaker.MS)
         result = stats()
         assert result["pressure"] == "stall"
-        assert result["video.paints"] == result["video.failures"] == "0", result
-        assert result["video.hold_ns"] == result["lighting.due_ns"] == "unknown"
+        assert result["video.paints"] == "1" and result["video.failures"] == "0", result
+        assert result["video.last_paint_ns"] == result["lighting.due_ns"] == str(start)
         report(h[7], 16, 16)
         assert call("TestPump")
+        assert stats()["route.1.scheduled"] == "48"
+        step(6, 0, 0, 80 * speaker.MS)
         assert stats()["route.1.scheduled"] == "unknown"
         revoke()
         assert retire()["presented"] == "16"

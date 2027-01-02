@@ -159,8 +159,8 @@ public:
     void lighting(Id content) { cue_ = content; }
     explicit Timeline(std::function<bool()> live) : live_(std::move(live)) {}
 
-    // Host pressure can expire a schedule even while manual time stands
-    // still. Keep generation fences, but never revive pre-stall ranges.
+    // A report backlog or a closed link invalidates timing even while
+    // manual time stands still. Keep generation fences.
     bool refresh() {
         if (live_()) return true;
         if (changed && (!routes_[0].schedules.empty() || !routes_[1].schedules.empty() ||

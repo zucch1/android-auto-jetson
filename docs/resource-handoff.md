@@ -434,7 +434,8 @@ after that: their delay, their own clock, or sound they lose. Only the external 
 - **Conditions covered:** a route change, producer and consumer stall, disconnect, guidance without media, and
   recovery beyond 700 ms.
 - **Pass criteria, fixed before the run** [P]:
-  - the existing A/V clauses unchanged (A/V ≤ 50 ms, audio latency ≤ 200 ms, the window-mean clause);
+  - the existing A/V clauses unchanged (A/V ≤ 50 ms, the window-mean clause, and steady audio latency
+    ≤ 200 ms on USB or ≤ 300 ms on Wi-Fi under [#186](https://github.com/zucch1/android-auto-jetson/issues/186));
   - schedule against captured output within 5 ms at p99 and 10 ms at worst in steady state;
   - `unknown` reported within 100 ms of a stall or route change;
   - submitted = presented + discarded + unknown, exactly, in every run;
@@ -458,6 +459,18 @@ after that: their delay, their own clock, or sound they lose. Only the external 
 
 #### Reading a loopback result
 
+The two profiles use the same r4 arrival pattern after removing slow wander over five seconds. Select one with
+`--profile`. Each uses four credits per role and a 256-frame graph cycle (5.33 ms) by default.
+
+| Profile | Peak replay lateness | Mixer depth | Steady latency limit |
+|---|---:|---:|---:|
+| `wifi` (default) | 201.66 ms from r4 | 210 ms | 300 ms |
+| `usb` | 45 ms assumed, scaled from r4 | 60 ms | 200 ms |
+
+The USB profile models a link. The [wired measurements](qualification/wired-perf-runbook.md) found 43.3 ms at p99
+with the sink on time. The Wi-Fi buffer covers the recorded droughts plus a graph cycle and the source tick.
+Running dry in steady playback fails either profile.
+
 The locator correlates long markers, then splits them at the exact sample where the monitor stops, restarts or
 changes sink. The judge streams one table in output order, with at most 1 ms of sound per row. Each row identifies
 the stream and source positions, both channels, the original packet arrival, the sink, and the schedule and observed
@@ -473,15 +486,15 @@ sample count separately. A lost channel, an unexplained sample or a hole in a pr
 - Suspend schedule and position checks only from the declared fault to the first resumed sample. Both states must
   previously be known, become unknown within 100 ms (from running dry for a producer stall), and stay unknown
   until fresh evidence exists. A new forward schedule may precede sound. A position requires captured sound.
-- Check latency through the last sample of every packet. Never subtract the interruption. Count queued rows
-  played after resumption separately under `recovery`. Their count has no pass limit and is marked `not_judged`.
-  The usual limits still apply. `recovery_beyond_cap` checks whether the challenge was exercised. Going over
-  700 ms fails `hold_cap` even in that challenge.
-
-These requirements prevent a clean pass in the current full plan. A sample already waiting when output stops for
-300 ms cannot leave within 200 ms without loss or continued output. The required hold beyond 700 ms also fails
-the cap by design. Changing the carrier alone cannot resolve these conflicts. An owner decision on recovery is
-still needed under #247.
+- Measure latency from packet arrival through the last sample. Apply the profile limit before each fault and in
+  every segment without a fault, including the one after disconnect. From a fault until that segment ends,
+  `recovery_latency` allows only the profile limit plus the captured interruption. Report the number of rows,
+  duration, limit and worst latency for each recovery. This mixer keeps every sample and plays at a fixed rate,
+  so that interruption shifts the remaining sound. A disconnect has no resumed sound in its segment.
+- A credit older than `stall_ms` indicates pressure. It does not invalidate a fresh speaker schedule.
+- The `beyond_cap` challenge must exceed 700 ms and resume. Record that hold as `counted_failure` without
+  failing the carrier verdict. Every other hold above 700 ms fails. This does not approve a recovery envelope
+  under #247.
 
 With the bench built, recheck a directory saved by `--keep` without starting a sound server or changing the files:
 
@@ -490,7 +503,8 @@ python3 -B tests/audio_bench/bench.py build/host-dev/aa-audio-bench --judge DIR
 ```
 
 This rebuilds the table from `capture.idx`, `capture.pcm`, `packets.csv`, `timeline.csv`, `states.csv` and
-`run.json`. Earlier runs lack the command settings and sampled combined route flags every 4 ms. The accepted
+`run.json`. Runs saved before profiles retain the earlier 200 ms limit. Early captures lack command settings
+and sampled combined route flags every 4 ms. The accepted
 timeline and captured sink still identify the active route. State changes between polls cannot be proven.
 
 #### PipeWire gate

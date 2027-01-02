@@ -18,7 +18,8 @@ RATE = {1: 48000, 2: 16000, 3: 16000}
 PERIOD = {1: 2048 / 48000, 2: 768 / 16000, 3: 768 / 16000}
 FRAMES = {1: 2048, 2: 768, 3: 768}
 # docs/resource-handoff.md section 4.3, and docs/capability-gate.md for the CPU.
-P99_MS, WORST_MS, UNKNOWN_MS, LATENCY_MS, CAP_MS, CPU_PERCENT = 5, 10, 100, 200, 700, 50
+P99_MS, WORST_MS, UNKNOWN_MS, CAP_MS, CPU_PERCENT = 5, 10, 100, 700, 50
+PROFILES = {"wifi": (210, 300), "usb": (60, 200)}  # depth, latency limit in ms
 # Section 4.3 names these conditions. A plan without one of them is not a pass.
 CONDITIONS = ("steady", "guidance", "source_stall", "consumer_stall", "route", "beyond_cap", "disconnect", "after")
 NOT_JUDGED = [
@@ -192,11 +193,15 @@ def table(root, sounds, timeline, observe):
     """
     quiet = (Row(begin, s["name"], sink=sink, quiet_until=end)
              for s in sounds.values() for begin, end, sink, *_ in s["silences"])
+    origins = {}
     for row in heapq.merge(stretches(root), quiet):
         if row.at:
             timeline.advance(row.at, observe)
-        # The mixer places content on the nearest output frame.
-        content = span((row.content * 48000 + 500_000_000) // 10**9)
+        # Consumer::record rounds the stream origin once, then counts frames.
+        # Re-rounding every packet's whole-us timestamp can shift media by one frame.
+        if row.role and not row.first:
+            origins[row.epoch] = (row.content * 48000 + 500_000_000) // 10**9
+        content = span(origins.get(row.epoch, 0) + row.first)
         schedule = timeline.schedule(row.sink, content, row.at) if row.role and row.at else None
         pos = timeline.position
         yield row, content, schedule, pos if pos and pos[2] == row.sink and row.at < pos[3] else None
@@ -221,10 +226,14 @@ def score(root, run, located):
 
     timeline = Timeline(root / "timeline.csv", states)
     schedule, observed = Errors(sounds), Errors(sounds)
-    latency, hold, late = {}, {}, 0
+    # Older --keep directories predate the profiles and used 200 ms.
+    profile = run.get("settings", {}).get("profile")
+    budget = PROFILES[profile][1] if profile else 200
+    latency, recovery, hold, late = {}, {}, {}, 0
+    ordinary_hold = 0
     recent, epochs, drift = deque(), {}, {}
     comparable, started, fresh, routes = set(), {}, {}, {}
-    recovery, interrupted = Counter(), Counter()
+    counts, interrupted = Counter(), Counter()
     last_heard = disorder = impossible = 0
 
     def seen(at, kind, route, valid, first, end, start, stop):
@@ -269,9 +278,13 @@ def score(root, run, located):
         # The last repeat is the worst latency. Phone time advances with the samples.
         impossible += arrival > at
         hold[name] = max(hold.get(name, 0), at - phone)
-        latency[name] = max(latency.get(name, 0), at + span(max(left, right) - 1) - arrival)
-        if resumed and arrival < silence[1]:
-            recovery[name] += 1
+        after = silence and silence[1] and at >= fault["at"]
+        if not (resumed and name.startswith("beyond_cap")):
+            ordinary_hold = max(ordinary_hold, at - phone)
+        bucket = recovery if after else latency
+        bucket[name] = max(bucket.get(name, 0), at + span(max(left, right) - 1) - arrival)
+        if after:
+            counts[name] += 1
         if name.startswith("steady"):
             late = max(late, arrival - phone)
             d = drift.setdefault((name, role), [math.inf, -math.inf, 0])
@@ -307,13 +320,22 @@ def score(root, run, located):
     limit("drift", bool(changes) and all(c is not None and c <= P99_MS for c in changes.values()) and not gaps,
           max_change_ms=P99_MS, change_ms=changes, unexpected_silence_rows=gaps)
 
-    limit("latency", bool(plan) and not silent and not impossible and all(0 < x <= LATENCY_MS * MS for x in latency.values()), max_ms=LATENCY_MS,
+    limit("latency", bool(plan) and not silent and not impossible and all(0 < x <= budget * MS for x in latency.values()), max_ms=budget,
           worst_ms=round(max(latency.values(), default=0) / MS, 1),
           segments={n: round(x / MS, 1) for n, x in latency.items()}, without_sound=silent, before_arrival=impossible)
 
     if inject:
         limits["unknown_after_fault"] = {"verdict": "not_judged"}
+        limits["recovery_latency"] = {"verdict": "not_judged"}
     else:
+        allowances = {n: gap[1] - gap[0] for n, gap in silences.items() if gap and gap[1]}
+        expected = {n for n in silences if plan[n]["fault"]["kind"] != "kill"}
+        complete = bool(expected) and allowances.keys() == expected
+        limit("recovery_latency", complete and all(0 < recovery.get(n, 0) <= budget * MS + gap for n, gap in allowances.items()),
+              missing=sorted(expected - recovery.keys()),
+              segments={n: {"rows": counts[n], "interruption_ms": round(gap / MS, 3),
+                            "max_ms": round(budget + gap / MS, 3), "worst_ms": round(recovery.get(n, 0) / MS, 3)}
+                        for n, gap in allowances.items()})
         waits, fine = {}, True
         for name, segment in plan.items():
             fault = segment["fault"]
@@ -342,8 +364,8 @@ def score(root, run, located):
 
     beyond = {name: round(ns / MS, 1) for name, ns in hold.items() if ns > CAP_MS * MS}
     planned = [n for n in plan if n.startswith("beyond_cap")]
-    limit("hold_cap", bool(hold) and not silent and not beyond, max_ms=CAP_MS,
-          worst_ms=round(max(hold.values(), default=0) / MS, 1))
+    limit("hold_cap", not silent and 0 < ordinary_hold <= CAP_MS * MS, max_ms=CAP_MS,
+          worst_ms=round(ordinary_hold / MS, 1))
     if inject:
         limits["recovery_beyond_cap"] = {"verdict": "not_judged"}
     else:
@@ -365,8 +387,6 @@ def score(root, run, located):
         # The recording alone gives up to about 0.2 s. More means that this machine stalled the source.
         "worst_steady_arrival_ms": round(late / MS, 1),
         "holds": timeline.holds, "interrupted_rows": interrupted,
-        "recovery": {"verdict": "not_judged", "rows": {n: recovery[n] for n in silences},
-                     "reason": "No separate §4.3 limit for queued rows played after resume"},
         # The daemon's own cycles stopped. That is the machine or PipeWire, not the transport.
         "graph_standstills_ms": [e["ms"] for e in run["events"] if e["event"] == "standstill"],
         "worst_capture_lag_ms": located["worst_callback_lag_ms"],

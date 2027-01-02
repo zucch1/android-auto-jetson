@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Loopback bench for the managed audio transport (docs/resource-handoff.md section 4.3).
 
-    bench.py build/host-dev/aa-audio-bench --transport socket|pipewire [--seconds N]
+    bench.py build/host-dev/aa-audio-bench --transport socket|pipewire [--profile wifi|usb] [--seconds N]
     bench.py build/host-dev/aa-audio-bench --judge DIR
 
 A recorded arrival pattern drives the slice 1-3 prototype over one transport into
@@ -263,7 +263,7 @@ class Bench:
         for n in (1, 2):
             self.session.link(f"aab-sink-{n}:monitor", f"aab-tap-{n}:")
         self.source = self.spawn("source", self.root, o.transport,
-                                 ROOT / f"tests/fixtures/audio/{o.trace}.txt", o.window, o.block)
+                                 ROOT / f"tests/fixtures/audio/{o.trace}.txt", o.window, o.block, o.profile)
         self.start_consumer()
         rounds = [""] if not o.seconds else ["-1", "-2"]
         if o.inject:
@@ -297,11 +297,11 @@ def main():
     mode.add_argument("--transport", choices=("socket", "pipewire"))
     mode.add_argument("--judge", type=Path, help="rebuild evidence from --keep without playback")
     parser.add_argument("--seconds", type=int, default=0, help="steady playback of a long run")
-    parser.add_argument("--trace", choices=("r1", "r4", "r6"), default="r4", help="recorded arrival pattern")
-    parser.add_argument("--depth-ms", type=int, default=120, help="mixer buffer")
+    parser.add_argument("--profile", choices=tuple(judge.PROFILES), default="wifi",
+                        help="wifi uses r4 as recorded, usb assumes r4 scaled to 45 ms peak lateness")
     parser.add_argument("--window", type=int, default=4, help="AAP credits per role; with 1 the prototype cannot keep up, as it returns a credit once heard")
     parser.add_argument("--block", type=int, default=8192, help="largest PCM block in bytes")
-    parser.add_argument("--quantum", type=int, default=0, help="force the graph's cycle, in frames")
+    parser.add_argument("--quantum", type=int, default=256, help="force the graph's cycle, in frames")
     parser.add_argument("--inject", choices=tuple(INJECT),
                         help="check the judge: succeed only if it fails this fault")
     parser.add_argument("--keep", type=Path, help="keep the raw files in this new directory")
@@ -309,7 +309,9 @@ def main():
     options.program = options.program.resolve()
     if options.seconds < 0 or (options.inject and options.seconds):
         parser.error("--seconds takes a positive duration, and not with --inject")
-    settings = {key: getattr(options, key) for key in ("transport", "trace", "depth_ms", "window", "block", "quantum", "seconds")}
+    options.trace = "r4"
+    options.depth_ms, _ = judge.PROFILES[options.profile]
+    settings = {key: getattr(options, key) for key in ("transport", "profile", "trace", "depth_ms", "window", "block", "quantum", "seconds")}
     settings["long_enough_for_section_4_3"] = options.seconds >= 9000
     if options.judge and (options.keep or options.inject or options.seconds):
         parser.error("--judge takes only the saved directory and program")
@@ -350,8 +352,7 @@ def main():
         required = {INJECT[options.inject]}
         if options.inject == "route":
             required.add("observed_position")
-        # The unmodified replay also runs dry during its recorded drought.
-        return 0 if required <= failed <= required | {"drift"} else 1
+        return 0 if required == failed else 1
     return 0 if result["verdict"] == "pass" else 1
 
 

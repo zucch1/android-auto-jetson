@@ -90,7 +90,7 @@ class Source {
 
     static Id period(unsigned i) { return i ? mono_frames * Id{1'000'000'000} / 16000 : media_frames * Id{1'000'000'000} / rate; }
 
-    void load(const std::string& path) {
+    void load(const std::string& path, bool usb) {
         std::ifstream file(path);
         std::vector<double> at{0};
         for (double gap; file >> gap;) at.push_back(at.back() + gap);
@@ -105,6 +105,11 @@ class Source {
             const auto from = at.begin() + static_cast<long>(i - std::min(i, around));
             const auto to = at.begin() + static_cast<long>(std::min(at.size(), i + around + 1));
             late_.push_back(static_cast<Id>(at[i] - *std::min_element(from, to)));
+        }
+        if (usb) {
+            const auto peak = *std::max_element(late_.begin(), late_.end());
+            if (!peak) std::exit(2);
+            for (auto& delay : late_) delay = delay * (45 * ms) / peak;
         }
     }
 
@@ -323,10 +328,10 @@ class Source {
     }
 
 public:
-    Source(const std::string& dir, bool pipewire, const std::string& trace, unsigned window, unsigned block)
+    Source(const std::string& dir, bool pipewire, const std::string& trace, unsigned window, unsigned block, bool usb)
         : dir_(dir), pipewire_(pipewire), window_(window), block_(block), playback_(window),
           packets_(dir + "/packets.csv"), timeline_(dir + "/timeline.csv"), states_(dir + "/states.csv") {
-        load(trace);
+        load(trace, usb);
         playback_.before_report = [this] { advance(); };  // it may be newer than this tick
         playback_.timeline.changed = [this](Id kind, Id route, const managed::Range& r) {
             const auto at = [&](Id t) { return kind == 1 || kind == 2 ? base_ + t : 0; };
@@ -355,7 +360,7 @@ public:
 };
 } // namespace
 
-int source(const std::string& dir, bool pipewire, const std::string& trace, unsigned window, unsigned block) {
-    return Source(dir, pipewire, trace, window, block).run();
+int source(const std::string& dir, bool pipewire, const std::string& trace, unsigned window, unsigned block, bool usb) {
+    return Source(dir, pipewire, trace, window, block, usb).run();
 }
 } // namespace bench

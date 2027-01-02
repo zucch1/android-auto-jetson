@@ -95,7 +95,7 @@ void open_stream(pw_stream*& slot, pw_loop* loop, const StreamSpec& spec, const 
 // A carrier's buffers and metadata, once its format is known.
 void carrier_params(pw_stream* stream, const spa_pod* format);
 
-int source(const std::string& dir, bool pipewire, const std::string& trace, unsigned window, unsigned block);
+int source(const std::string& dir, bool pipewire, const std::string& trace, unsigned window, unsigned block, bool usb);
 int consumer(const std::string& dir, bool pipewire, unsigned depth_ms, const std::string& inject);
 int capture(const std::string& dir);
 int locate(const std::string& dir);

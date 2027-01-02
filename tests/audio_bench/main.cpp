@@ -82,8 +82,8 @@ int main(int argc, char** argv) {
     if (args.size() < 2) return 2;
     pw_init(nullptr, nullptr);
     const auto number = [&](std::size_t i) { return static_cast<unsigned>(std::stoul(args.at(i))); };
-    if (args[0] == "source" && args.size() == 6)
-        return bench::source(args[1], args[2] == "pipewire", args[3], number(4), number(5));
+    if (args[0] == "source" && args.size() == 7)
+        return bench::source(args[1], args[2] == "pipewire", args[3], number(4), number(5), args[6] == "usb");
     if (args[0] == "consumer" && args.size() == 5)
         return bench::consumer(args[1], args[2] == "pipewire", number(3), args[4]);
     if (args[0] == "capture") return bench::capture(args[1]);
