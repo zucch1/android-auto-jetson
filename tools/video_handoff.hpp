@@ -11,6 +11,7 @@
 #include <aa/config/ContentMargins.hpp>
 #include <aa/core/Result.hpp>
 #include <aa/ipc/LocationSource.hpp>
+#include <aa/ipc/SharedFd.hpp>
 #include <aa/core/Time.hpp>
 #include <aa/ipc/IdrRecovery.hpp>
 #include <aa/ipc/VideoChannel.hpp>
@@ -49,6 +50,9 @@ enum class VideoHandoffKind : std::uint32_t {
     location = 8,
     location_clear = 9,
     navigation_focus = 10,
+    // Managed mode: the worker's end of the sound relay (audio_relay.hpp), one
+    // descriptor. The first packet of a worker.
+    audio = 11,
 };
 
 // kind = insets: the request id, the stream width and height it was checked
@@ -128,6 +132,7 @@ struct VideoHandoffEvent final {
     std::optional<core::Location> location{};
     bool phone_navigation_focus{true};
     bool location_provider{};
+    ipc::SharedFd audio{};
 };
 
 [[nodiscard]] inline bool send_video_handoff_bytes(int channel_fd, const void* data, std::size_t size,
@@ -187,6 +192,11 @@ struct VideoHandoffEvent final {
     if (!send_video_handoff_screen(fd, generation, open_token)) return false;
     sent = generation;
     return true;
+}
+
+[[nodiscard]] inline bool send_video_handoff_audio(int channel_fd, int relay_fd) noexcept {
+    const VideoHandoffPacket packet{static_cast<std::uint32_t>(VideoHandoffKind::audio), 0, 0, 0};
+    return relay_fd >= 0 && send_video_handoff_bytes(channel_fd, &packet, sizeof(packet), relay_fd);
 }
 
 [[nodiscard]] inline bool send_video_handoff_keyframe(int channel_fd) noexcept {
@@ -454,6 +464,11 @@ struct VideoHandoffEvent final {
         close_all();
         if (sent != 1) return Error{ErrorCode::transport_io};
         return VideoHandoffEvent{VideoHandoffKind::location_clear};
+    }
+    if (packet.kind == static_cast<std::uint32_t>(VideoHandoffKind::audio) && fd_count == 1) {
+        VideoHandoffEvent event{VideoHandoffKind::audio};
+        event.audio = ipc::SharedFd{received_fds[0]};
+        return event;
     }
     if (packet.kind == static_cast<std::uint32_t>(VideoHandoffKind::keyframe) && fd_count == 0) {
         return VideoHandoffEvent{VideoHandoffKind::keyframe, std::nullopt, {}};

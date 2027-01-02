@@ -149,10 +149,7 @@ def receiver():
                 say({"event": "input_forwarded", "ok": "true"})
             touches = s["touches"]
             if s["session"] and ticks % 5 == 0 and not ("sound_stops" in FAULTS and not s["visible"]):
-                if s["transport"] == "wireless":
-                    s["sound"] = s.get("sound", 0) + 2048
-                else:
-                    say({"event": "audio_chunks", "count": ticks})
+                s["sound"] = s.get("sound", 0) + 2048
             if "receiver_dies" in FAULTS and worker and ticks > 60:
                 os._exit(9)
     if worker:

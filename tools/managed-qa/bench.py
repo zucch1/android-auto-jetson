@@ -601,13 +601,9 @@ class Bench:
 
     def audio(self):
         """How much phone sound the receiver has taken, 0 without sound."""
-        if self.radio:
-            # Handed to infotainment. Nothing here takes the `audio` grant, so all of it is counted as
-            # ungranted frames (docs/audio-handoff.md).
-            return int(self.grantor.resources()["audio.ungranted.media"])
-        # The wired worker still plays it, and counts blocks.
-        counts = [event.get("count", 0) for event in self.receiver.events("audio_chunks")]
-        return counts[-1] if counts else 0
+        # Nothing here takes the `audio` grant, so all of it is counted as ungranted frames
+        # (docs/audio-handoff.md).
+        return int(self.grantor.resources()["audio.ungranted.media"])
 
     def audio_faults(self):
         """Events of a sound path that was opened again or failed."""

@@ -6,6 +6,8 @@
 #include "../day_night_event.hpp"
 #include "../json_stdout.hpp"
 #include "../RunRecord.hpp"
+#include "../audio_relay.hpp"
+#include "../managed_audio.hpp"
 #include "../media_playout_options.hpp"
 #include "../video_capabilities.hpp"
 #include "../video_handoff.hpp"
@@ -457,6 +459,19 @@ service_descriptors(const aa::input::CapabilityDescriptor &input,
 
 using aa::app::register_av_sinks;
 using aa::app::service_audio_completions;
+
+using PhoneAudio = aa::tools::PhoneAudio<aa::tools::AudioRelayClient>;
+
+// A credit comes back from the supervisor while the phone waits for it, so the
+// wait on USB is short then. Otherwise it only has to notice a focus answer.
+aa::core::Result<bool> receive_with_relay(aa::app::WiredSession &session, PhoneAudio &sound,
+                                          const VideoOutlet &video) {
+    const std::chrono::milliseconds wait{sound.owes() || video.has_pending() ? 5 : 20};
+    auto received = session.poll_transport(aa::core::Deadline::Clock::now() + wait);
+    sound.poll();
+    if (auto serviced = sound.service(session); !serviced) return serviced.error();
+    return received;
+}
 
 aa::core::Result<bool> receive_with_audio(aa::app::WiredSession &session,
                                          ConcreteAudioRenderWorker &audio,
@@ -979,12 +994,18 @@ int receiver_session(int argc, char **argv, ResumableControl &resumable) {
         audio_backend,
         aa::core::Nanoseconds{playout.audio_playout_ms * 1'000'000LL},
         aa::core::Nanoseconds{playout.audio_catch_up_watermark_ms * 1'000'000LL});
-    ConcreteAudioRenderWorker audio_sink{audio_config};
-    const auto opened = audio_sink.ready();
+    // Managed (docs/audio-handoff.md): the supervisor hands the sound on. No
+    // sound output is opened here, whatever fails.
+    aa::tools::AudioRelayClient audio_relay;
+    std::optional<PhoneAudio> phone_audio;
+    std::optional<ConcreteAudioRenderWorker> audio_sink;
+    if (managed_screen_gate) phone_audio.emplace(audio_relay, 1U, log_line_nonblocking);
+    else audio_sink.emplace(audio_config);
+    const auto opened = audio_sink ? audio_sink->ready() : aa::core::Result<void>{};
     // Run provenance (#60, #80): log the sink selection (including any refusal
     // cause) before failing closed on startup.
-    if (const auto report = audio_sink.sink_report();
-        opened || !report.cause.empty() || !report.candidates.empty()) {
+    if (const auto report = audio_sink ? audio_sink->sink_report() : aa::audio::SinkReport{};
+        audio_sink && (opened || !report.cause.empty() || !report.candidates.empty())) {
         log_sink_selected(report, "open");
     }
     if (!opened) {
@@ -1038,6 +1059,9 @@ int receiver_session(int argc, char **argv, ResumableControl &resumable) {
     session_config.lifecycle.wired_reconnect = Milliseconds{reconnect_ms};
     session_config.input_enabled = true;
     session_config.input = input;
+    if (phone_audio) {
+        session_config.on_audio_focus = [&phone_audio](auto type) { return phone_audio->phone_focus(type); };
+    }
     if (test_live_ui_config) {
         session_config.on_video_ui_config = [](aa::channels::AvSink::UiConfigEvent event,
                                               const aa::protocol::VideoUiConfig& config) {
@@ -1114,8 +1138,12 @@ int receiver_session(int argc, char **argv, ResumableControl &resumable) {
     VideoOutlet video_outlet{log_line_nonblocking, log_media};
     std::chrono::milliseconds video_hold{};
     bool follow_audio_playout = false;
-    aa::tools::configure_video_hold(video_outlet, audio_sink, playout, follow_audio_playout,
-                                    video_hold);
+    if (audio_sink) {
+        aa::tools::configure_video_hold(video_outlet, *audio_sink, playout, follow_audio_playout,
+                                        video_hold);
+    } else {
+        video_hold = aa::tools::configure_idle_hold(video_outlet, playout);
+    }
     if (follow_audio_playout || video_hold.count() > 0) {
         try {
             video_outlet.start_release_timer();
@@ -1125,7 +1153,7 @@ int receiver_session(int argc, char **argv, ResumableControl &resumable) {
         }
     }
     log_line(aa::tools::media_policy_json("wired_media_policy", playout,
-                                          audio_sink.credit_window(), follow_audio_playout,
+                                          audio_sink ? audio_sink->credit_window() : 1U, follow_audio_playout,
                                           video_hold));
     video_outlet.set_idr_recovery({
         [&session] { return session.video_projecting(); },
@@ -1162,7 +1190,12 @@ int receiver_session(int argc, char **argv, ResumableControl &resumable) {
     aa::channels::MicrophoneSink microphone_sink{[&session](std::vector<std::byte> payload) {
         return session.send_channel_payload(aa::protocol::ChannelRole::microphone, std::move(payload));
     }};
-    if (!register_av_sinks(session, video_outlet, audio_sink).has_value() ||
+    const auto av_sinks = [&]() -> aa::core::Result<void> {
+        if (audio_sink) return register_av_sinks(session, video_outlet, *audio_sink);
+        if (auto video = session.register_av_sink(aa::protocol::ChannelRole::video, video_outlet); !video) return video;
+        return phone_audio->register_sinks(session);
+    }();
+    if (!av_sinks.has_value() ||
         !session.register_sink(aa::protocol::ChannelRole::microphone, microphone_sink).has_value() ||
         !session.register_sink(aa::protocol::ChannelRole::input, input_sink).has_value() ||
         !session.register_sink(aa::protocol::ChannelRole::sensors, sensor_sink).has_value()) {
@@ -1328,6 +1361,11 @@ int receiver_session(int argc, char **argv, ResumableControl &resumable) {
                 g_running.store(false);
                 break;
             }
+            if (event.value().kind == aa::tools::VideoHandoffKind::audio) {
+                // Only as the first packet, so before the session thread runs.
+                if (!audio_relay.connected()) audio_relay.adopt(std::move(event.value().audio));
+                continue;
+            }
             if (event.value().kind == aa::tools::VideoHandoffKind::navigation_focus) {
                 managed_phone_focus.store(event.value().phone_navigation_focus);
                 continue;
@@ -1391,18 +1429,31 @@ int receiver_session(int argc, char **argv, ResumableControl &resumable) {
     if (video_handoff_fd >= 0) {
         drain_video_handoff(Milliseconds{0});
     }
+    if (phone_audio && !audio_relay.connected()) {
+        log_line("{\"event\":\"err\",\"detail\":\"audio_relay\"}");
+        return 3;
+    }
     aa::core::CancellationSource reconnect_stop;
     aa::transport::AoaRecovery recovery;
     recovery.reset_status = log_reset;
     bool runtime_failed = false;
 
     auto service_control = [&] {
-        if (const auto error = audio_sink.failure()) {
+        if (phone_audio && g_running.load() && audio_relay.failure()) {
+            const aa::Error error{*audio_relay.failure()};
+            session_failed.store(true);
+            g_running.store(false);
+            (void)session.fail(error);
+            log_line_nonblocking("{\"event\":\"err\",\"detail\":\"audio_relay\",\"code\":\"" +
+                                 std::string{aa::to_string(error.code())} + "\"}");
+            return true;
+        }
+        if (const auto error = audio_sink ? audio_sink->failure() : std::nullopt) {
             session_failed.store(true);
             g_running.store(false);
             (void)session.fail(*error);
             log_line_nonblocking(audio_failure_event_json(
-                "audio_sink_failure", error->code(), audio_sink.failure_context()));
+                "audio_sink_failure", error->code(), audio_sink->failure_context()));
             return true;
         }
         control.checkpoint();
@@ -1416,6 +1467,16 @@ int receiver_session(int argc, char **argv, ResumableControl &resumable) {
             return true;
         }
         return false;
+    };
+
+    const auto service_sound = [&] {
+        if (audio_sink) return service_audio_completions(session, *audio_sink);
+        phone_audio->poll();
+        return phone_audio->service(session);
+    };
+    const auto poll_error = [&](aa::ErrorCode code) {
+        return audio_sink ? poll_error_json(code, session, *audio_sink)
+                          : poll_error_json(code, session.last_reject(), session.last_queue_rejection());
     };
 
     aa::ipc::VideoSelectionWatchdog selection_watchdog{};
@@ -1465,7 +1526,7 @@ int receiver_session(int argc, char **argv, ResumableControl &resumable) {
                                  std::to_string(dropped) + "}");
         };
         if (auto focus = screen_gate.service(generation, session, video_outlet, set_input); !focus) {
-            log_line_nonblocking(poll_error_json(focus.error().code(), session, audio_sink));
+            log_line_nonblocking(poll_error(focus.error().code()));
         }
         const bool input_retired = !managed_screen_gate ||
             (!input_endpoint_live.load(std::memory_order_acquire) &&
@@ -1480,7 +1541,7 @@ int receiver_session(int argc, char **argv, ResumableControl &resumable) {
         if (auto held = video_outlet.release_held(); !held) {
             session_failed.store(true);
             g_running.store(false);
-            log_line_nonblocking(poll_error_json(held.error().code(), session, audio_sink));
+            log_line_nonblocking(poll_error(held.error().code()));
             if (!session.failure()) {
                 (void)session.fail(held.error());
             }
@@ -1493,7 +1554,7 @@ int receiver_session(int argc, char **argv, ResumableControl &resumable) {
             if (auto flushed = video_outlet.service_pending(); !flushed) {
                 session_failed.store(true);
                 g_running.store(false);
-                log_line_nonblocking(poll_error_json(flushed.error().code(), session, audio_sink));
+                log_line_nonblocking(poll_error(flushed.error().code()));
                 if (!session.failure()) {
                     (void)session.fail(flushed.error());
                 }
@@ -1593,7 +1654,7 @@ int receiver_session(int argc, char **argv, ResumableControl &resumable) {
         if (!video_outlet.idr_dispatching() && g_forced_keyframe.exchange(false)) {
             const auto idr = video_outlet.request_idr_forced("settings_apply");
             if (!idr) {
-                log_line_nonblocking(poll_error_json(idr.error().code(), session, audio_sink));
+                log_line_nonblocking(poll_error(idr.error().code()));
                 if (idr.error().code() == aa::ErrorCode::channel_focus_restore_failed) {
                     session_failed.store(true);
                     g_running.store(false);
@@ -1607,7 +1668,7 @@ int receiver_session(int argc, char **argv, ResumableControl &resumable) {
                 session_failed.store(true);
                 g_running.store(false);
             }
-            log_line_nonblocking(poll_error_json(pending.error().code(), session, audio_sink));
+            log_line_nonblocking(poll_error(pending.error().code()));
             if (session.failure()) {
                 return false;
             }
@@ -1622,7 +1683,7 @@ int receiver_session(int argc, char **argv, ResumableControl &resumable) {
                     session_failed.store(true);
                     g_running.store(false);
                 }
-                log_line_nonblocking(poll_error_json(idr.error().code(), session, audio_sink));
+                log_line_nonblocking(poll_error(idr.error().code()));
                 if (fatal) {
                     if (!session.failure()) {
                         (void)session.fail(idr.error());
@@ -1675,6 +1736,7 @@ int receiver_session(int argc, char **argv, ResumableControl &resumable) {
         if (session.sending_goodbye()) return;
         if (!g_running.load()) stop_link();
         control.checkpoint();
+        if (phone_audio) phone_audio->poll();
         if (in_receive_poll && !session.failure() && g_running.load()) {
             if (!session.outbound_in_progress()) {
                 if (auto focus = sync_navigation(); !focus) {
@@ -1856,13 +1918,13 @@ int receiver_session(int argc, char **argv, ResumableControl &resumable) {
             aa::core::Result<void> audio_service{};
             {
                 std::lock_guard lock(session_mutex);
-                audio_service = service_audio_completions(session, audio_sink);
+                audio_service = service_sound();
                 if (service_control()) {
                     break;
                 }
                 session.tick();
                 if (audio_service) {
-                    audio_service = service_audio_completions(session, audio_sink);
+                    audio_service = service_sound();
                 }
                 if (session.failure()) {
                     session_failed.store(true);
@@ -1902,7 +1964,8 @@ int receiver_session(int argc, char **argv, ResumableControl &resumable) {
                 if (!audio_service) return audio_service.error();
                 if (auto focus = sync_navigation(); !focus) return focus.error();
                 in_receive_poll = true;
-                auto result = receive_with_audio(session, audio_sink, &video_outlet);
+                auto result = audio_sink ? receive_with_audio(session, *audio_sink, &video_outlet)
+                                         : receive_with_relay(session, *phone_audio, video_outlet);
                 in_receive_poll = false;
                 return result;
             }();
@@ -1917,7 +1980,7 @@ int receiver_session(int argc, char **argv, ResumableControl &resumable) {
                     break;
                 }
                 if (polled) {
-                    if (auto serviced = service_audio_completions(session, audio_sink); !serviced) {
+                    if (auto serviced = service_sound(); !serviced) {
                         polled = serviced.error();
                     }
                 }
@@ -1930,7 +1993,7 @@ int receiver_session(int argc, char **argv, ResumableControl &resumable) {
                     if (!g_running.load()) {
                         break;
                     }
-                    log_line_nonblocking(poll_error_json(code, session, audio_sink));
+                    log_line_nonblocking(poll_error(code));
                     // A managed worker owns one StartSession. It cannot see
                     // a new supervisor barrier while reopening USB on its own.
                     if (!managed_screen_gate && !session.failure() &&
@@ -1979,7 +2042,11 @@ int receiver_session(int argc, char **argv, ResumableControl &resumable) {
         // session mutex (the input thread and video recovery take it).
         control.drain_persistence();
         std::lock_guard lock(session_mutex);
-        audio_sink.stop();
+        if (audio_sink) audio_sink->stop();
+        if (phone_audio) {
+            phone_audio->end();
+            log_line_nonblocking(audio_relay.turnaround_json());
+        }
         (void)control.finish();
         stop_link();
         session.tick();
@@ -2122,8 +2189,8 @@ int receiver_session(int argc, char **argv, ResumableControl &resumable) {
     if (bus) bus->service().report_navigation_request(std::nullopt);
     input_thread.join();
 
-    if (auto finished = audio_sink.finish(); !finished) {
-        log_line_nonblocking(audio_failure_event_json("audio_finish", finished.error().code(), audio_sink.failure_context()));
+    if (auto finished = audio_sink ? audio_sink->finish() : aa::core::Result<void>{}; !finished) {
+        log_line_nonblocking(audio_failure_event_json("audio_finish", finished.error().code(), audio_sink->failure_context()));
         runtime_failed = true;
     }
 
@@ -2146,7 +2213,7 @@ int receiver_session(int argc, char **argv, ResumableControl &resumable) {
              ",\"input_dropped\":" + std::to_string(input_queue.dropped()) +
              // Compare with the silence limit; -1 means no ping was answered (#504).
              ",\"slowest_ping_ms\":" + std::to_string(session.slowest_ping().value_or(std::chrono::milliseconds{-1}).count()) + "}");
-    recorded_run.totals.add_sound(audio_sink.final_account());
+    if (audio_sink) recorded_run.totals.add_sound(audio_sink->final_account());
     recorded_run.totals.pictures_dropped = video_outlet.dropped();
     // With what was still queued.
     recorded_run.totals.input_dropped = input_queue.set_visible(false) + input_unsent;

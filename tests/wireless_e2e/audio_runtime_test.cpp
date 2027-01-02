@@ -527,6 +527,7 @@ struct RuntimeFixture final {
     std::optional<ipc::DayNightSettings> day_night;
     // The supervisor's runtime settings (#221) when a test sets them before start().
     std::optional<ipc::RuntimeSettings> runtime_settings;
+    ipc::AudioControl audio_control;
     std::optional<aa::tools::ManagedAudio> handoff;
     std::unique_ptr<wr::Media> media;
     std::unique_ptr<app::WirelessReceiver> receiver;
@@ -643,7 +644,7 @@ struct RuntimeFixture final {
         diagnostics = std::make_unique<aa::diagnostics::Diagnostics>(*diag_out);
         phones = std::make_unique<aa::trust::PairingPolicy>(store, trust_clock);
         if (use_managed_audio) {
-            handoff.emplace(audio::kWirelessCreditWindow, [](const std::string& line) { wr::log_line(line); });
+            handoff.emplace(audio_control, audio::kWirelessCreditWindow, [](const std::string& line) { wr::log_line(line); });
             media = std::make_unique<wr::Media>(*handoff, aa::tools::kWirelessVideoCreditWindow, diagnostic_timing);
         } else {
             media = std::make_unique<wr::Media>(*audio_worker, aa::tools::kWirelessVideoCreditWindow,
@@ -678,7 +679,7 @@ struct RuntimeFixture final {
                                    {}, nullptr, false,
                                    day_night ? &*day_night : nullptr,
                                    managed_wifi ? &*managed_wifi : nullptr,
-                                   handoff ? &handoff->control() : nullptr});
+                                   handoff ? &audio_control : nullptr});
         ASSERT_TRUE(bus_res);
         bus = std::move(bus_res).value();
         if (screen_token_source) {

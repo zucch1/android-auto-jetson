@@ -133,6 +133,12 @@ std::uint64_t AudioControl::begin_session(std::uint32_t window, Time now) {
     return session_;
 }
 
+std::uint64_t AudioControl::begin_session(std::uint32_t window, Time now, AudioPhone phone) {
+    end_session(0, now); // the last one still speaks to its own phone
+    phone_ = std::move(phone);
+    return begin_session(window, now);
+}
+
 void AudioControl::end_session(std::uint64_t session, Time now) {
     if (!session_ || (session && session != session_)) return;
     set_state("unattached", "session_ended");
@@ -170,14 +176,14 @@ void AudioControl::waive_waiting(bool credited) {
 }
 
 bool AudioControl::deliver(std::uint64_t session, Byte role, std::uint64_t token,
-                           std::uint64_t phone_us, Bytes pcm, Time now) {
+                           std::uint64_t phone_us, Bytes pcm, Time now, Time arrived) {
     if (!valid_role(role) || pcm.empty() || pcm.size() % frame_bytes(role) ||
         pcm.size() / frame_bytes(role) > largest(role))
         return false;
     Delivery item;
     item.token = token;
     item.phone_us = phone_us;
-    item.arrival = ns(now);
+    item.arrival = ns(std::min(now, arrived));
     item.frames = static_cast<U32>(pcm.size() / frame_bytes(role));
     if (!session_ || session != session_) {
         waive(role, item, false);

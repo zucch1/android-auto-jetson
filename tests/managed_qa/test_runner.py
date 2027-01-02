@@ -590,8 +590,8 @@ class RealPrograms(Fixture):
     def test_row_5_with_the_real_grantor_and_display(self):
         self.run_rows("5", make_bench=ScriptedBench)
         status = {check["check"]: check["status"] for check in self.result["rows"][0]["checks"]}
-        # The scripted phone has no sound, and this display decodes in software.
-        self.assertEqual({name for name in status if status[name] != "PASS"}, {"sound", "gpu"},
+        # This display decodes in software.
+        self.assertEqual({name for name in status if status[name] != "PASS"}, {"gpu"},
                          json.dumps(self.result["rows"], indent=1))
 
     def test_the_real_display_comes_back_after_the_receiver_closed_its_video(self):
