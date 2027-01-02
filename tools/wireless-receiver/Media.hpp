@@ -205,9 +205,10 @@ struct Media final {
         audio->begin_session();
         return app::register_av_sinks(session, video, *audio, video_max_unacked);
     }
-    // Sound needs the session's thread soon: the phone may get a credit back.
+    // Sound needs the session's thread soon: the phone may get a credit back,
+    // or, in managed mode, an old endpoint is retiring while the next link comes up.
     [[nodiscard]] bool audio_pending() const {
-        return managed_audio ? managed_audio->active() : audio->outstanding() != 0;
+        return managed_audio ? managed_audio->pending() : audio->outstanding() != 0;
     }
 private:
     Media(audio::AudioRenderWorker* worker, tools::ManagedAudio* handoff,

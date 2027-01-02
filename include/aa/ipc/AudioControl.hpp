@@ -79,7 +79,8 @@ public:
     void stop(std::uint64_t session, audio::Byte role, Time now);
     void phone_focus(std::uint64_t session, std::uint32_t type, Time now);
     // Reads reports, sends, checks deadlines. Call when descriptor() is
-    // readable and at least every 20 ms.
+    // readable and at least every 20 ms. One exception: the Wi-Fi goodbye after
+    // a session may take about 250 ms. That delays only the retirement proof.
     void poll(Time now);
     [[nodiscard]] int descriptor() const noexcept;
     [[nodiscard]] std::uint64_t session() const noexcept { return session_; }

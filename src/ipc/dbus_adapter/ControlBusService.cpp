@@ -9,6 +9,7 @@
 #include "BusWire.hpp"
 #include "DropDiagnostic.hpp"
 
+#include <array>
 #include <cerrno>
 #include <chrono>
 #include <algorithm>
@@ -200,7 +201,8 @@ ControlBusService& ControlBusService::operator=(ControlBusService&& other) noexc
     return *this;
 }
 
-core::Result<std::size_t> ControlBusService::cycle(core::Milliseconds idle_interval) {
+core::Result<std::size_t> ControlBusService::cycle(core::Milliseconds idle_interval,
+                                                   std::span<const int> wake) {
     if (!impl_ || impl_->closed || !impl_->connection.has_value()) {
         return Error{ErrorCode::transport_closed};
     }
@@ -212,8 +214,10 @@ core::Result<std::size_t> ControlBusService::cycle(core::Milliseconds idle_inter
     const int limit = static_cast<int>(idle_interval.count < 0 ? 1000 :
                                        std::min<std::int64_t>(idle_interval.count, 1000));
     if (impl_->connection->native_handle() < 0) return Error{ErrorCode::transport_closed};
-    ::pollfd descriptor{impl_->connection->native_handle(), POLLIN, 0};
-    const int ready = ::poll(&descriptor, 1, limit);
+    std::array<::pollfd, 4> descriptors{{{impl_->connection->native_handle(), POLLIN, 0}}};
+    const auto extra = std::min(wake.size(), descriptors.size() - 1);
+    for (std::size_t i = 0; i < extra; ++i) descriptors[i + 1] = {wake[i], POLLIN, 0};
+    const int ready = ::poll(descriptors.data(), static_cast<::nfds_t>(extra + 1), limit);
     if (ready < 0) {
         if (errno == EINTR) {
             return std::size_t{0};
@@ -225,6 +229,7 @@ core::Result<std::size_t> ControlBusService::cycle(core::Milliseconds idle_inter
         ++impl_->idle_refreshes;
         return std::size_t{0};
     }
+    if (!descriptors[0].revents) return std::size_t{0};
     auto message = impl_->connection->read_message();
     if (!message.has_value()) {
         if (message.error().code() == ErrorCode::transport_message_dropped) {

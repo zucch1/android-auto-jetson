@@ -1090,12 +1090,14 @@ struct ManagedSound {
     std::vector<std::pair<std::uint32_t, bool>> focus;
     std::uint64_t grant{}, session{};
     std::int64_t last_ping{1000};
+    std::array<std::size_t, 256> acks{}; // for the other channels
+    std::function<void(app::WiredSession&, bool)> before_service{}; // on the receiver's thread
 
     void start() {
         f.managed_selection = f.use_managed_audio = true;
         f.video_policy.active_transport = ipc::ProjectionTransport::wireless;
         f.keep_running = [this](auto, const auto&) { return f.bus->service().selected_session().has_value(); };
-        ASSERT_NO_FATAL_FAILURE(f.start(Clock::now() + 40s));
+        ASSERT_NO_FATAL_FAILURE(f.start(Clock::now() + 40s, before_service));
         ASSERT_TRUE(f.backend->wait_authorized(1));
         auto connected = PhonePeer::connect(f.port);
         ASSERT_TRUE(connected);
@@ -1151,7 +1153,10 @@ struct ManagedSound {
             } else if (message.channel == 0 && message.payload.size() > 2 && message.payload[1] == std::byte{19}) {
                 focus.emplace_back(static_cast<std::uint32_t>(message.payload[3]),
                                    message.payload.size() > 5 && message.payload[5] == std::byte{1});
-            } else if (message.channel == 0) {
+            } else if (message.channel != 0) {
+                acks[message.channel] += message.payload.size() > 1 && message.payload[0] == std::byte{0x80} &&
+                                         message.payload[1] == std::byte{4};
+            } else {
                 const auto pong = proto::decode_ping_response(message.payload);
                 answered = pong && pong.value().timestamp == id;
             }
@@ -1227,6 +1232,21 @@ TEST(WirelessManagedAudio, SoundReachesAudiodAndEveryCreditReturnsOnce) {
     EXPECT_EQ(audiod.heard[1], s.said);
     EXPECT_EQ(s.credited, 100U);
     EXPECT_EQ(audiod.streams.size(), 1U);
+
+    // Guidance and system sound, 16 kHz mono, in their own roles.
+    for (const std::uint8_t role : {std::uint8_t{2}, std::uint8_t{3}}) {
+        const auto channel = static_cast<std::uint8_t>(99 + role);
+        ASSERT_TRUE(s.tell(0, proto::encode(proto::ChannelOpenRequest{0, proto::ServiceKey{channel}}).value()));
+        ASSERT_TRUE(s.tell(channel, proto::encode(proto::AvSinkSetup{}).value()));
+        ASSERT_TRUE(s.tell(channel, proto::encode(proto::AvSinkStart{role, 0}).value()));
+        const std::vector<std::byte> voice(1024 * 2, std::byte{role});
+        for (std::size_t i = 1; i <= 3; ++i) {
+            ASSERT_TRUE(s.tell(channel, av_data_msg(9'000'000 + i * 64'000, voice)));
+            ASSERT_TRUE(s.until([&] { s.hear(); audiod.read(); return s.acks[channel] == i &&
+                                          audiod.heard[role].size() == i * voice.size(); }));
+        }
+        EXPECT_EQ(audiod.heard[role], std::vector<ipc::audio::Byte>(3 * voice.size(), role));
+    }
     audiod.present_all();
     s.expect_responsive();
 
@@ -1251,6 +1271,10 @@ TEST(WirelessManagedAudio, SoundReachesAudiodAndEveryCreditReturnsOnce) {
     s.expect_balanced(t, 100 * ManagedSound::kFrames);
     EXPECT_EQ(s.number(t, "media.presented"), 100 * ManagedSound::kFrames);
     EXPECT_EQ(t.at("media.phone_loss"), "none");
+    for (const std::string role : {"guidance", "system"}) {
+        EXPECT_EQ(s.number(t, role + ".submitted"), 3 * 1024U);
+        EXPECT_EQ(s.number(t, role + ".presented"), 3 * 1024U);
+    }
 }
 
 TEST(WirelessManagedAudio, SoundWithoutAGrantIsAcknowledgedAndCounted) {
@@ -1308,6 +1332,7 @@ TEST(WirelessManagedAudio, FocusIsTheControllersAndARevokeTellsThePhoneFirst) {
 
 TEST(WirelessManagedAudio, AStalledAudiodHoldsUpNobodyAndLosesNothing) {
     ManagedSound s;
+    std::size_t pictures{};
     ASSERT_NO_FATAL_FAILURE(s.start());
     ASSERT_NO_FATAL_FAILURE(s.take_grant());
     auto audiod = s.attach();
@@ -1315,7 +1340,11 @@ TEST(WirelessManagedAudio, AStalledAudiodHoldsUpNobodyAndLosesNothing) {
         SCOPED_TRACE(stall.count());
         const auto began = Clock::now();
         const auto before = s.deliveries;
+        const auto shown = s.acks[99];
         while (Clock::now() - began < stall) {
+            if (s.acks[99] == pictures) {
+                ASSERT_TRUE(s.tell(99, av_data_msg(1'000'000 + ++pictures * 33'333, {std::byte{0}})));
+            }
             // In real time: 2048 frames every 42.7 ms.
             if (Clock::now() - began > (s.deliveries - before) * 42'667us) (void)s.speak();
             ASSERT_NO_FATAL_FAILURE(s.expect_responsive());
@@ -1324,6 +1353,7 @@ TEST(WirelessManagedAudio, AStalledAudiodHoldsUpNobodyAndLosesNothing) {
         const auto t = s.totals(s.grant);
         EXPECT_EQ(t.at("media.phone_loss"), stall > 2s ? "possible" : "none");
         EXPECT_EQ(s.outstanding, stall > 2s ? ManagedSound::kWindow : s.outstanding);
+        EXPECT_GT(s.acks[99] - shown, static_cast<std::size_t>(stall / 50ms)) << "video was held up";
         ASSERT_TRUE(s.until([&] {
             audiod.read();
             audiod.present_all();
@@ -1395,6 +1425,64 @@ TEST(WirelessManagedAudio, ARestartedChannelIsNotPaidForTheOneBefore) {
     s.hear();
     EXPECT_EQ(s.credited, 1U);
     EXPECT_EQ(s.old_credits, 0U);
+}
+
+TEST(WirelessManagedAudio, ARestartedChannelIsANewStream) {
+    ManagedSound s;
+    ASSERT_NO_FATAL_FAILURE(s.start());
+    ASSERT_NO_FATAL_FAILURE(s.take_grant());
+    auto audiod = s.attach();
+    const auto all_heard = [&] {
+        return s.until([&] { s.hear(); audiod.read(); return !s.outstanding && audiod.heard[1].size() == s.said.size(); });
+    };
+    ASSERT_NO_FATAL_FAILURE(s.speak_all(5));
+    ASSERT_TRUE(all_heard());
+    ASSERT_TRUE(s.tell(100, proto::encode(proto::AvSinkStop{}).value()));
+    ASSERT_TRUE(s.tell(100, proto::encode(proto::AvSinkStart{++s.stream, 0}).value()));
+    ASSERT_NO_FATAL_FAILURE(s.speak_all(3));
+    ASSERT_TRUE(all_heard());
+    EXPECT_EQ(audiod.heard[1], s.said);
+    ASSERT_EQ(audiod.streams.size(), 2U);
+    const auto& first = audiod.streams.begin()->second;
+    const auto& second = audiod.streams.rbegin()->second;
+    EXPECT_EQ(first.end, 1U);
+    EXPECT_EQ(first.frames, 5 * ManagedSound::kFrames);
+    EXPECT_EQ(second.end, 0U);
+    EXPECT_EQ(second.frames, 3 * ManagedSound::kFrames);
+    audiod.present_all();
+    ASSERT_TRUE(s.until([&] { return s.number(s.totals(s.grant), "media.held") == 0; }));
+    const auto t = s.totals(s.grant);
+    s.expect_balanced(t, 8 * ManagedSound::kFrames);
+    EXPECT_EQ(s.number(t, "media.presented"), 8 * ManagedSound::kFrames);
+}
+
+TEST(WirelessManagedAudio, AnUnattachedGrantIsRevokedOnlyOnceThePhoneWasTold) {
+    ManagedSound s;
+    std::atomic<int> revoke{0}; // 1 asks for it, 2 when done
+    ipc::ResourceState unwritten{};
+    // Just before the receiver writes to the phone: the old grant's gain still
+    // waits there when the revoke comes.
+    s.before_service = [&](app::WiredSession&, bool) {
+        if (revoke != 1) return;
+        auto& service = s.f.bus->service();
+        auto& grants = *service.resource_grants();
+        auto& control = s.f.handoff->control();
+        EXPECT_TRUE(control.set_focus(ManagedSound::kCore, s.grant, s.session, 1));
+        control.poll(Clock::now());
+        EXPECT_TRUE(grants.revoke_resource(service.registered_consumer(), ManagedSound::kCore, "audio", s.grant, 5000,
+                                           "other_app", Clock::now()));
+        for (int i = 0; i < 3; ++i) control.poll(Clock::now());
+        unwritten = grants.state_of(ipc::ResourceKind::audio);
+        revoke = 2;
+    };
+    ASSERT_NO_FATAL_FAILURE(s.start());
+    ASSERT_NO_FATAL_FAILURE(s.take_grant());
+    revoke = 1;
+    ASSERT_TRUE(s.until([&] { s.hear(); return revoke == 2 && !s.focus.empty(); }));
+    EXPECT_EQ(unwritten, ipc::ResourceState::revoking) << "released before the phone was told";
+    EXPECT_TRUE(s.until([&] { return s.totals(s.grant).at("state") == "released"; }));
+    s.hear();
+    EXPECT_EQ(s.focus.back(), (std::pair<std::uint32_t, bool>{3, true}));
 }
 
 TEST(WirelessManagedAudio, AnOversizeDeliveryEndsThePhoneSession) {

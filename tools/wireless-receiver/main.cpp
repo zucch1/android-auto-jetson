@@ -558,7 +558,8 @@ int run_managed(const Options& options, trust::ApprovedPhoneStore& store, helper
     };
     Supervisor supervisor{SupervisorPorts{
         [&](core::Milliseconds wait) -> core::Result<void> {
-            if (auto step = bus.value().cycle(wait); !step) return step.error();
+            const std::array<int, 1> wake{audio_control.descriptor()};
+            if (auto step = bus.value().cycle(wait, wake); !step) return step.error();
             return {};
         },
         [&]() -> ipc::ControlService& { return bus.value().service(); },
