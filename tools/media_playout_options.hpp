@@ -177,6 +177,16 @@ inline void configure_video_hold(wired_receiver::VideoOutlet& video,
     }
 }
 
+// Managed mode: infotainment schedules the sound, and video doesn't follow that
+// schedule yet (audio.handoff.video=idle). It is held for a fixed time.
+inline std::chrono::milliseconds configure_idle_hold(wired_receiver::VideoOutlet& video,
+                                                     PlayoutOptions& options) {
+    options.video_pacing = false; // needs the schedule
+    const auto hold = video_delay(options.video_delay_ms, options.audio_playout_ms);
+    video.set_presentation_delay(hold);
+    return hold;
+}
+
 [[nodiscard]] inline std::string media_policy_json(std::string_view event_name,
                                                    const PlayoutOptions& options,
                                                    std::uint32_t audio_max_unacked,

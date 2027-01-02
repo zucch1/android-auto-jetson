@@ -149,7 +149,10 @@ def receiver():
                 say({"event": "input_forwarded", "ok": "true"})
             touches = s["touches"]
             if s["session"] and ticks % 5 == 0 and not ("sound_stops" in FAULTS and not s["visible"]):
-                say({"event": "audio_chunks", "count": ticks})
+                if s["transport"] == "wireless":
+                    s["sound"] = s.get("sound", 0) + 2048
+                else:
+                    say({"event": "audio_chunks", "count": ticks})
             if "receiver_dies" in FAULTS and worker and ticks > 60:
                 os._exit(9)
     if worker:
@@ -215,7 +218,7 @@ def fields(s):
         outcome = "unproven" if time.monotonic() > s["missed"] else "revoking"
     return {"barrier": s["barrier"], "barrier.outcome": outcome, "barrier.unproven": "", **radio,
             "screen.gate": "open" if gate(s) else "closed", "screen.grant": s["screen"] or s["ended"],
-            "screen.attachment": s["attached"], "screen.retiring_attachment": s["retiring"]}
+            "audio.ungranted.media": s.get("sound", 0), "screen.attachment": s["attached"], "screen.retiring_attachment": s["retiring"]}
 
 
 def grantor():

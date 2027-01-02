@@ -1,10 +1,10 @@
 # Audio handoff: Android Auto's separate streams to infotainment's `audiod` (#235, #269)
 
-> **Status: draft. The §11 PR 1 library and silent consumer exist, and PR 2: [aa-scripted-phone](scripted-phone.md#managed-sound)
-> offers it in managed mode. No receiver does yet.** The transport, our registration-bound `AF_UNIX`
-> `SOCK_SEQPACKET` socket, is **provisional until the loopback bench verdict**
-> ([#557](https://github.com/zucch1/android-auto-jetson/pull/557)). The contract is **frozen only after one external
-> line capture** passes on it (§12). Until then a receiver offers it only under a draft key (§2).
+> **Status: draft. Of §11, PR 1 and PR 2 exist, and the Wi-Fi half of PR 3.** [aa-scripted-phone](scripted-phone.md#managed-sound)
+> and the uninstalled `aa-qa-*` programs offer it in managed mode. Over USB the `aa-qa-*` programs still play the sound
+> themselves. **The transport is settled** (2027-01-01): our registration-bound `AF_UNIX` `SOCK_SEQPACKET` socket passed
+> the 2.5 h loopback bench on the Jetson (§9). The contract is **frozen only after one external line capture** passes
+> on it (§12). Until then a receiver offers it only under a draft key (§2).
 
 In managed mode infotainment lends Android Auto (AA) the sound. AA hands over media, guidance and system sound
 separately and unmixed, and `audiod` plays them. This document is meant to be enough to build either side without
@@ -717,16 +717,26 @@ failure at any size, until the owner decides otherwise.
 **The bench's 200 ms is another limit.** RH §4.3 sets it for the loopback, whatever the arrival pattern. It says
 nothing about the 300 ms of a live Wi-Fi run.
 
-**About the 196.8 ms.** The 2.5 h bench run on the Jetson peaked there with a depth of 120 ms. It passes, but read it
-with care:
+**The loopback bench passed** on the Jetson on 2027-01-01: 2.5 h with the recorded Wi-Fi arrivals `r4` (up to 202 ms
+late), a depth of 210 ms and 4 credits, 9000 s of steady playback between two rounds of faults. #235 has the record.
 
-- **120 ms is not a USB depth.** It leaves 27 ms for drift and the device. The bench played a Wi-Fi arrival pattern
-  (default `r4`) against the USB limit.
-- **The excess was never removed.** That mixer has no rate correction, so a late first delivery stays in the delay for
-  good. That would explain the 34 ms above 120 + 42.7, but the result doesn't break it down. `audiod` must correct its
-  rate.
+| Measured | Result | Allowed |
+|---|---|---|
+| Schedule against observed position, p99 and worst | 0.56 ms, 0.56 ms | 5 ms, 10 ms |
+| Latency without a fault, worst | 258.2 ms | 300 ms |
+| Latency after a fault, worst beyond the interruption | 192 ms | 300 ms |
+| Drift within a steady segment | 0.06 ms | 5 ms |
+| `unknown` after a fault, worst | 75.8 ms | 100 ms |
+| Accounting | Exact | Exact |
+
+Read it with care:
+
+- **USB has no long run.** Its profile passed three short ones, worst 122.3 ms of 200 ms.
+- **A null sink has no device delay and no clock of its own.** The 45 and 40 ms of the last stage above are not in
+  these numbers, and no phone, receiver or mixer of infotainment took part.
 - **It leaves time out.** The bench stamps arrival when AA takes the delivery, after any wait for a credit
-  (`Source::deliver`). And its sink is a null sink, with no device delay.
+  (`Source::deliver`).
+- The deliberate 1.2 s stall held video for 1296 ms. That is a failure of the 700 ms cap (§10) and waits for #247.
 
 ## 10. Recovery after a stall
 
@@ -764,7 +774,7 @@ Four PRs, then the freeze.
 |---|---|---|
 | PR 1 | Nothing | Library and test tool |
 | PR 2 | `audio.handoff.draft=1`, `video=idle` | Only `aa-scripted-phone` |
-| PR 3 | The same: **PCM only**, A/V is not judged | Also the `aa-qa-*` programs |
+| PR 3 | The same: **PCM only**, A/V is not judged | Also the `aa-qa-*` programs, over Wi-Fi first, then USB |
 | PR 4 | `video=follows` | The same programs |
 | Freeze | `audio.handoff=3`, draft keys gone | The same. Needs the live checks of §12 |
 | Production | Managed mode in installed programs | RH row 10, after the freeze |
@@ -811,9 +821,15 @@ relay, then the [scripted phone](scripted-phone.md#managed-sound) and the granto
 
 ### PR 3. The real transports
 
-- **Code:** the managed path in `aa-wireless-receiver` and, with the fd and the shared count page over the handoff
-  channel, in the wired worker. Managed code no longer opens an `AudioRenderWorker`. Today both do, so a managed test
-  run plays through `pulsesink`. Sound without a grant is acknowledged and counted.
+In two parts. **Wi-Fi is done:** `tools/managed_audio.hpp` joins the phone session to `AudioControl`, and the managed
+path opens no `AudioRenderWorker`. **USB is next.** Until then the managed wired worker plays through `pulsesink`, and a
+USB session has no audio session: `audio.session` stays 0 and `OpenAudio` fails `StaleState`.
+
+- Sound without a grant is acknowledged and counted.
+- Until PR 4, Wi-Fi video is held for the receiver's own fixed time: 120 ms, or the saved `wireless.video_delay_ms`.
+  The grant's `idle_hold_ms` is checked but not used yet, and `wireless.video_pacing` does nothing.
+- **Code, USB:** the fd and the shared count page over the handoff channel, and no `AudioRenderWorker` in the managed
+  worker.
 - **Tests:** the real supervisor and worker with a scripted link; worker killed at each step, and between `send` and
   the note of its result; `audiod` stalled 0.3, 1.2 and 6 s, and the control bus still answering within its bounds; a
   check that no `aa-*` client appears in PipeWire in managed mode; the whole standalone audio suite and the wired
@@ -836,7 +852,8 @@ change the prototype's timing.
 
 ## 12. Live checks, in order
 
-1. **Loopback on the Jetson**, 2.5 h, with PR 4's code. Limits of RH §4.3.
+1. **Loopback on the Jetson**, 2.5 h, with PR 4's code. Limits of RH §4.3. The run of 2027-01-01 (§9) chose the
+   transport. This one checks PR 4's timing.
 2. **A26 over USB, then Wi-Fi**, with infotainment's `audiod`:
    - music, a prompt and a system sound reach the right roles, which role Maps uses, and the delivery size of each;
    - latency, A/V, no loss, underruns, 30 minutes each, then 2 h on Wi-Fi;
@@ -849,16 +866,15 @@ change the prototype's timing.
 4. Then **freeze**: `audio.handoff=3`, the draft key goes, this document moves into the integration contract. Row 10
    follows.
 
-If the loopback verdict goes against the socket, §§1, 4 and 6–10 stand. PCM then moves to PipeWire, under the rules
-found in #557, and the socket still carries the reverse records. Step 3 needs a USB sound card with a stereo line
+The loopback settled the transport, so PCM over PipeWire isn't pursued further. Step 3 needs a USB sound card with a stereo line
 input and a cable from the monitor's audio output (or an HDMI audio extractor) from the owner.
 
 ## 13. Decided here, and open
 
 Already settled elsewhere: no loss under a live grant, and only a revoke or the session's end cancels (RH §4.3 point
 6, #247). A controller crash ends the session (RH §8 Q1). Wi-Fi has 300 ms (#186). Infotainment owns mix, focus and
-route (2026-11-30, #269). The microphone is off in v1 (RH §8 Q4). The transport is chosen on the loopback and captured
-externally before the freeze (2026-12-31).
+route (2026-11-30, #269). The microphone is off in v1 (RH §8 Q4). The transport was chosen on the loopback
+(the socket, 2027-01-01) and is captured externally before the freeze.
 
 **One question for the owner, not urgent.** After a stall of more than 2 s, may infotainment restart the sound on its
 own, with a short silence and the late part dropped and counted?

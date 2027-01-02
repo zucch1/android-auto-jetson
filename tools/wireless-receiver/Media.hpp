@@ -12,6 +12,7 @@
 #include <aa/config/VideoProfiles.hpp>
 #include <aa/diagnostics/Diagnostics.hpp>
 #include <aa/diagnostics/StdoutLog.hpp>
+#include "../managed_audio.hpp"
 #include "../media_playout_options.hpp"
 #include "../wired-receiver/VideoOutlet.hpp"
 #include <atomic>
@@ -153,7 +154,9 @@ private:
 // current session instead of capturing an address that recovery can invalidate.
 struct Media final {
     wired_receiver::VideoOutlet video;
-    audio::AudioRenderWorker& audio;
+    // One of them: AA's own sound output, or infotainment in managed mode.
+    audio::AudioRenderWorker* audio{};
+    tools::ManagedAudio* managed_audio{};
     channels::InputSink input;
     input::CapabilityDescriptor capabilities{input::CapabilityDescriptor::bench_defaults()};
     std::function<core::Result<void>(protocol::ChannelRole, std::vector<std::byte>)> send;
@@ -167,8 +170,11 @@ struct Media final {
     explicit Media(audio::AudioRenderWorker& audio_worker,
                    std::uint32_t video_credit_window = aa::tools::kWirelessVideoCreditWindow,
                    bool diagnostic_timing = false)
-        : video(log_line_nonblocking, log_media, diagnostic_timing), audio(audio_worker),
-          video_max_unacked(video_credit_window), diagnostic_timing_(diagnostic_timing) {}
+        : Media(&audio_worker, nullptr, video_credit_window, diagnostic_timing) {}
+    explicit Media(tools::ManagedAudio& handoff,
+                   std::uint32_t video_credit_window = aa::tools::kWirelessVideoCreditWindow,
+                   bool diagnostic_timing = false)
+        : Media(nullptr, &handoff, video_credit_window, diagnostic_timing) {}
     app::WirelessLink::Config config(
         std::vector<protocol::VideoProfile> profiles = aa::config::default_video_profiles()) {
         using protocol::ChannelRole;
@@ -182,25 +188,32 @@ struct Media final {
         }
         config.session.input = capabilities;
         config.session.on_video_start = [this] { return video.request_startup_idr(); };
+        if (managed_audio) {
+            config.session.on_audio_focus = [this](auto type) { return managed_audio->phone_focus(type); };
+        }
         config.services = service_descriptors(capabilities, std::move(profiles));
         config.sinks = {{ChannelRole::input, &input}, {ChannelRole::sensors, &sensors},
             {ChannelRole::microphone, &microphone}};
         return config;
     }
-    // --video-delay-ms match (N1): hold video for the offset audio really
-    // plays with (audio_write_completed's playout_offset_ns), not the
-    // configured buffer: a phone delivering in groups makes audio play later
-    // than the buffer, and the hold follows. `fallback` (the configured
-    // depth) holds video until the first playout audio write and after a
-    // second without one (a pause without a stop message).
-    void match_video_to_audio(std::chrono::nanoseconds fallback) {
-        aa::tools::match_video_to_audio(video, audio, fallback);
-    }
     core::Result<void> bind(app::WiredSession& session) {
-        audio.begin_session();
-        return app::register_av_sinks(session, video, audio, video_max_unacked);
+        if (managed_audio) {
+            if (auto done = session.register_av_sink(protocol::ChannelRole::video, video, video_max_unacked); !done)
+                return done;
+            return managed_audio->register_sinks(session);
+        }
+        audio->begin_session();
+        return app::register_av_sinks(session, video, *audio, video_max_unacked);
+    }
+    // Sound needs the session's thread soon: the phone may get a credit back.
+    [[nodiscard]] bool audio_pending() const {
+        return managed_audio ? managed_audio->active() : audio->outstanding() != 0;
     }
 private:
+    Media(audio::AudioRenderWorker* worker, tools::ManagedAudio* handoff,
+          std::uint32_t video_credit_window, bool diagnostic_timing)
+        : video(log_line_nonblocking, log_media, diagnostic_timing), audio(worker), managed_audio(handoff),
+          video_max_unacked(video_credit_window), diagnostic_timing_(diagnostic_timing) {}
     bool diagnostic_timing_;
 };
 } // namespace aa::wireless_receiver
