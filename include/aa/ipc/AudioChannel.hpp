@@ -132,7 +132,7 @@ class Ledger {
     };
     bool room(Byte role) const;
     void fold(U64 id);
-    U32 capacity_, window_;
+    U64 capacity_, window_;
     bool retiring_{}, shutdown_{};
     U64 highest_{};
     Input input_;
