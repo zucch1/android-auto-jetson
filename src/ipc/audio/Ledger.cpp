@@ -164,6 +164,17 @@ bool Ledger::next_session() {
     retiring_ = shutdown_ = false;
     return true;
 }
+bool Ledger::set_window(U32 window) {
+    if ((window != 1 && window != 4) || !entries_.empty() ||
+        std::any_of(roles_.begin(), roles_.end(), [](const Role &r) { return r.owed != 0; }))
+        return false;
+    window_ = window;
+    return true;
+}
+U64 Ledger::withheld_ns(Byte role, U64 now) const {
+    const auto &r = roles_[valid_role(role) ? role : 0];
+    return r.withheld_ns + (r.since && now > *r.since ? now - *r.since : 0);
+}
 void Ledger::shutdown_write() {
     retire();
     shutdown_ = true;

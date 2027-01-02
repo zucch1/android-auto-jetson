@@ -90,6 +90,16 @@ MessageWriter& MessageWriter::error_name(std::string_view value) {
     return *this;
 }
 
+MessageWriter& MessageWriter::put_descriptor(SharedFd fd) {
+    descriptor_ = std::move(fd);
+    pad_to(fields_, 8);
+    push_u8(fields_, static_cast<std::uint8_t>(HeaderField::unix_fds));
+    push_signature(fields_, "u");
+    pad_to(fields_, 4);
+    push_u32(fields_, 1);
+    return put_u32(0);
+}
+
 void MessageWriter::field_string(HeaderField field, std::string_view value) {
     const std::string_view type = field == HeaderField::path ? "o" : "s";
     pad_to(fields_, 8);

@@ -32,7 +32,7 @@ from typing import Final
 
 TOOL: Final[Path] = Path(__file__).resolve().parents[2] / "tools" / "ipc" / "dbus_contract.py"
 CONTRACT: Final[str] = "docs/dbus/org.custom.AndroidAutoReceiver1.xml"
-CONTRACT_SEMVER: Final[str] = "1.31.0"
+CONTRACT_SEMVER: Final[str] = "1.32.0"
 PASS_SUMMARY: Final[str] = "dbus-contract PASS interface=org.custom.AndroidAutoReceiver1"
 METHOD_NAMES: Final[tuple[str, ...]] = (
     "RegisterConsumer", "UnregisterConsumer", "StartProjection", "StopProjection",
@@ -47,6 +47,7 @@ METHOD_NAMES: Final[tuple[str, ...]] = (
     "ApplySettingsNow", "GetApplyStatus",
     "GetRuntimeSettings", "SetRuntimeSetting", "ResetRuntimeSetting", "SetScreenVisible", "SetLocationProvider", "PushLocation", "SetNavigationFocus", "GetNavigationFocus",
     "GetResources", "GrantResource", "RefuseResource", "RevokeResource", "GetGrant", "ReleaseAll", "ResumeGrants", "StartSession", "ListAttachedPhones", "ConfirmScreenRetired", "AdoptBondedPhone", "LookupPhone", "ReportVideoSupport",
+    "OpenAudio", "ConfirmAudioRetired", "ReplyAudioFocus", "SetAudioFocus",
 )
 PROBE_SOURCE: Final[str] = """#include <aa/ipc/dbus_contract.generated.hpp>
 #include <cstdio>
@@ -177,7 +178,7 @@ def case_real_check(root: Path) -> int:
     if result.returncode != 0:
         print(f"real-check: expected exit 0\n{result.stdout}{result.stderr}")
         return 1
-    if PASS_SUMMARY not in result.stdout or f"methods={len(METHOD_NAMES)} signals=8 properties=1" not in result.stdout:
+    if PASS_SUMMARY not in result.stdout or f"methods={len(METHOD_NAMES)} signals=10 properties=1" not in result.stdout:
         print(f"real-check: missing PASS summary\n{result.stdout}")
         return 1
     return 0

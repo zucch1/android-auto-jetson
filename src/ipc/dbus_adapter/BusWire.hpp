@@ -11,6 +11,7 @@
 
 #include <aa/core/Result.hpp>
 #include <aa/core/SecretScope.hpp>
+#include <aa/ipc/SharedFd.hpp>
 
 #include <cstddef>
 #include <cstdint>
@@ -60,6 +61,10 @@ public:
     MessageWriter& body_signature(std::string_view value);
     MessageWriter& reply_serial(std::uint32_t value);
     MessageWriter& error_name(std::string_view value);
+    // One descriptor travels with the message: the header field, and its index
+    // 0 as the next `h` of the body. send_message() passes the descriptor.
+    MessageWriter& put_descriptor(SharedFd fd);
+    [[nodiscard]] const SharedFd& descriptor() const noexcept { return descriptor_; }
 
     MessageWriter& put_u32(std::uint32_t value);
     MessageWriter& put_u64(std::uint64_t value);
@@ -85,6 +90,7 @@ public:
 private:
     void field_string(HeaderField field, std::string_view value);
 
+    SharedFd descriptor_{};
     std::vector<std::uint8_t> fields_{};
     std::vector<std::uint8_t> body_{};
 };
@@ -102,6 +108,8 @@ struct ParsedMessage final {
     std::string error_name{};
     std::string signature{};
     std::vector<std::uint8_t> body{};
+    // The first descriptor that came with it, on a connection that asked for them.
+    SharedFd descriptor{};
 };
 
 // Strict byte cursor with wire alignment and typed reads.

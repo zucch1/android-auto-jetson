@@ -1,13 +1,13 @@
 <!-- SPDX-License-Identifier: GPL-3.0-or-later -->
 # Android Auto Infotainment Integration Contract
 
-- **Contract version:** `1.26.1`
-- **Receiver D-Bus contract:** `org.custom.AndroidAutoReceiver1` (`1.31.0`)
+- **Contract version:** `1.27.0`
+- **Receiver D-Bus contract:** `org.custom.AndroidAutoReceiver1` (`1.32.0`)
 - **System helper D-Bus contract:** `org.custom.AndroidAutoSystemHelper1` (`1.10.0`)
 - **Video socket ABI:** `AF_UNIX` `SOCK_SEQPACKET`, protocol version `1` (data header v1 / v2 profile-bearing)
 - **Input socket ABI:** `AF_UNIX` `SOCK_SEQPACKET`, protocol version `1`
 
-Document version `1.26.1` covers receiver `1.31.0` and helper `1.10.0`, including [managed Bluetooth keep-profile](#managed-bluetooth) (#535), [approving a phone on a slow disk](#approving-a-phone-on-a-slow-disk) (#90), [driving limits](#driving-limits) (#431), [saving on a slow disk](#saving-on-a-slow-disk) (#392), the [controlled restart in managed mode](#controlled-restart-in-managed-mode) (#495), [automatic GPU video](#automatic-video) (#186), the 1080p60 offer for [`nvdec_cpu`](#1080p60-with-nvdec_cpu) (#483), [touch scaling in the receiver](#display-geometry-and-input-mapping) (#486), [managed wired approval](#managed-wired-approval) (#455), [managed sleep](#managed-sleep), [token-bound managed input admission](#managed-screen-gate-and-two-consumers) (#441) and [managed Bluetooth](#managed-bluetooth) (#269).
+Document version `1.27.0` covers receiver `1.32.0` and helper `1.10.0`, including the draft [audio handoff](#audio-handoff-draft) (#235), [managed Bluetooth keep-profile](#managed-bluetooth) (#535), [approving a phone on a slow disk](#approving-a-phone-on-a-slow-disk) (#90), [driving limits](#driving-limits) (#431), [saving on a slow disk](#saving-on-a-slow-disk) (#392), the [controlled restart in managed mode](#controlled-restart-in-managed-mode) (#495), [automatic GPU video](#automatic-video) (#186), the 1080p60 offer for [`nvdec_cpu`](#1080p60-with-nvdec_cpu) (#483), [touch scaling in the receiver](#display-geometry-and-input-mapping) (#486), [managed wired approval](#managed-wired-approval) (#455), [managed sleep](#managed-sleep), [token-bound managed input admission](#managed-screen-gate-and-two-consumers) (#441) and [managed Bluetooth](#managed-bluetooth) (#269).
 
 This document is the versioned integration boundary between `zucch1/android-auto-jetson` (Android Auto receiver, AA) and `zucch1/infotainment` (Mazda6 head unit, on the Jetson at `~/Desktop/infotainment`). `tools/contract/check_integration.py` enforces agreement between this document and the in-tree source for the contract SemVer and section structure, receiver and system-helper D-Bus XML and C++ identity constants (`Contract.hpp`, `BusService.hpp`), custom receiver error names and max D-Bus message size, AF_UNIX video/input framing constants, the documented field offsets in the video-frame, input and limits encoders plus the video-frame decoder's timestamp read, and socket paths; for the helper's `aa-system-helper.service` it enforces the single-valued `[Service]`/`[Unit]`/`[Install]` directives it names (service user/group, `ExecStart`, `StateDirectory`, `LimitCORE`, `NoNewPrivileges`, `Requires=`/`After=dbus.service`, `WantedBy=multi-user.target`) and the **effective** `UnsetEnvironment=` list (a later empty assignment resets it); for `aa-receiver.service` it checks the documented session and restart directives in Section 5; for `org.custom.AndroidAutoSystemHelper.conf` it enforces the **effective** policy — evaluated in document order, last matching rule wins — as default-deny for reference plus a root-only `own` allow, and fails closed on any policy shape it does not model; and it requires every in-tree backticked file path to exist. It does not verify every decoder field offset or the ordering of decoder reads (the encode/decode round trip is covered by the video codec and input socket unit tests under tests/, not by this checker), wildcard D-Bus rules or top-level directives other than `<policy>` such as `<include>`/`<includedir>` (both rejected as unsupported), the unit hardening directives outside the checks above, D-Bus policy rules outside that modelled shape or bus-name scope, or any behavioural prose, runtime sequence, or external `zucch1/infotainment` checklist item — those are reviewed manually.
 
@@ -47,7 +47,7 @@ Control and status only. Audio, video, and every other high-rate stream stay off
 | Service name | `org.custom.AndroidAutoReceiver` |
 | Object path | `/org/custom/AndroidAutoReceiver` |
 | Interface | `org.custom.AndroidAutoReceiver1` |
-| Contract SemVer | `1.31.0` |
+| Contract SemVer | `1.32.0` |
 | Authority XML | `docs/dbus/org.custom.AndroidAutoReceiver1.xml` |
 | Schema validator | `tools/ipc/dbus_contract.py` (`tools/ipc/dbus_contract_schema.py`) |
 | Max message bytes | `65536` (`64 KiB`, `kMaxMessageBytes` in `src/ipc/dbus_adapter/BusWire.hpp`) |
@@ -84,6 +84,8 @@ Receiver `1.29.0` (#431) keeps Android Auto's typing and screens unlocked while 
 Receiver `1.30.0` (#90) answers a wired `ConfirmPhonePairing` within about 250 ms when the disk stalls, with the new `Error.ApprovalPending`, instead of holding the call and every other call until the disk recovers. See [Approving a phone on a slow disk](#approving-a-phone-on-a-slow-disk). Release note for `1.30.0`: a consumer must not treat this error as a refusal. Wait for the pairing outcome. No D-Bus member is added.
 
 Receiver `1.31.0` (#535, with helper `1.10.0`) keeps the Android Auto Bluetooth RFCOMM profile registered in managed mode after its first grant and refuses connections per connection while no `bluetooth` grant is live, instead of calling `UnregisterProfile` on revoke, session end, receiver end or registration loss (avoiding the kernel 6.8 `rfcomm` deadlock when a phone connects as the listening socket closes). Release note for `1.31.0`: a `bluetooth` release is proven when helper `1.10.0` confirms `GetBluetoothBaselineV1` = `3` (`refusing`: no connection held and refusing), after `Execute(12)` (`retire_bluetooth`); an older `1.9.0` helper (`1`, `clean`) is never mistaken for release proof, and after a helper restart the first check reports `unproven` before a later check accepts the returning helper's `refusing` baseline. Infotainment relies on the resource state, not on the profile being unregistered. No receiver D-Bus member is added; standalone is unchanged.
+
+Receiver `1.32.0` (#235, #269) adds the control side of the [audio handoff](#audio-handoff-draft): `OpenAudio`, `ConfirmAudioRetired`, `ReplyAudioFocus`, `SetAudioFocus` and the signals `AudioFocusRequested` and `AudioStateChanged`. It is a **draft that no installed receiver offers**. Release note for `1.32.0`: use these members only if `GetExtendedCapabilities` has `audio.handoff.draft` with exactly the revision you were built for. Without that key they fail `Error.IllegalTransition` and nothing else changes.
 - The **patch** version fixes behavior or wording without changing wire shape.
 
 ### Receiver Methods
@@ -135,6 +137,10 @@ Receiver `1.31.0` (#535, with helper `1.10.0`) keeps the Android Auto Bluetooth 
 | `GetGrant` | `tst` | `a{ss}` | `1.16.0` (#269). Query active, closing, pending-replacement, or retired (last 64 per registration) grant state and reason. |
 | `ReleaseAll` | `tus` | `a{ss}` | `1.16.0` (#269). Revoke all live grants, raise or retain the barrier generation, shorten deadlines if smaller, and return aggregate status (`released`, `revoking`, or `unproven`). |
 | `ResumeGrants` | `tt` | `` | `1.16.0` (#269). Lower the raised barrier for exact `(incarnation, barrier)` generation (idempotent if already lowered for that generation). |
+| `OpenAudio` | `tttuu` | `huu` | `1.32.0` (#235), [draft](#audio-handoff-draft). `(incarnation, grant, session, version, max_payload)`. Returns one connected `AF_UNIX` `SOCK_SEQPACKET` endpoint for this grant and phone session, the wire version and the payload limit. The only member that passes a file descriptor. |
+| `ConfirmAudioRetired` | `ttts` | `` | `1.32.0` (#235), draft. `(incarnation, grant, session, proof)`: infotainment's output is quiet. `proof` is `drained` or `cancelled`. Repeating it does nothing. |
+| `ReplyAudioFocus` | `tttttu` | `` | `1.32.0` (#235), draft. `(incarnation, registration, session, grant, request, state)`. Answer one `AudioFocusRequested` with an AAP focus state, 1–7. |
+| `SetAudioFocus` | `tttu` | `` | `1.32.0` (#235), draft. `(incarnation, grant, session, state)`. Change the phone's audio focus without a request. |
 | `SetLocationProvider` | `b` | `` | `1.13.0`. Declare a GNSS source before projection or withdraw sharing and clear the fix. |
 | `PushLocation` | `a{ss}` | `` | `1.13.0`. Submit one [GNSS fix](#gnss-sharing) or clear the fix with an empty map. |
 | `SetDayNight` | `s` | `` | `1.9.0`. Sets `day` or `night` through the night-mode sensor. Applies live and at every session start. |
@@ -173,6 +179,8 @@ Keys marked *extended* are only in `GetExtendedCapabilities`.
 | `resources.wifi` | *Extended.* `true` when the `wifi` resource slot is exposed in managed mode. |
 | `resources.bluetooth` | *Extended.* `true` when the `bluetooth` resource slot is exposed in managed mode. |
 | `resources.audio` | *Extended.* `true` when the `audio` resource slot is exposed in managed mode. |
+| `audio.handoff.draft` | *Extended.* Draft revision of the [audio handoff](#audio-handoff-draft), `1`. Match it exactly. Absent on every installed receiver. |
+| `audio.handoff.video` | *Extended.* Beside the draft key. `idle`: video does not follow the sound's schedule yet. |
 | `resources.screen` | *Extended.* `true` when the `screen` resource slot is exposed in managed mode. |
 | `sensor.location` | *Extended.* `true` supports `SetLocationProvider` and `PushLocation` on wired and wireless. Does not reveal sharing state. |
 | `display.day_night` | *Extended.* `true` when `SetDayNight` and `GetDayNight` are available (packaged supervisor and standalone wired receiver with the bus). |
@@ -385,6 +393,24 @@ Since `1.16.0` (#269, `docs/resource-handoff.md` §2, row 3), `ResourceModePolic
 - **Conditional grants and replacement in progress (G7):** `GrantResource` requires exact `(want_id, replaces)` matching (0 when absent) and fails `Error.StaleState` otherwise. Replacing an active/acquiring hold puts the old hold into `revoking` with a pending replacement (`<r>.pending_grant` in `GetResources`, `state=pending_replacement` in `GetGrant`); the new grant's terms take effect only after the old hold is proven released. Explicit revocation, `ReleaseAll`, deadline expiry, or registration end cancels a pending replacement.
 - **Outcomes, owner loss, and same-connection re-registration (G8):** Owner loss or `UnregisterConsumer` retires all live grants with `registration_ended` and raises a fresh barrier generation. Re-registering — even from the same D-Bus connection — creates a new `registration` (`consumer_id`): retries naming an earlier registration's grant fail `Error.PeerUnauthorized`, unknown or zero grant numbers fail `Error.MalformedRequest`, and stale barriers fail `Error.StaleState`. The last 64 retired grants per registration remain queryable via `GetGrant`.
 - **Signals:** `ResourceChanged(incarnation, registration, resource, number, state, reason)` carries only closed-set state/reason tokens and numeric ids (no identifiers).
+
+#### Audio handoff (draft)
+
+Since `1.32.0` (#235, #269) the control side of Android Auto's separate media, guidance and system sound is defined.
+[audio-handoff.md](audio-handoff.md) is the whole description, wire records included, until the freeze moves it in here.
+
+- **Availability:** only where `GetExtendedCapabilities` has `audio.handoff.draft`. No installed receiver has it. It is
+  matched exactly, and any incompatible change raises it. Clients must connect with file descriptor passing.
+- **Grant:** there an `audio` grant takes exactly `capacity_ms` (2000–10000) and `idle_hold_ms` (0–300). Everywhere else
+  its terms stay free.
+- **Use:** `OpenAudio` returns the socket for `audiod`. `audiod` must ATTACH within 2 s. Retirement needs the receiver's own
+  proof and, once attached, `ConfirmAudioRetired`. While the endpoint of an ended registration waits, `GetResources`
+  names it in `audio.retiring_grant` and `audio.retiring_session`, and the next registration may confirm and read it.
+- **Status:** `GetResources` adds `audio.session`, `audio.stream_state`, `audio.retiring_grant`,
+  `audio.retiring_session` and `audio.ungranted.<role>`. `GetGrant` adds the frame counts per role and per stream.
+
+This is not the [speaker timeline](#speaker-timeline-experimental-version-2) fixture below, whose keys are
+`audio.experimental.*`.
 
 #### Managed sleep
 
@@ -1007,6 +1033,8 @@ This is the standalone flow. In managed mode the receiver opens the request itse
 | `DiagnosticEvent` | `sst` | Low-rate structured diagnostic: `severity` (`"info"`, `"warning"`, `"error"`), `event`, numeric `subject_id`. Never carries identifiers or secrets. |
 | `PhonesChanged` | `` | The attached set changed (`1.17.0`, #269). No arguments. The active consumer refreshes with `ListAttachedPhones`. |
 | `ResourceChanged` | `ttstss` | Resource grant state transition (`1.16.0`, `#269`): `incarnation`, `registration`, `resource`, `number`, `state`, `reason`. Never carries identifiers or secrets. |
+| `AudioFocusRequested` | `tttttus` | `1.32.0` (#235), draft, sent to the active consumer only: `incarnation`, `registration`, `session`, `grant` (0 without a live one), `request`, `type` (1 gain, 2 transient, 3 may duck, 4 release), `stream` (always `unknown`). |
+| `AudioStateChanged` | `ttttss` | `1.32.0` (#235), draft, sent to the active consumer only: `incarnation`, `registration`, `session`, `grant`, `state` (`unattached`, `flowing`, `pressure`, `eof`, `fault`), `cause`. |
 
 The wired receiver allows 30 seconds by default from link loss to active projection.
 `--reconnect-ms` overrides this window (1–120000 ms). If the window expires,
@@ -1022,7 +1050,7 @@ never preempted.
 
 | Property | Type | Access | Value |
 | --- | --- | --- | --- |
-| `ContractSemVer` | `s` | `read` | `1.31.0` |
+| `ContractSemVer` | `s` | `read` | `1.32.0` |
 
 ### Receiver Errors
 
@@ -1034,13 +1062,13 @@ Custom contract errors defined in `src/ipc/dbus_adapter/DispatchReply.hpp`:
 | `org.custom.AndroidAutoReceiver1.Error.PeerUnauthorized` | Caller UID mismatch, unowned consumer name, not the active consumer, or `GetPairingOutcome` queried with a `request_id` issued to a different registration. |
 | `org.custom.AndroidAutoReceiver1.Error.ConsumerRejected` | Another consumer is already registered, no consumer is registered, or pairing request/window already open or spent. |
 | `org.custom.AndroidAutoReceiver1.Error.MalformedRequest` | Zero or unknown `request_id` in `PairingGate` (`src/ipc/PairingGate.cpp`) or `GetPairingOutcome`, zero `number`/`attachment` or unknown grant `number` in `ConfirmScreenRetired` (`1.18.0`; a nonzero non-retiring `attachment` for an owned grant returns `Error.StaleState`), invalid `StartSession` transport, or a phone outside its approved transport. Not used for D-Bus signature or viewport-bounds errors. |
-| `org.custom.AndroidAutoReceiver1.Error.QueueFull` | Pending pairing table full (`8`), tracked revocation queue full (`256`), or gate-lifetime request budget spent (`64`; restart required). Since `1.30.0` also: another [approval is still being saved](#approving-a-phone-on-a-slow-disk), so repeat the call once that has ended. |
-| `org.custom.AndroidAutoReceiver1.Error.IllegalTransition` | Invalid state transition (e.g., `StartProjection` while projecting, `RequestIdrRecovery` while stopped or while no phone session is projecting video, including an active or degraded session whose video is not projecting). |
+| `org.custom.AndroidAutoReceiver1.Error.QueueFull` | Pending pairing table full (`8`), tracked revocation queue full (`256`), or gate-lifetime request budget spent (`64`; restart required). Since `1.32.0` also: no memory for an `audio` grant's `capacity_ms`. Since `1.30.0` also: another [approval is still being saved](#approving-a-phone-on-a-slow-disk), so repeat the call once that has ended. |
+| `org.custom.AndroidAutoReceiver1.Error.IllegalTransition` | Invalid state transition or a member this receiver does not offer (e.g., an audio handoff member without `audio.handoff.draft`, `StartProjection` while projecting, `RequestIdrRecovery` while stopped or while no phone session is projecting video, including an active or degraded session whose video is not projecting). |
 | `org.custom.AndroidAutoReceiver1.Error.NotWiredCandidate` | `GetPairingCandidate` called on a request with no wired candidate (e.g., wireless request). Request stays pending. |
 | `org.custom.AndroidAutoReceiver1.Error.ApprovalPending` | Since `1.30.0`: the approval is accepted but [still being saved](#approving-a-phone-on-a-slow-disk). It is neither approved nor refused yet. Wait for the pairing outcome. Also the answer to `CancelPhonePairing` for that request. |
 | `org.custom.AndroidAutoReceiver1.Error.NotDurable` | A record was written and directory `fsync` failed. For wired `ConfirmPhonePairing`, the request is spent and approval is unconfirmed. For a video setter, re-read the choice. |
-| `org.custom.AndroidAutoReceiver1.Error.StaleIncarnation` | A grant call, `StartSession`, or `ConfirmScreenRetired` supplied an `incarnation` that does not match the current receiver incarnation (`1.16.0`, G1/G8). Changes nothing. |
-| `org.custom.AndroidAutoReceiver1.Error.StaleState` | A grant call, `StartSession`, or `ConfirmScreenRetired` failed because of a raised barrier, missing wireless grant, mismatched barrier generation, mismatched `want_id`, `replaces`, or retiring attachment, or resource currently `revoking` or `unproven` (`1.16.0`, G3/G6/G7). |
+| `org.custom.AndroidAutoReceiver1.Error.StaleIncarnation` | A grant call, an audio handoff call, `StartSession`, or `ConfirmScreenRetired` supplied an `incarnation` that does not match the current receiver incarnation (`1.16.0`, G1/G8). Changes nothing. |
+| `org.custom.AndroidAutoReceiver1.Error.StaleState` | An audio handoff call named an endpoint, session, grant or focus request that is not the current one. A grant call, `StartSession`, or `ConfirmScreenRetired` failed because of a raised barrier, missing wireless grant, mismatched barrier generation, mismatched `want_id`, `replaces`, or retiring attachment, or resource currently `revoking` or `unproven` (`1.16.0`, G3/G6/G7). |
 
 ### Wire Dispatch Errors
 
@@ -1309,7 +1337,7 @@ Only the uninstalled host fixture in `tests/managed_audio/main.cpp` implements t
 experiment. The production gate in [resource handoff §7](resource-handoff.md#7-migration-in-small-prs-p)
 still requires rows 8 and 10 (rows 2–7 and 9 have landed). The packaged receivers,
 their local focus policy, mixed Pulse output, frozen base capability map and
-production receiver `1.31.0` XML remain unchanged by this fixture.
+production receiver `1.32.0` XML remain unchanged by this fixture.
 The replay target has no audio router or output backend. It never falls back
 to Pulse, including on denial, socket failure or registration loss.
 

@@ -78,7 +78,9 @@ using aa::ipc::ControlMethod;
                                        ControlMethod::confirm_screen_retired,
                                        ControlMethod::adopt_bonded_phone,
                                        ControlMethod::lookup_phone,
-                                       ControlMethod::report_video_support}) {
+                                       ControlMethod::report_video_support,
+                                       ControlMethod::open_audio, ControlMethod::confirm_audio_retired,
+                                       ControlMethod::reply_audio_focus, ControlMethod::set_audio_focus}) {
         names.insert(aa::ipc::wire_name(method));
     }
     return names;
@@ -118,7 +120,7 @@ TEST(Introspection, InterfaceConstantsMatchGeneratedContract) {
     EXPECT_EQ(aa::ipc::kContractInterface, aa::ipc::dbus_contract::kInterfaceName);
     EXPECT_EQ(aa::ipc::kContractObjectPath, aa::ipc::dbus_contract::kObjectPath);
     EXPECT_EQ(aa::ipc::contract_semver(), aa::ipc::dbus_contract::kContractSemVer);
-    EXPECT_EQ(aa::ipc::contract_semver(), "1.31.0");
+    EXPECT_EQ(aa::ipc::contract_semver(), "1.32.0");
     EXPECT_EQ(aa::ipc::kContractMajor, 1U);
     const auto major = aa::ipc::contract_major(aa::ipc::kContractInterface);
     ASSERT_TRUE(major.has_value());
@@ -184,21 +186,28 @@ TEST(Introspection, SurfaceCarriesNoHighRatePayloadTypes) {
         for (const auto permit : allowed) {
             ok = ok || declared == permit;
         }
+        ok = ok || declared == "type=\"h\""; // Exactly one, checked below.
         EXPECT_TRUE(ok) << "high-rate payload type in contract: " << declared;
         ++found_types;
         cursor = end + 1;
     }
 
-    // Then: the surface only carries scalars and the string map; no fd,
-    // byte-array, variant or struct type ever appears (the video channel is
-    // the AF_UNIX contract in VideoSocket.hpp, never D-Bus), and no method
-    // name advertises a media/high-rate verb.
+    // Then: the surface only carries scalars and the string map. No
+    // byte-array, variant or struct type ever appears, and no method name
+    // advertises a high-rate verb. The one descriptor is OpenAudio's result:
+    // the sound itself goes over that socket (docs/audio-handoff.md), as video
+    // does over VideoSocket.hpp, never over D-Bus.
     EXPECT_GT(found_types, 0U);
     EXPECT_EQ(xml.find("type=\"ay\""), std::string_view::npos);
-    EXPECT_EQ(xml.find("type=\"h\""), std::string_view::npos);
+    constexpr std::string_view kDescriptor = "type=\"h\"";
+    const auto descriptor = xml.find(kDescriptor);
+    ASSERT_NE(descriptor, std::string_view::npos);
+    EXPECT_EQ(xml.find(kDescriptor, descriptor + 1), std::string_view::npos);
+    const auto method = xml.rfind("<method name=\"", descriptor);
+    ASSERT_NE(method, std::string_view::npos);
+    EXPECT_TRUE(xml.substr(method).starts_with("<method name=\"OpenAudio\""));
     EXPECT_EQ(xml.find("type=\"v\""), std::string_view::npos);
     for (const auto name : aa::ipc::dbus_contract::kMethodNames) {
-        EXPECT_EQ(name.find("Audio"), std::string_view::npos) << name;
         EXPECT_EQ(name.find("Frame"), std::string_view::npos) << name;
         EXPECT_EQ(name.find("Stream"), std::string_view::npos) << name;
     }
@@ -211,7 +220,7 @@ TEST(Introspection, SemVerMetadataIsPresentOnTheInterface) {
     // When/Then: both SemVer carriers (annotation and property) are present
     // and name the same contract version.
     const std::string_view annotation =
-        "org.custom.AndroidAutoReceiver1.ContractSemVer\" value=\"1.31.0\"";
+        "org.custom.AndroidAutoReceiver1.ContractSemVer\" value=\"1.32.0\"";
     const std::string_view property = "name=\"ContractSemVer\" type=\"s\" access=\"read\"";
     EXPECT_NE(xml.find(annotation), std::string_view::npos);
     EXPECT_NE(xml.find(property), std::string_view::npos);

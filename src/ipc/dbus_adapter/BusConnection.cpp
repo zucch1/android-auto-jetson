@@ -93,7 +93,7 @@ BusConnection::~BusConnection() { close_connection(); }
 BusConnection::BusConnection(BusConnection&& other) noexcept
     : fd_(other.fd_), next_serial_(other.next_serial_), dropped_messages_(other.dropped_messages_),
       unique_name_(std::move(other.unique_name_)), deadline_(other.deadline_),
-      sensitive_receive_(other.sensitive_receive_),
+      sensitive_receive_(other.sensitive_receive_), descriptors_(other.descriptors_),
       inbound_(std::exchange(other.inbound_, Inbound{})) {
     other.fd_ = -1;
 }
@@ -107,6 +107,7 @@ BusConnection& BusConnection::operator=(BusConnection&& other) noexcept {
         unique_name_ = std::move(other.unique_name_);
         deadline_ = other.deadline_;
         sensitive_receive_ = other.sensitive_receive_;
+        descriptors_ = other.descriptors_;
         inbound_ = std::exchange(other.inbound_, Inbound{});
         other.fd_ = -1;
     }
@@ -133,13 +134,14 @@ core::Result<std::optional<ParsedMessage>> BusConnection::try_read_message() {
 core::Result<std::optional<ParsedMessage>> BusConnection::next_message(bool blocking) {
     const auto until = deadline_.value_or(bus_io::deadline());
     std::size_t budget = kMaxMessageBytes; // non-blocking reads only
+    auto* const descriptor = descriptors_ ? &inbound_.descriptor : nullptr;
     // Reads into out; `got` is the byte count consumed even on failure.
     const auto receive = [&](std::span<std::uint8_t> out, std::size_t& got) -> core::Result<void> {
         if (blocking) {
-            return bus_io::read_full(fd_, out, until, &got);
+            return bus_io::read_full(fd_, out, until, &got, descriptor);
         }
         const auto received =
-            bus_io::read_available(fd_, out.first(std::min(out.size(), budget)), got);
+            bus_io::read_available(fd_, out.first(std::min(out.size(), budget)), got, descriptor);
         budget -= got;
         if (got != 0) {
             inbound_.last_progress = std::chrono::steady_clock::now();
@@ -224,6 +226,7 @@ core::Result<std::optional<ParsedMessage>> BusConnection::next_message(bool bloc
         return incomplete();
     }
     auto parsed = parse_message(inbound_.bytes);
+    if (parsed.has_value()) parsed.value().descriptor = inbound_.descriptor;
     reset_inbound();
     if (!parsed.has_value()) {
         return parsed.error();
@@ -249,7 +252,7 @@ core::Result<std::string> BusConnection::read_line() {
     return Error{ErrorCode::transport_malformed_frame};
 }
 
-core::Result<void> BusConnection::authenticate(std::string_view expected_guid) {
+core::Result<void> BusConnection::authenticate(std::string_view expected_guid, bool descriptors) {
     const std::string uid = std::to_string(::getuid());
     std::string hex;
     hex.reserve(uid.size() * 2);
@@ -283,25 +286,37 @@ core::Result<void> BusConnection::authenticate(std::string_view expected_guid) {
         close_connection();
         return Error{ErrorCode::transport_unauthorized_peer};
     }
+    if (descriptors) {
+        const std::string negotiate = "NEGOTIATE_UNIX_FD\r\n";
+        const auto asked = bus_io::write_full(
+            fd_, std::span<const std::uint8_t>{reinterpret_cast<const std::uint8_t*>(negotiate.data()),
+                                               negotiate.size()}, deadline_.value_or(bus_io::deadline()));
+        if (!asked) return asked.error();
+        const auto agreed = read_line();
+        if (!agreed) return agreed.error();
+        if (agreed.value() != "AGREE_UNIX_FD") return Error{ErrorCode::transport_unavailable};
+        descriptors_ = true;
+    }
     const std::string begin = "BEGIN\r\n";
     return bus_io::write_full(
         fd_, std::span<const std::uint8_t>{reinterpret_cast<const std::uint8_t*>(begin.data()),
                                            begin.size()}, deadline_.value_or(bus_io::deadline()));
 }
 
-core::Result<BusConnection> BusConnection::connect_session() {
+core::Result<BusConnection> BusConnection::connect_session(bool descriptors) {
     const char* environment = std::getenv("DBUS_SESSION_BUS_ADDRESS");
     if (environment == nullptr) {
         return Error{ErrorCode::transport_unavailable};
     }
-    return connect_private(environment);
+    return connect_private(environment, BusOwner::root_or_self(), descriptors);
 }
 
 core::Result<BusConnection> BusConnection::connect_system() {
     return connect_private("unix:path=/run/dbus/system_bus_socket", BusOwner::root());
 }
 
-core::Result<BusConnection> BusConnection::connect_private(std::string_view bus_address, BusOwner owner) {
+core::Result<BusConnection> BusConnection::connect_private(std::string_view bus_address, BusOwner owner,
+                                                           bool descriptors) {
     const auto until = bus_io::deadline();
     Endpoint endpoint;
     if (!session_address(bus_address, endpoint)) {
@@ -351,7 +366,7 @@ core::Result<BusConnection> BusConnection::connect_private(std::string_view bus_
     BusConnection connection;
     connection.fd_ = fd;
     connection.deadline(until);
-    const auto auth = connection.authenticate(endpoint.guid);
+    const auto auth = connection.authenticate(endpoint.guid, descriptors);
     if (!auth.has_value()) {
         return auth.error();
     }

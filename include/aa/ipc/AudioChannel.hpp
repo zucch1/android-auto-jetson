@@ -116,6 +116,11 @@ class Ledger {
     const Budget &budget(Byte role) const;
     const Stream *find(U64 id) const;
     const auto &recent() const { return recent_; }
+    const auto &open() const { return entries_; }   // unsettled streams by id
+    U64 withheld_ns(Byte role, U64 now) const;      // the wait that still runs included
+    // A grant comes before the transport is known and outlives it. Only while
+    // nothing is unsettled or owed.
+    bool set_window(U32 window);
     bool report(const Position &); // counts only, use Reports for wire input
     bool knows(Byte role, U64 epoch) const;
     void retire();         // closes admission and allows cancellation

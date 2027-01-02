@@ -30,11 +30,13 @@ constexpr std::string_view kDaemonPath = "/org/freedesktop/DBus";
 
 core::Result<std::uint32_t> BusConnection::send_message(MessageType type,
                                                         const MessageWriter& message, bool sensitive) {
+    if (message.descriptor().get() >= 0 && !descriptors_) return Error{ErrorCode::transport_io};
     const std::uint32_t serial = next_serial_++;
     auto bytes = message.build(type, serial);
     const core::SecretScope wipe_bytes{bytes, sensitive};
     std::size_t written = 0;
-    const auto sent = bus_io::write_full(fd_, bytes, deadline_.value_or(bus_io::deadline()), &written);
+    const auto sent = bus_io::write_full(fd_, bytes, deadline_.value_or(bus_io::deadline()), &written,
+                                         message.descriptor().get());
     if (!sent.has_value()) {
         if (written != 0 || sent.error().code() == ErrorCode::transport_closed) close_connection();
         return sent.error();
@@ -146,6 +148,11 @@ core::Result<void> BusConnection::send_reply(std::uint32_t reply_serial, const B
         writer.body_signature("aa{ss}")
             .put_string_map_array(std::get<std::vector<std::map<std::string, std::string>>>(reply.body));
         break;
+    case 8: {
+        const auto& audio = std::get<AudioEndpoint>(reply.body);
+        writer.body_signature("huu").put_descriptor(audio.fd).put_u32(audio.version).put_u32(audio.max_payload);
+        break;
+    }
     default:
         break;
     }

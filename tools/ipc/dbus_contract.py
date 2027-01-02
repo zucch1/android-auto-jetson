@@ -33,6 +33,7 @@ from dbus_contract_schema import (
     ALLOWED_MAP_ARRAY_TYPE,
     ALLOWED_MAP_TYPE,
     ALLOWED_SCALAR_TYPES,
+    DESCRIPTOR_ARGUMENT,
     INTERFACE,
     INTERFACE_PREFIX,
     MAJOR,
@@ -102,12 +103,12 @@ def check_members(interface: ET.Element) -> list[Violation]:
     def record(code: str, detail: str) -> None:
         violations.append(Violation(code, detail))
 
-    def check_type(kind: str, name: str, type_str: str) -> None:
+    def check_type(kind: str, name: str, type_str: str, direction: str | None = None) -> None:
         if not type_str:
             record("DBUS_CONTRACT_BAD_SIGNATURE", f"{kind} {name} argument without type")
             return
         allowed = ALLOWED_SCALAR_TYPES if kind == "signal" else ALLOWED_SINGLE_TYPES
-        if type_str in allowed:
+        if type_str in allowed or (name, direction, type_str) == DESCRIPTOR_ARGUMENT:
             return
         if is_high_rate(type_str) or (
             kind == "signal" and type_str in {ALLOWED_MAP_TYPE, ALLOWED_MAP_ARRAY_TYPE}
@@ -123,7 +124,7 @@ def check_members(interface: ET.Element) -> list[Violation]:
         out_types: list[str] = []
         for arg in node.findall("arg"):
             type_str = arg.get("type", "")
-            check_type(kind, name, type_str)
+            check_type(kind, name, type_str, arg.get("direction"))
             declared = arg.get("direction")
             if kind == "method":
                 direction = declared if declared is not None else "in"
@@ -429,7 +430,8 @@ def generate(text: str, root: ET.Element) -> str:
                "GetExtendedCapabilities", "SetDayNight", "GetDayNight",
                "ApplySettingsNow", "GetApplyStatus",
                "GetRuntimeSettings", "SetRuntimeSetting", "ResetRuntimeSetting", "SetScreenVisible", "SetLocationProvider", "PushLocation", "SetNavigationFocus", "GetNavigationFocus",
-               "GetResources", "GrantResource", "RefuseResource", "RevokeResource", "GetGrant", "ReleaseAll", "ResumeGrants", "StartSession", "ListAttachedPhones", "ConfirmScreenRetired", "AdoptBondedPhone", "LookupPhone", "ReportVideoSupport")
+               "GetResources", "GrantResource", "RefuseResource", "RevokeResource", "GetGrant", "ReleaseAll", "ResumeGrants", "StartSession", "ListAttachedPhones", "ConfirmScreenRetired", "AdoptBondedPhone", "LookupPhone", "ReportVideoSupport",
+               "OpenAudio", "ConfirmAudioRetired", "ReplyAudioFocus", "SetAudioFocus")
     method_indexes = "\n".join(
         f"inline constexpr std::size_t k{name}Index = {method_names.index(name)};"
         for name in indexed

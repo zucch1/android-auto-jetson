@@ -40,12 +40,14 @@ public:
     // must be admitted by `owner`, else transport_unauthorized_peer (#89 L12).
     // The server's SASL GUID must be 32 hex digits and, when the address
     // carries guid=..., equal it; otherwise nothing past AUTH is sent.
+    // `descriptors` also negotiates UNIX descriptor passing, and fails without it.
     // Session/private buses admit the caller's UID or root; the system bus
     // admits only a root-owned socket.
-    [[nodiscard]] static core::Result<BusConnection> connect_session();
+    [[nodiscard]] static core::Result<BusConnection> connect_session(bool descriptors = false);
     [[nodiscard]] static core::Result<BusConnection> connect_system();
     [[nodiscard]] static core::Result<BusConnection> connect_private(
-        std::string_view address, BusOwner owner = BusOwner::root_or_self());
+        std::string_view address, BusOwner owner = BusOwner::root_or_self(),
+        bool descriptors = false);
     void deadline(std::chrono::steady_clock::time_point until) { deadline_ = until; }
     void clear_deadline() { deadline_.reset(); }
 
@@ -134,6 +136,7 @@ private:
         bool dropping{false};
         std::size_t drain_remaining{0};
         std::vector<std::uint8_t> bytes{};
+        SharedFd descriptor{};
         std::size_t filled{0};
         std::chrono::steady_clock::time_point last_progress{};
     };
@@ -144,7 +147,7 @@ private:
     [[nodiscard]] core::Result<ParsedMessage> call(std::string_view member,
                                                    std::string_view body_signature,
                                                    MessageWriter body);
-    [[nodiscard]] core::Result<void> authenticate(std::string_view expected_guid);
+    [[nodiscard]] core::Result<void> authenticate(std::string_view expected_guid, bool descriptors);
     [[nodiscard]] core::Result<std::string> read_line();
     // Advances the current frame; empty only when `blocking` is false.
     [[nodiscard]] core::Result<std::optional<ParsedMessage>> next_message(bool blocking);
@@ -159,6 +162,7 @@ private:
     // Opt-in survives timeout, skipped/malformed replies and serial reuse. Only
     // closing this connection proves no late sensitive reply can remain.
     bool sensitive_receive_{};
+    bool descriptors_{};
     Inbound inbound_{};
 };
 

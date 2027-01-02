@@ -37,7 +37,8 @@ set(AA_IPC_CONTROL_SOURCES
     src/ipc/DayNightSettings.cpp
     src/ipc/RuntimeSettings.cpp
     src/ipc/LiveApply.cpp
-    src/ipc/ResourceGrants.cpp)
+    src/ipc/ResourceGrants.cpp
+    src/ipc/AudioControl.cpp)
 set(AA_IPC_DBUS_SOURCES
     src/ipc/dbus_adapter/BusWire.cpp
     src/ipc/dbus_adapter/BusParse.cpp
@@ -63,6 +64,7 @@ set(AA_DBUS_TEST_SOURCES
     tests/dbus/bus_spoof_test.cpp
     tests/dbus/bus_socket_auth_test.cpp
     tests/dbus/resource_grants_test.cpp
+    tests/dbus/audio_control_test.cpp
     tests/trust/syscall_faults.cpp)
 foreach(source IN LISTS AA_IPC_CONTROL_SOURCES AA_IPC_DBUS_SOURCES AA_DBUS_TEST_SOURCES)
     if(NOT EXISTS "${CMAKE_SOURCE_DIR}/${source}")
@@ -90,7 +92,7 @@ set_target_properties(aa_ipc_control PROPERTIES
     POSITION_INDEPENDENT_CODE ON)
 target_include_directories(aa_ipc_control PUBLIC
     "${CMAKE_SOURCE_DIR}/include" "${AA_DBUS_GENERATED_DIR}")
-target_link_libraries(aa_ipc_control PUBLIC aa_core)
+target_link_libraries(aa_ipc_control PUBLIC aa_core aa_audio_channel)
 add_dependencies(aa_ipc_control aa_dbus_contract_codegen)
 
 add_library(aa_ipc_dbus STATIC ${AA_IPC_DBUS_SOURCES})
@@ -117,8 +119,9 @@ if(NOT CMAKE_CROSSCOMPILING)
         CXX_STANDARD 20 CXX_STANDARD_REQUIRED YES CXX_EXTENSIONS NO)
     target_compile_definitions(aa_dbus_contract_test PRIVATE
         AA_DBUS_CONTRACT_XML="${AA_DBUS_CONTRACT_XML}"
-        AA_TEST_GRANTOR_PATH="$<TARGET_FILE:aa-test-grantor>")
-    add_dependencies(aa_dbus_contract_test aa-test-grantor)
+        AA_TEST_GRANTOR_PATH="$<TARGET_FILE:aa-test-grantor>"
+        AA_AUDIO_CONSUMER_PATH="$<TARGET_FILE:aa-audio-consumer>")
+    add_dependencies(aa_dbus_contract_test aa-test-grantor aa-audio-consumer)
     list(APPEND AA_DBUS_WARN_TARGETS aa_dbus_contract_test)
 
     add_executable(aa-test-grantor tools/test-grantor/main.cpp)
@@ -161,12 +164,14 @@ if(NOT CMAKE_CROSSCOMPILING)
     add_test(NAME dbus_contract_dispatch COMMAND aa_dbus_contract_test --gtest_filter=CallBoundary.*)
     add_test(NAME dbus_contract_bus COMMAND "${AA_DBUS_RUN_SESSION}" --
         "$<TARGET_FILE:aa_dbus_contract_test>" --gtest_filter=BusLookup.*:BusFlow.*)
+    add_test(NAME dbus_contract_audio COMMAND "${AA_DBUS_RUN_SESSION}" --
+        "$<TARGET_FILE:aa_dbus_contract_test>" --gtest_filter=AudioBus.*:Pairs/AudioEndings.*)
     add_test(NAME dbus_contract_boundary COMMAND "${AA_DBUS_RUN_SESSION}" --
         "$<TARGET_FILE:aa_dbus_contract_test>" --gtest_filter=BusBoundary.*:SignalWait.*:SocketBoundary.*)
     add_test(NAME dbus_contract_spoof COMMAND "${AA_DBUS_RUN_SESSION}" --
         "$<TARGET_FILE:aa_dbus_contract_test>" --gtest_filter=BusSpoof.*:BusSocketAuth.*)
     set_tests_properties(dbus_contract_control dbus_contract_display dbus_contract_day_night dbus_contract_runtime_settings dbus_contract_apply dbus_contract_grants dbus_contract_access dbus_contract_pairing
-        dbus_contract_introspection dbus_contract_dispatch dbus_contract_bus dbus_contract_boundary
+        dbus_contract_introspection dbus_contract_dispatch dbus_contract_bus dbus_contract_audio dbus_contract_boundary
         dbus_contract_spoof PROPERTIES TIMEOUT 60)
 endif()
 

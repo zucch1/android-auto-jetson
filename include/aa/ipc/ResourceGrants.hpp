@@ -191,6 +191,7 @@ public:
     using Clock = std::chrono::steady_clock;
     using EmitFn = std::function<void(const ResourceChangedEvent&)>;
 
+    // Per resource, so a busy one can't push out another's last grants.
     static constexpr std::size_t kMaxHistoryPerRegistration = 64;
     static constexpr std::size_t kMaxTrackedRegistrations = 16;
     static constexpr std::uint32_t kDefaultRetireDeadlineMs = 5000;
@@ -300,8 +301,16 @@ public:
     // Session ended while grant stays live (§2.2): starts retirement fenced by
     // the returned OperationFence and waits for correlated proof before the
     // next begin_acquire(). Fail-closed when no proof hooks are attached.
+    // `reason` is what ResourceChanged(granted) says.
     [[nodiscard]] core::Result<OperationFence> end_use(const OperationFence& fence,
-                                                       Clock::time_point now);
+                                                       Clock::time_point now,
+                                                       std::string_view reason = "session_ended");
+
+    // Who holds or held this grant, as far as the history goes.
+    [[nodiscard]] std::optional<core::ConsumerId> owner_of(ResourceKind kind,
+                                                           std::uint64_t grant) const noexcept {
+        return find_grant_owner(kind, grant);
+    }
 
     // The currently awaited retirement or baseline-reconciliation OperationFence
     // for a resource in revoking, unproven, or use-cleanup-pending state.

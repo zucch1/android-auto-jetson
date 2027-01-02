@@ -6,6 +6,7 @@
 #include <aa/core/Ids.hpp>
 #include <aa/helper/Confirmation.hpp>
 #include <aa/core/Result.hpp>
+#include <aa/ipc/AudioControl.hpp>
 #include <aa/ipc/Control.hpp>
 #include <aa/ipc/LocationSource.hpp>
 #include <aa/ipc/PairingGate.hpp>
@@ -89,7 +90,8 @@ struct PhonesChanged final {};
 
 using ControlEvent =
     std::variant<StateChanged, PairingRequested, PairingOpened, PairingClosed, PairingCompleted,
-                 DiagnosticEmitted, ResourceChangedEvent, PhonesChanged>;
+                 DiagnosticEmitted, ResourceChangedEvent, PhonesChanged, AudioFocusRequested,
+                 AudioStateChanged>;
 
 class ControlEventSink {
 public:
@@ -287,6 +289,10 @@ struct ControlServiceDeps final {
     DayNightSettings* day_night{};
     // Row 3 proof hooks for managed resource grants (optional).
     ResourceProofHooks* resource_proof_hooks{nullptr};
+    // The audio handoff (docs/audio-handoff.md). Only a program that carries
+    // it passes one. Without it the audio members refuse and an `audio` grant
+    // stays a plain grant.
+    AudioControl* audio{nullptr};
 };
 
 // Session D-Bus control dispatcher (task 21) for
@@ -315,12 +321,16 @@ public:
           projection_policy_(deps.projection_policy),
           stop_legacy_projection_(std::move(deps.stop_legacy_projection)),
           content_margins_(deps.content_margins), wired_margins_next_session_(deps.wired_margins_next_session),
-          day_night_(deps.day_night) {
+          day_night_(deps.day_night), audio_(deps.audio),
+          proof_hooks_(deps.resource_proof_hooks, deps.audio) {
         if (config_.resource_mode.mode == ResourceMode::managed) {
-            grants_.emplace(config_.resource_incarnation, deps.resource_proof_hooks,
+            grants_.emplace(config_.resource_incarnation, proof_hooks_.any() ? &proof_hooks_ : nullptr,
                             [this](const ResourceChangedEvent& event) { resource_changed(event); });
             // Managed mode always starts with the local screen gate closed (§4.4).
             screen_generation_.store(1);
+            if (audio_) bind_audio();
+        } else {
+            audio_ = nullptr;
         }
     }
 
@@ -421,6 +431,19 @@ public:
         const BusName& caller, std::uint64_t incarnation, std::uint64_t number,
         std::uint64_t attachment);
     // Receiver-side managed screen attachment and gate lifecycle (§4.4).
+    // 1.32.0 (#235): the audio handoff, docs/audio-handoff.md §2.1.
+    [[nodiscard]] core::Result<AudioEndpoint> open_audio(
+        const BusName& caller, std::uint64_t incarnation, std::uint64_t grant,
+        std::uint64_t session, std::uint32_t version, std::uint32_t max_payload);
+    [[nodiscard]] core::Result<void> confirm_audio_retired(
+        const BusName& caller, std::uint64_t incarnation, std::uint64_t grant,
+        std::uint64_t session, std::string_view proof);
+    [[nodiscard]] core::Result<void> reply_audio_focus(
+        const BusName& caller, std::uint64_t incarnation, std::uint64_t registration,
+        std::uint64_t session, std::uint64_t grant, std::uint64_t request, std::uint32_t state);
+    [[nodiscard]] core::Result<void> set_audio_focus(
+        const BusName& caller, std::uint64_t incarnation, std::uint64_t grant,
+        std::uint64_t session, std::uint32_t state);
     [[nodiscard]] std::uint64_t on_screen_attached(std::uint64_t attachment = 0);
     void on_screen_detached(std::uint64_t attachment);
     [[nodiscard]] bool try_activate_screen();
@@ -655,6 +678,33 @@ private:
     bool wired_margins_next_session_;
     LocationSource location_;
     DayNightSettings* day_night_{};
+    AudioControl* audio_{};
+    // AudioControl proves `audio`, the other backends keep what is theirs.
+    class ProofHooks final : public ResourceProofHooks {
+    public:
+        ProofHooks(ResourceProofHooks* rest, AudioControl* audio) : rest_(rest), audio_(audio) {}
+        [[nodiscard]] bool any() const { return rest_ || audio_; }
+        [[nodiscard]] bool handles(ResourceKind kind) const override {
+            return of(kind) && of(kind)->handles(kind);
+        }
+        [[nodiscard]] RetireOutcome begin_retire(const OperationFence& fence,
+                                                 std::string_view reason) override {
+            return of(fence.grant.resource)->begin_retire(fence, reason);
+        }
+        void retire_late_effect(const OperationFence& fence) override {
+            of(fence.grant.resource)->retire_late_effect(fence);
+        }
+
+    private:
+        [[nodiscard]] ResourceProofHooks* of(ResourceKind kind) const {
+            return kind == ResourceKind::audio && audio_ ? audio_ : rest_;
+        }
+        ResourceProofHooks* rest_;
+        AudioControl* audio_;
+    } proof_hooks_;
+    void bind_audio();
+    // The registration that may use the audio members now.
+    [[nodiscard]] core::Result<core::ConsumerId> audio_caller(const BusName& caller);
     void resource_changed(const ResourceChangedEvent& event);
     void sync_managed_screen_generation();
     std::optional<SessionSelection> selection_{};

@@ -6,6 +6,7 @@
 #include "IdrGate.hpp"
 #include "Options.hpp"
 #include "Runtime.hpp"
+#include "AudioBaseline.hpp"
 #include "ScreenBaseline.hpp"
 #include "Supervisor.hpp"
 #include "WiredWorker.hpp"
@@ -457,10 +458,10 @@ int run_managed(const Options& options, trust::ApprovedPhoneStore& store, helper
     std::error_code path_error;
 #ifdef AA_MANAGED_QA
     policy.wireless = qa::radio;
-    // Audio awaits row 8. Only the isolated USB bench omits both radio backends.
+    // The isolated USB bench omits both radio backends.
     auto& core = *bus.value().service().resource_grants();
-    for (auto kind : {ipc::ResourceKind::audio, ipc::ResourceKind::wifi, ipc::ResourceKind::bluetooth}) {
-        if (qa::radio && kind != ipc::ResourceKind::audio) continue;
+    for (auto kind : {ipc::ResourceKind::wifi, ipc::ResourceKind::bluetooth}) {
+        if (qa::radio) continue;
         const auto fence = core.pending_retire_fence(kind);
         if (!fence || !core.report_baseline_clean(*fence)) return 3;
     }
@@ -730,6 +731,9 @@ int run_managed(const Options& options, trust::ApprovedPhoneStore& store, helper
                 if (!bus.value().cycle(wait)) return 3;
                 continue;
             }
+            (void)AudioBaseline::poll(*grants, screen_baseline.descriptor(),
+                                      wireless_audio.has_retiring() || WirelessAudioLifecycle::has_abandoned() ||
+                                          wired.running() || wired.exiting() || probe.running() || probe.exiting());
         }
         if (const auto exit = supervisor.step(wait)) {
             supervisor.stop_approval();
