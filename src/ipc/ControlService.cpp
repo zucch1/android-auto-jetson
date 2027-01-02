@@ -901,7 +901,7 @@ std::map<std::string, std::string> ControlService::capabilities() const {
         result.emplace("resources.audio", "true");
         // 1.32.0: extended only. Matched exactly until the freeze.
         if (audio_) {
-            result.emplace("audio.handoff.draft", "1");
+            result.emplace("audio.handoff.draft", "2");
             result.emplace("audio.handoff.video", "idle");
         }
         result.emplace("resources.screen", "true");
@@ -1082,7 +1082,7 @@ core::Result<std::map<std::string, std::string>> ControlService::get_grant(
     const auto owner = grants_->owner_of(ResourceKind::audio, number);
     auto status = grants_->get_grant(audio_->left_behind(number) && owner ? *owner : active.value().consumer,
                                      incarnation, resource, number, now());
-    if (status) audio_->describe_grant(number, status.value(), now());
+    if (status) audio_->describe_grant(number, status.value());
     return status;
 }
 
@@ -1095,7 +1095,7 @@ void ControlService::bind_audio() {
             signal.registration = registered_->consumer;
             events_.emit(signal);
         }, event);
-    }, [this] { return now(); });
+    });
 }
 
 core::Result<core::ConsumerId> ControlService::audio_caller(const BusName& caller) {

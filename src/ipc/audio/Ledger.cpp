@@ -7,27 +7,21 @@ namespace {
 U32 chunk(Byte role) { return role == 1 ? 256 : 512; }
 U32 charge(Byte role, U32 frames) { return (frames + chunk(role) - 1) / chunk(role); }
 } // namespace
-Ledger::Ledger(U32 capacity, U32 window) : capacity_(capacity), window_(window) {}
+Ledger::Ledger(U32 capacity) : capacity_(capacity) {}
 const Budget &Ledger::budget(Byte role) const { return roles_[valid_role(role) ? role : 0]; }
 const Stream *Ledger::find(U64 id) const {
     auto i = entries_.find(id);
     return i == entries_.end() ? nullptr : &i->second;
 }
-bool Ledger::room(Byte role) const {
-    const auto &r = roles_[role];
-    return r.totals.held() + window_ * largest(role) <= capacity_ * (rate(role) / 1000) &&
-           r.records + window_ * (2 + charge(role, largest(role))) <= record_limit;
-}
 bool Ledger::pressure(Byte role) const {
     if (!valid_role(role))
         return false;
     const auto &r = roles_[role];
-    return 4 * r.totals.held() >= 3 * (capacity_ * (rate(role) / 1000) - window_ * largest(role)) ||
-           4 * r.records >= 3 * (record_limit - window_ * (2 + charge(role, largest(role))));
+    return 4 * r.totals.held() >= 3 * capacity_ * (rate(role) / 1000) || 4 * r.records >= 3 * record_limit;
 }
-bool Ledger::submit(Byte role, U64 id, U32 frames, U64 now) {
-    if (retiring_ || !valid_role(role) || !id || !frames || frames > largest(role) ||
-        capacity_ < 2000 || capacity_ > 10000 || (window_ != 1 && window_ != 4))
+bool Ledger::submit(Byte role, U64 id, U32 frames) {
+    if (!valid_role(role) || !id || !frames || frames > largest(role) || capacity_ < 2000 ||
+        capacity_ > 10000)
         return false;
     auto &r = roles_[role];
     const bool fresh = id > highest_;
@@ -35,10 +29,15 @@ bool Ledger::submit(Byte role, U64 id, U32 frames, U64 now) {
     if (!fresh && (!old || id != r.latest || old->ended))
         return false;
     const auto cost = charge(role, frames) + (fresh ? 2U : 0U);
-    if (r.owed == window_ || r.totals.submitted > UINT64_MAX - frames ||
-        r.totals.held() + frames > capacity_ * (rate(role) / 1000) ||
-        r.records + cost > record_limit)
+    const U64 room = capacity_ * (rate(role) / 1000);
+    if (2 * r.totals.held() <= room && 2 * r.records <= record_limit)
+        r.full = false;
+    if (r.totals.held() + frames > room || r.records + cost > record_limit)
+        r.full = true;
+    if (r.full) {
+        r.overflow += frames;
         return false;
+    }
     auto &s = entries_[id];
     s.role = role;
     s.id = id;
@@ -51,23 +50,6 @@ bool Ledger::submit(Byte role, U64 id, U32 frames, U64 now) {
     s.deliveries.push_back(s.counts.submitted);
     r.totals.submitted += frames;
     r.records += cost;
-    ++r.owed;
-    if (!room(role) && !r.since) {
-        r.since = now;
-        r.withheld = true;
-    }
-    return true;
-}
-bool Ledger::credit(Byte role, U64 now) {
-    if (!valid_role(role))
-        return false;
-    auto &r = roles_[role];
-    if (!r.owed || (!retiring_ && !room(role)))
-        return false;
-    --r.owed;
-    if (r.since && now >= *r.since)
-        r.withheld_ns += now - *r.since;
-    r.since.reset();
     return true;
 }
 bool Ledger::can_start(Byte role) const {
@@ -153,10 +135,19 @@ bool Ledger::report(const Position &p) {
     }
     return true;
 }
-void Ledger::retire() { retiring_ = true; }
+void Ledger::retire() {
+    retiring_ = true;
+    for (auto i = entries_.begin(); i != entries_.end();) {
+        auto &s = (i++)->second;
+        if (s.started)
+            continue;
+        s.counts.aa_cancel = s.counts.submitted;
+        roles_[s.role].totals.aa_cancel += s.counts.aa_cancel;
+        fold(s.id);
+    }
+}
 bool Ledger::next_session() {
-    if (!retiring_ || !entries_.empty() ||
-        std::any_of(roles_.begin(), roles_.end(), [](const Role &r) { return r.owed != 0; }))
+    if (!retiring_ || std::any_of(roles_.begin(), roles_.end(), [](const Role &r) { return r.active != 0; }))
         return false;
     input_ = {};
     for (auto &r : roles_)
@@ -164,25 +155,18 @@ bool Ledger::next_session() {
     retiring_ = shutdown_ = false;
     return true;
 }
-bool Ledger::set_window(U32 window) {
-    if ((window != 1 && window != 4) || !entries_.empty() ||
-        std::any_of(roles_.begin(), roles_.end(), [](const Role &r) { return r.owed != 0; }))
-        return false;
-    window_ = window;
-    return true;
-}
-U64 Ledger::withheld_ns(Byte role, U64 now) const {
-    const auto &r = roles_[valid_role(role) ? role : 0];
-    return r.withheld_ns + (r.since && now > *r.since ? now - *r.since : 0);
-}
 void Ledger::shutdown_write() {
-    retire();
+    if (!retiring_)
+        retire();
     shutdown_ = true;
 }
 void Ledger::close(U64 id, U64 intent) {
-    retire();
-    while (!entries_.empty()) {
-        auto &s = entries_.begin()->second;
+    if (!retiring_)
+        retire();
+    for (auto i = entries_.begin(); i != entries_.end();) {
+        auto &s = (i++)->second;
+        if (!s.started)
+            continue;
         auto &c = s.counts;
         auto &t = roles_[s.role].totals;
         auto possible = s.id == id ? std::clamp(intent, s.sent, c.submitted) : s.sent;

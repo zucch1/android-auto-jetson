@@ -137,7 +137,8 @@ class Bench:
         """Every frame that AA counted, per role."""
         resources = self.api.GetResources()
         totals = [self.controller.totals(grant) for grant in grants]
-        return {role: int(resources[f'audio.ungranted.{role}']) + sum(int(t[f'{role}.submitted']) for t in totals)
+        return {role: int(resources[f'audio.ungranted.{role}']) +
+                sum(int(t[f'{role}.submitted']) + int(t[f'{role}.overflow']) for t in totals)
                 for role in ROLES.values()}
 
     def alive(self, limit=.25):
@@ -145,6 +146,18 @@ class Bench:
         self.api.GetResources()
         took = time.monotonic() - begin
         assert took < limit, f'the control bus took {took:.3f} s'
+
+    def goes_on(self, phone, seconds):
+        """For that long the phone session, video and the control bus go on, and every credit comes back."""
+        before, lost = phone.ask('pings'), phone.ask('counts')['media']['lost']
+        end = time.monotonic() + seconds
+        while time.monotonic() < end:
+            self.alive()
+            time.sleep(.05)
+        now = phone.ask('pings')
+        assert now['answered'] - before['answered'] >= seconds * 5 and now['worst_ms'] < 250, now
+        assert now['pictures'] - before['pictures'] >= seconds * 10, (before, now)
+        assert phone.ask('counts')['media']['lost'] == lost, 'a credit was held back'
 
 
 @contextlib.contextmanager
@@ -202,10 +215,12 @@ def whole_life():
         wait(lambda: audiod.ends(1) == [1], 'pause')
         controller.api.SetAudioFocus(run.incarnation, grant, u64(session), u32(1))
         phone.event('audio_focus')
+        phone.tell('play')
+        wait(lambda: any(s['role'] == 1 and not s['end'] for s in audiod.streams.values()), 'music again')
 
         # A revoke tells the phone first and keeps its session.
         run.revoke(grant)
-        assert phone.event('audio_focus') == {'event': 'audio_focus', 'state': 3, 'unsolicited': True}
+        assert phone.event('audio_focus') == {'event': 'audio_focus', 'state': 5, 'unsolicited': True}
         audiod.finish()
         controller.confirm(grant, session)
         wait(lambda: controller.totals(grant)['state'] == 'released', 'release')
@@ -269,7 +284,7 @@ def worker_dies():
             if exact:
                 phone.quiet(200)
                 os.kill(run.process.pid, signal.SIGSTOP)
-                time.sleep(.5)  # one delivery per role is on its way, the next waits for its credit
+                time.sleep(.5)  # all of it waits in the relay
                 sent = phone.quiet()
                 already = before
             if step == 'focus unsent':
@@ -306,71 +321,109 @@ def audiod_stalls():
         controller = run.controller
         grant, session, phone, audiod = run.begin()
         wait(lambda: len(audiod.samples[1]) > 24000, 'sound')
-        for seconds in (.3, 1.2, 6):
-            phone.ask('pings')
-            lost = phone.ask('counts')['media']['lost']
+        for seconds in (.3, 1.2, 10):
             audiod.stalled = True
-            end = time.monotonic() + seconds
-            while time.monotonic() < end:
-                run.alive()
-                time.sleep(.05)
+            run.goes_on(phone, seconds)
+            totals = controller.totals(grant)
             audiod.stalled = False
-            pings = phone.ask('pings')
-            assert pings['answered'] >= seconds * 5 and pings['worst_ms'] < 250, pings
+            # The grant's capacity of 2 s covers the short ones.
+            assert (int(totals['media.overflow']) > 48000 * 6) == (seconds > 2), totals
+            assert int(totals['media.held']) <= 96000
             heard = len(audiod.samples[1])
-            wait(lambda: len(audiod.samples[1]) > heard + 24000, 'sound after the stall')
-            if seconds < 2:  # the grant's capacity covers it
-                assert phone.ask('counts')['media']['lost'] == lost
-        assert controller.totals(grant)['media.phone_loss'] == 'possible'
+            wait(lambda: len(audiod.samples[1]) > heard + 144000, 'sound after the stall')
+        assert audiod.ends(1) == [6], audiod.ends(1)
+        assert phone.quiet() == run.taken(grant)
 
-        # audiod dies. The phone goes on until the grant is full, and nothing is thrown away.
+
+def audiod_dies():
+    with bench() as run:
+        controller = run.controller
+        grant, session, phone, audiod = run.begin()
+        wait(lambda: len(audiod.samples[1]) > 24000, 'sound')
         audiod.kill()
         controller.signal('AudioStateChanged', lambda s: s[4:] == ('eof', 'eof'))
-        run.alive()
-        # The music restarts while AA holds its credit back. The new stream is not paid for the old one.
-        withheld = int(controller.totals(grant)['media.withheld_ms'])
-        wait(lambda: int(controller.totals(grant)['media.withheld_ms']) > withheld + 200, 'withheld credit')
-        for state in (3, 1):
-            controller.api.SetAudioFocus(run.incarnation, grant, u64(session), u32(state))
-            phone.event('audio_focus')
-            time.sleep(.1)
-        pings = phone.ask('pings')['answered']
-        wait(lambda: phone.ask('pings')['answered'] > pings + 2, 'answers')
+        run.goes_on(phone, 10)
+        assert int(controller.totals(grant)['media.overflow']) > 48000 * 6
         run.revoke(grant)
-        phone.event('audio_focus')
+        assert phone.event('audio_focus')['state'] == 5
         controller.confirm(grant, session)
         wait(lambda: controller.totals(grant)['state'] == 'released', 'release')
         settled(controller.totals(grant))
-        assert phone.quiet() == run.taken(grant)
+        # The next grant and a gain are enough.
+        second = controller.grant()
+        audiod = controller.open(second, session)
+        controller.api.SetAudioFocus(run.incarnation, second, u64(session), u32(1))
+        wait(lambda: len(audiod.samples[1]) > 48000, 'sound again')
+        assert phone.quiet() == run.taken(grant, second)
 
 
-def supervisor_stuck():
-    """It can't hold up the phone. When it dies, so does the worker."""
+def audiod_never_comes():
     with bench() as run:
-        grant, _, phone, audiod = run.begin()
-        wait(lambda: len(audiod.samples[1]) > 24000, 'sound')
-        phone.ask('pings')
-        os.kill(run.process.pid, signal.SIGSTOP)
-        time.sleep(3)
-        pings, counts = phone.ask('pings'), phone.ask('counts')
-        os.kill(run.process.pid, signal.SIGCONT)
-        assert pings['answered'] >= 20 and pings['worst_ms'] < 250, pings
-        assert counts['media']['outstanding'] == 1, counts  # the worker holds the credit
-        heard = len(audiod.samples[1])
-        wait(lambda: len(audiod.samples[1]) > heard + 24000, 'sound after it')
+        controller = run.controller
+        grant = controller.grant()
+        controller.start()
+        phone = run.phone()
+        session = controller.session()
+        run.goes_on(phone, 10)
+        assert int(controller.totals(grant)['media.overflow']) > 48000 * 6
+        audiod = controller.open(grant, session)
+        wait(lambda: len(audiod.samples[1]) > 96000 + 48000, 'sound in the end')
+        assert audiod.ends(1) == [6], audiod.ends(1)
         assert phone.quiet() == run.taken(grant)
+
+
+def supervisor_stops():
+    """For 1 s: the worker goes on alone and nothing is lost. For good: that costs the session, and
+    its death the worker."""
+    with bench() as run:
+        controller = run.controller
+        grant, session, phone, audiod = run.begin()
+        wait(lambda: len(audiod.samples[1]) > 24000, 'sound')
+        before, lost = phone.ask('pings'), phone.ask('counts')['media']['lost']
+        os.kill(run.process.pid, signal.SIGSTOP)
+        time.sleep(1)
+        now, counts = phone.ask('pings'), phone.ask('counts')
+        os.kill(run.process.pid, signal.SIGCONT)
+        assert now['answered'] - before['answered'] >= 5 and now['worst_ms'] < 250, now
+        assert now['pictures'] - before['pictures'] >= 10, (before, now)
+        assert counts['media']['lost'] == lost, 'a credit was held back'
+        heard = len(audiod.samples[1])
+        wait(lambda: len(audiod.samples[1]) > heard + 72000, 'sound after it')
+        assert phone.quiet(1000) == run.taken(grant)
+        assert controller.session() == session and int(controller.totals(grant)['media.overflow']) == 0
+
+        # Beyond what the relay keeps, the worker ends the session itself.
+        worker = run.worker()
+        audiod.stalled = True  # nobody reads its reports
+        os.kill(run.process.pid, signal.SIGSTOP)
+        gone = lambda: (not Path(f'/proc/{worker}/fd').exists() or  # noqa: E731
+                        Path(f'/proc/{worker}/stat').read_text().split()[2] == 'Z')
+        begin = time.monotonic()
+        wait(gone, 'end of the worker', 12)
+        print(f'the worker waited {time.monotonic() - begin:.1f} s for its supervisor')
+        os.kill(run.process.pid, signal.SIGCONT)
+        audiod.stalled = False
+        audiod.finish()
+        controller.confirm(grant, session)
+        settled(controller.totals(grant))
+        wait(lambda: controller.state() == 'granted', 'the grant back')
+        wait(lambda: int(run.api.GetResources()['audio.session']) == 0, 'the end')
+        controller.start()
+        run.phone()
+        audiod = controller.open(grant, controller.session())
+        wait(lambda: len(audiod.samples[1]) > 24000, 'sound of the next session')
+
         worker = run.worker()
         run.process.kill()
         run.process.wait()
         audiod.thread.join(1)
         assert not audiod.thread.is_alive() and not audiod.error
         assert 3 not in audiod.ends(1)  # a bare EOF
-        wait(lambda: not Path(f'/proc/{worker}/fd').exists() or
-             Path(f'/proc/{worker}/stat').read_text().split()[2] == 'Z', 'end of the worker', 2)
+        wait(gone, 'end of the worker', 2)
 
 
 def timing():
-    """Prints how long a credit and a location withdrawal take while sound plays."""
+    """Prints how long a location withdrawal takes while sound plays."""
     with bench() as run:
         run.api.SetLocationProvider(True)
         grant, session, phone, audiod = run.begin()
@@ -390,13 +443,11 @@ def timing():
         run.api.ReleaseAll(run.incarnation, u32(5000), 'sleep')
         audiod.finish()
         assert run.records('location_first_batch')  # the phone did get fixes
-        relay, = wait(lambda: run.records('audio_relay'), 'relay record')
         took.sort()
-        print(json.dumps(relay))
         print(f'location withdrawals {len(took)}: median {took[len(took) // 2]:.2f} ms, '
               f'p99 {took[len(took) * 99 // 100]:.2f} ms, worst {took[-1]:.2f} ms')
-        assert relay['credits'] > 200 and relay['p99_us'] < 60_000, relay  # below 10 ms on an idle machine
         assert took[len(took) * 99 // 100] < 60, took
 
 
-{'life': whole_life, 'kill': worker_dies, 'stall': audiod_stalls, 'stuck': supervisor_stuck, 'timing': timing}[PART]()
+{'life': whole_life, 'kill': worker_dies, 'stall': audiod_stalls, 'dead': audiod_dies, 'absent': audiod_never_comes,
+ 'stuck': supervisor_stops, 'timing': timing}[PART]()

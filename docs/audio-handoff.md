@@ -31,7 +31,7 @@ All times in the protocol are `CLOCK_MONOTONIC` nanoseconds on the one machine, 
 |---|---|
 | Receives, decodes and separates the three roles | Mixing, ducking, volume, mute, left/right placement |
 | Stamps each block with content time | Which navigation speaks. Mute the other at zero gain and keep reading it |
-| Returns the phone's credits, within infotainment's capacity | Buffer depth, output device, route, output clock and rate correction |
+| Acknowledges every delivery at once, and counts what doesn't fit infotainment's capacity (§5) | Buffer depth, output device, route, output clock and rate correction |
 | Relays the phone's focus requests, sends the answers | Every focus decision |
 | Counts every frame until it is presented, cancelled or unknown | Reports what was received, presented and cancelled |
 | Holds video to the speaker timeline | Publishes that timeline. Drives the lighting from it, inside its own process |
@@ -65,9 +65,13 @@ receiver without the draft key. Such a receiver still takes any terms for an `au
 
 | Key | Value | When |
 |---|---|---|
-| `audio.handoff.draft` | Draft revision, `1` first. Any incompatible change raises it. Match it exactly | Until the freeze, and only in uninstalled test programs |
+| `audio.handoff.draft` | Draft revision, now `2`. Any incompatible change raises it. Match it exactly | Until the freeze, and only in uninstalled test programs |
 | `audio.handoff.video` | `idle`: video does not follow the schedule yet. `follows`: it does | Beside the draft key |
 | `audio.handoff` | Wire version, `3` | From the freeze on. It replaces both draft keys |
+
+**Draft 2** (2027-01-02) against draft 1, after the first run with a real phone: AA never withholds a credit. What doesn't
+fit is `<role>.overflow`, `withheld_ms` and `phone_loss` are gone (§§5, 6), END has reason 6 (§3.1), and a revoke tells
+the phone 5 instead of 3 (§8).
 
 The existing `resources.audio=true` says only that grants exist. It does not mean this protocol is there. Wire
 versions 1 and 2 are the prototypes' layouts, so a prototype tool can't be mistaken for version 3.
@@ -97,7 +101,7 @@ and `.system` (§2.5).
 
 | Term | Range | Recommended | Meaning |
 |---|---|---|---|
-| `capacity_ms` | 2000–10000 | 4000 | Sound per role that may be in flight (§5). Both sides reserve memory for it |
+| `capacity_ms` | 2000–10000 | 4000 | Sound per role that may be in flight (§5). Both sides reserve memory for it. More is dropped and counted |
 | `idle_hold_ms` | 0–300 | 60 on USB, 120 on Wi-Fi | How long video is held when no sound is scheduled (§4.4) |
 
 These are infotainment's terms, as RH §4.3 point 6 requires. The time to retire is the `deadline_ms` of the revoke
@@ -109,7 +113,7 @@ that ends the grant, not a term.
    home. Without a pending `want_id`, use 0. AA reserves the queue for `capacity_ms` now, or refuses the grant.
 2. When AA has an authenticated phone session it raises `audio.session`, a number that never repeats within an
    incarnation, and emits `AudioStateChanged(unattached)`. A reconnect is a new session. From here the phone may send.
-   **Until ATTACH the sound waits in AA's own queue**, under the same credit rule as later (§5). Open at once, because
+   **Until ATTACH the sound waits in AA's own queue**, within the same capacity as later (§5). Open at once, because
    this wait becomes latency.
 3. The controller calls `OpenAudio` with 3 and a `max_payload` of 1024–8192 bytes (a multiple of 4). The grant goes to
    `acquiring`. A grant has one endpoint at a time.
@@ -133,21 +137,18 @@ on Wi-Fi and on USB**. No other AA process ever holds it, so a dead supervisor i
 
 **On USB a worker process talks to the phone**, and its sound crosses one more hop inside AA: the *relay*, a private
 `SOCK_SEQPACKET` pair that the supervisor makes for each worker (`tools/audio_relay.hpp`). Deliveries, channel stops and
-focus requests go up. Credits and focus answers come down. Queue, counts, clock and schedule stay in the supervisor.
+focus requests go up. Focus answers come down. Queue, counts, clock and schedule stay in the supervisor.
 `audiod` and the controller see none of this. Its rules:
 
-- **The supervisor wakes on the relay and on the endpoint**, not on its next tick. USB has one credit, so the phone's
-  rate depends on the way there and back.
-- **Neither side blocks on it.** What the socket doesn't take waits in the sender in order. The worker keeps the
-  credit meanwhile and goes on serving the link, video and control.
-- **Bound up:** 64 waiting messages in the worker. A phone that keeps to its one credit per role can't get near it. Beyond
-  it the phone ignored its window, and the session ends with a protocol error (§5).
-- **Bound down:** 256 waiting messages in the supervisor. At most 197 can come due at once: in each role the 64
-  deliveries that may wait outside the budget (§5) and the one that is owed, then a focus answer and a refusal. With
-  more the worker is stuck. The supervisor counts what it had handed over, closes the relay and settles the session, and
-  the worker ends when it reads the EOF.
+- **The worker acknowledges a delivery once it is in the relay.** The supervisor has no part in that.
+- **The supervisor wakes on the relay and on the endpoint**, not on its next tick.
+- **Neither side blocks on it.** What the socket doesn't take waits in the sender in order, and the worker goes on
+  serving the link, video and control.
+- **Bound up:** what the socket holds and 64 waiting messages in the worker. Together that is at least 1 s of sound in all
+  roles. With the scripted phone it was 4.1 s on a laptop. A supervisor that stands still for longer costs the phone
+  session: the worker ends it with `ipc_queue_full`.
+- **Down** at most two messages can wait: the newest focus answer and a refusal.
 - A message of the wrong size closes the relay: only a delivery has sound behind its header.
-- A credit names the link and the channel generation it was taken in. The worker drops one of an older link or channel.
 - The time of a delivery is when the worker had all of it.
 - If either end dies, the other reads EOF. The worker then ends its session, as it does without its supervisor today.
 
@@ -166,8 +167,7 @@ There is no path to connect to, no second registration and no same-UID attach. H
 
 A phone can send sound while no grant is live, for example a system sound after a revoke: AA can ask it to stop only
 through focus. AA then acknowledges it, throws it away and counts its frames per role as `ungranted`, since the
-receiver started (`GetResources`). The no-loss rule binds a
-live grant (RH §4.3 point 6), and withholding credits here would stall the session that a revoke must keep.
+receiver started (`GetResources`).
 *Prototype:* its fake phone stops on command (`Replay::stop()`), which a real one doesn't.
 
 ## 3. Records
@@ -188,7 +188,7 @@ Both sides must read on after it until the 0 bytes, or they lose the final repor
 
 `sequence` starts at 1 per direction and endpoint. A record gets the next number when its send succeeds, so a refused
 or replaced one leaves no hole. A wrong version, type, size, value or sequence, a truncated packet or a broken limit
-is a **protocol fault**: whoever finds it closes the endpoint. AA reports `fault`, queues until full and waits for a
+is a **protocol fault**: whoever finds it closes the endpoint. AA reports `fault`, queues until full (§5) and waits for a
 revoke. `audiod` tells its controller, which revokes.
 
 There is no field negotiation. A new layout is a new version, chosen in `OpenAudio`. AA offers the version asked for
@@ -224,8 +224,9 @@ or refuses.
 - **END** carries `first` and `reason`. Its `flags`, `frames`, `delivery` and all times are 0. A revoke can cut a
   delivery short, so END may come without a last block before it.
 - END reasons: 1 the phone stopped the channel, 2 revoked, 3 session ended, 4 the phone's clock jumped, 5 suspected
-  gap in the sound (§6.3). After 4 and 5 a new START follows at once, and `audiod` plays on without a gap. Process
-  death and faults give EOF without END.
+  gap in the sound (§6.3), 6 overflow: what followed didn't fit and was dropped (§5). After 4 and 5 a new START follows
+  at once, and `audiod` plays on without a gap. After 6 it follows once half the capacity is free. Process death and
+  faults give EOF without END.
 
 ### 3.2 `audiod` → AA
 
@@ -464,75 +465,70 @@ it.
 
 ## 5. Credits and memory
 
-**Decision: USB keeps one credit, Wi-Fi keeps four, and each is returned when AA has taken the delivery in and there
-is room for the next, not when it was heard.** That is what standalone does today ("the credit is then granted on
-receipt", `AudioRenderWorker.hpp`) and what the soaks qualified.
+**Decision: AA never withholds a credit.** USB keeps one credit per role and Wi-Fi four, and each is returned as soon as
+AA has the delivery, whatever becomes of the sound. That is what standalone does today ("the credit is then granted on
+receipt", `AudioRenderWorker.hpp`).
 
-*Prototype:* `replenish()` waits for `presented`. With one credit the next delivery can't arrive until the last has
-been heard, so every delivery is followed by a gap. More credits don't repair it:
-
-- At 200 ms of latency five deliveries of 42.7 ms are in flight, at 300 ms eight, which is the most
-  `AudioCreditPolicy` allows.
-- Even with eight, an output stall of 1.2 s would hold the phone back for about a second. Its capture buffer is 341
-  ms. What doesn't fit is lost in the phone, where nobody can count it.
+**Why: the phone doesn't wait for it.** On 2027-01-02 an A26 on USB sent the next delivery 350–400 ms after a credit was
+withheld. That breaks its own window, and the session ended. It happened with `audiod` stalled for 6 s, and 3 s
+after `audiod` was killed. #60 had seen the same once (`kStallBypassAfterNs`). So a credit can't hold the phone back, and
+a receiver that counts on it loses the session. Draft 1 did. This follows the owner's choice for #60: drop and report,
+don't end the session.
 
 **The rule.** For each role, `held` is the sound taken in and not yet presented, unknown or cancelled, in ms, wherever
 it is: AA's queue, the kernel, `audiod`, the device. It counts real frames. `records` counts its unsettled records as
-if `max_payload` were 1024, and a START as 2 (itself and its END). AA returns a role's oldest owed credit when
+if `max_payload` were 1024, and a START as 2 (itself and its END). The budget is `capacity_ms` of `held` and 16,384
+`records`. Neither depends on the real `max_payload`, so AA reserves both at `GrantResource`.
 
-```text
-held    + window × largest delivery                   ≤ capacity_ms
-records + window × (records of a largest delivery + 2) ≤ 16,384
-```
-
-so everything the phone may still send already has room. The rest stays owed until a POSITION makes room, or a revoke
-returns it (§7.1). Neither budget depends on the real `max_payload`, so AA reserves both at `GrantResource`. It
-creates a START only together with the first delivery.
+- **A delivery that fits is taken in.** From then on AA doesn't throw it away while the grant lives, whatever the stall.
+- **One that doesn't fit is dropped whole** and counted as `<role>.overflow`. The open stream ends with END 6, behind
+  the sound that was taken in.
+- **After that the role takes nothing until both are down to half of their budget.** Then the next delivery starts a new
+  stream. Without this rule sound at the limit would come and go with every delivery. The content times of the two
+  streams show the gap.
+- Each role has its own budget, and the others go on.
+- **Sound that arrives while an old endpoint still retires** follows the same rule in the same budget, which the old
+  endpoint's unsettled sound still uses. It waits in AA. If that session also ends, or the grant is revoked, it is
+  `aa_cancel`.
+- **`pressure` comes first,** at three quarters of either budget. If the stall goes on, the controller should retire the
+  grant now, while nothing is lost. AA sends no signal for the overflow itself: the counts have it.
 
 Charge each delivery in consecutive 1024-byte chunks with a possible shorter tail. Release each
-charge once its last frame settles, and both START/END charges at final settlement of the stream.
+charge once its last frame settles, and both START/END charges at final settlement of the stream. AA creates a START
+only together with the first delivery.
 The 64-stream limit counts STARTs sent and still unsettled. A queued start consumes memory and
 record budget while waiting for a slot.
 
-**Small deliveries can't deadlock this.** Even with one frame each they reach the record limit at about 339 ms of media or 1
+**Small deliveries fit too.** Even with one frame each they reach the record limit at about 339 ms of media or 1
 s of voice in a continuous stream, above the largest start depth. And `audiod` must start a stream as soon as it holds its depth, **or**
 nothing has arrived for the length of the depth, or END was read.
-
-| | USB | Wi-Fi |
-|---|---|---|
-| Credits per role | 1 | 4 |
-| Reserved for them: media, voice | 100, 200 ms | 400, 800 ms |
-| `held` at which credits stop, at 4000 ms: media, voice | 3900, 3800 ms | 3600, 3200 ms |
 
 | Stage | What is owned there | Ends with |
 |---|---|---|
 | Phone | A credit | Delivery received |
-| AA queue | PCM and the owed credit | Credit: the rule above. PCM: accepted by the socket |
+| AA queue | PCM | Accepted by the socket, or cancelled |
 | Kernel, `audiod`, device | PCM, charged to `held` | `presented`, `unknown` or `cancelled` |
 
-- **A returned credit says there is room. It never says the sound was heard.** Only POSITION says that.
+- **A returned credit says only that AA has the delivery.** It never says that the sound was heard. Only POSITION says that.
 - **Memory.** At 4000 ms the PCM is at most 768,000 bytes of media and 128,000 each of guidance and system: 1,024,000
   bytes. If `audiod` doesn't read, all of it is in AA. If it reads at once, all of it is in `audiod`. AA reserves it
   at `GrantResource`, `audiod` before ATTACH, and `audiod` must always accept that much.
-- **No discard.** While the grant lives, neither side throws sound away, whatever the stall.
-- **Sound that the budget has no room for** can still arrive when a channel restarts or a session begins while the old
-  endpoint retires. It waits in order in AA with its credit unpaid, outside the grant's counts until it is taken in. At
-  most 64 deliveries per role wait so. Only a phone that ignores its credit window sends more, and that ends its session.
-  What still waits at a revoke or session end is `ungranted`, not lost from the counts.
-- **`pressure` comes before credits stop:** at three quarters of either budget after subtracting its window
-  reservation. At 2000 ms with four voice credits that means 900 ms, before the 1200 ms threshold.
-  If the stall goes on, the controller should retire the grant now, while every lost frame can still be counted.
-- **Once a credit was withheld, sound may be lost in the phone.** From then on `GetGrant` shows `phone_loss=possible`
-  for the role, size unknown, and `withheld_ms`, even if no later stamp shows a gap (§6.3).
 
 This reads RH §4.3 point 4 ("one credit per AAP delivery, its owner defined at each stage") as: the credit ends in AA,
 and the space it stands for is tracked to the speaker.
+
+*Prototype:* it returns a credit once the sound was `presented`, so with one credit every delivery is followed by a gap,
+and a stall leaves the phone without one.
 
 ## 6. Counting
 
 ### 6.1 The equation
 
-AA counts a frame as `submitted` before it returns any credit for it. For every stream, role and grant:
+**Every frame that AA received from the phone is in exactly one place:** `submitted` or `overflow` of one grant (§5), or
+`ungranted` (§2.5). AA counts it before it acknowledges the delivery. On USB the worker acknowledges, and counting begins
+where the supervisor takes the delivery in (§6.2).
+
+`overflow` and `ungranted` frames never reach a stream. For every stream, role and grant:
 
 ```text
 live:     submitted = presented + unknown + held
@@ -559,7 +555,7 @@ last 32 settled ones. It answers during and after the grant, for the last 64 gra
 | Key | Value |
 |---|---|
 | `<role>.submitted`, `.presented`, `.output_lost`, `.unreported`, `.aa_cancel`, `.output_cancel`, `.held` | Frames (§6.1). `<role>` is `media`, `guidance` or `system`. `held` is 0 once retired |
-| `<role>.withheld_ms`, `.phone_loss` | How long credits were held back, and `none` or `possible` (§5) |
+| `<role>.overflow` | Frames that didn't fit the budget and were dropped (§5). Not part of `submitted` |
 | `<role>.latency_max_ms` | The largest latency (§9) of a delivery that an observed POSITION covered |
 | `<role>.suspected`, `.suspected_ms` | Count and length of the forward jumps (§6.3) |
 | `focus.requests`, `.replies`, `.set`, `.timeouts` | Requests from the phone, accepted `ReplyAudioFocus` and `SetAudioFocus`, and requests AA answered after 2 s |
@@ -576,11 +572,10 @@ last 32 settled ones. It answers during and after the grant, for the last 64 gra
 | USB worker dies | The supervisor reads the relay to its end and counts that, then settles the session (below) |
 | Receiver dies | AA's counts are gone, `submitted` included. `audiod`'s received and presented counts are all there is. What lay beyond them is unknown, in size too, and the controller records it so |
 
-**A dead USB worker** loses only what it had received and not yet handed to the relay. Nobody can count that, so AA
-doesn't claim it: `submitted` begins where the supervisor takes a delivery in. **It is at most one delivery per role,**
-because the phone gets its next credit only after the supervisor has counted the last one. A channel that the phone has
-just set up again has a new credit, and then it can be two. Everything beyond the relay is counted exactly, since the
-supervisor does all sends to `audiod` itself.
+**A dead USB worker** loses only what it had received and not yet handed to the relay's socket. Nobody can count that, so
+AA doesn't claim it: `submitted` begins where the supervisor takes a delivery in. Normally that is the one delivery it was
+working on. Only if the supervisor wasn't reading can it be up to 64 messages more (§2.3). Everything in the socket is
+counted exactly, since the supervisor does all sends to `audiod` itself.
 
 *Prototype:* every START uses one of 64 epochs per grant and none is ever freed. Each guidance prompt that the phone
 starts and stops takes one, and at the limit credits stop for good. Settled streams must fold into the role totals.
@@ -596,11 +591,9 @@ length as `suspected` and never adds them to the equation. It can't tell them ap
 
 `RevokeResource(incarnation, "audio", grant, deadline_ms, reason)`. The phone session stays.
 
-1. AA closes admission and **returns every credit it owes, once**. New sound is `ungranted` and acknowledged at once
-   (§2.5). Otherwise a USB phone whose only credit is owed by a full queue stays silent for good, under the next grant
-   too. Each credit goes out only if its channel generation is still current, as `AvSink::complete_av_delivery` checks
-   today, so a restarted channel never gets an old one. Open focus requests are void.
-2. AA sends the phone an unsolicited focus `loss`, if the link is up.
+1. AA closes admission. New sound is `ungranted` (§2.5). Open focus requests are void.
+2. AA sends the phone an unsolicited focus change to `loss transient` (5), if the link is up, or to `loss` (3) if that is
+   its state already (§8).
 3. AA drops what it has not sent, sends END 2 for each open stream if the socket takes it, and shuts down its write
    side.
 4. `audiod` reads to EOF, plays out or cancels what it holds, sends a final POSITION for each stream and **closes the
@@ -615,8 +608,8 @@ Schedules and focus are fenced from step 1 on. Reports read after it change only
 
 **Two separate proofs, in any order.** Infotainment proves that its output is quiet. AA's proof is all of these:
 
-- admission is closed, and owed credits are returned or their channel is gone;
-- the focus `loss` is sent or the link is gone (after a session end: the link is gone). On USB "sent" is the worker's
+- admission is closed;
+- the focus change of step 2 is sent or the link is gone (after a session end: the link is gone). On USB "sent" is the worker's
   word that it wrote the message to the phone, or the worker's death;
 - every frame is settled (§6.1);
 - no AA process holds the endpoint:
@@ -649,7 +642,7 @@ where the grant goes afterwards:
 
 The grant core gives every cause a new operation number and refuses proofs for the old one (`end_use`,
 `start_revoke`). So the audio hook must keep its proofs per endpoint and hand them in again. If a new phone session
-starts meanwhile, its sound waits in AA's queue while the grant is live, and is `ungranted` once it is being revoked.
+starts meanwhile, its sound waits in AA's queue while the grant is live (§5), and is `ungranted` once it is being revoked.
 
 ### 7.2 Other endings
 
@@ -657,7 +650,7 @@ starts meanwhile, its sound waits in AA's queue while the grant is live, and is 
 |---|---|---|
 | Phone session ends, or a managed restart | As above with END 3. After the proof the grant is back at `granted` and waits for `OpenAudio` with the next session | Drain or cancel, close, confirm. Then open again |
 | `ReleaseAll` (sleep) | A revoke of `audio` with the barrier up. `released` is required before sleep | Confirm like any revoke. After `ResumeGrants`, grant again |
-| `audiod` dies | State `eof`. Queues until full, then withholds credits. No discard until the revoke | The controller checks that the process and its output streams are gone, revokes, confirms `cancelled`, grants again with the new `audiod` |
+| `audiod` dies | State `eof`. Queues until full, then drops and counts what follows as `overflow` (§5). The phone session goes on | The controller checks that the process and its output streams are gone, revokes, confirms `cancelled`, grants again with the new `audiod` |
 | Controller dies or unregisters | The session ends at once and everything is revoked (RH §8 Q1). END 3, EOF | `audiod` fades out and closes within 1 s without being told. The next registration confirms |
 | USB worker dies | The supervisor takes in what the relay still holds and ends the session: END 3, then shutdown | As for a session end |
 | Receiver dies | EOF without END | Retire the old endpoint before granting `audio` in the new incarnation |
@@ -693,19 +686,32 @@ controller's to retire, as with the decoder.
 ## 8. Focus
 
 - The phone asks with gain (1), transient (2), transient may duck (3) or release (4). AA sends `AudioFocusRequested`.
-- **Release** is answered by AA with `loss` at once, and the signal is information. Nothing is left to decide.
+- **Release** is answered by AA with `loss` (3) at once, and the signal is information. Nothing is left to decide.
 - **Gain** needs `ReplyAudioFocus` with an AAP focus state, 1–7. A new request replaces the open one, and a reply to
   an older one is `Error.StaleState`. Every id must match.
 - **The ids are checked again where the message is written to the phone**, on USB in the worker. There every answer has a number
   that only grows, only the newest is written, and one for an older link is dropped. So a late gain can't undo a revoke.
-- No answer within 2 s: AA answers `loss` and counts `focus.timeouts`. Infotainment's rule today is to allow every
-  request, so answer at once.
+- No answer within 2 s: AA answers `loss transient` (5) and counts `focus.timeouts`. Infotainment's rule today is to allow
+  every request, so answer at once.
 - `SetAudioFocus` is for infotainment's own reasons: a call, its own music, or a grant that came after the phone had
   asked. It closes an open request, and a later reply to that one is `Error.StaleState`. *Prototype:* it has no such
   call, so infotainment could not pause the phone's music.
-- Without a live grant AA answers every gain with `loss`. The signal still goes out, with `grant` 0, so infotainment can
-  grant and then use `SetAudioFocus`.
+- Without a live grant AA answers every gain with `loss transient` (5). The signal still goes out, with `grant` 0, so
+  infotainment can grant and then use `SetAudioFocus`.
+- **A revoke sends 5.** If the newest state the phone was told in this session is 3, it stays at 3.
 - Focus doesn't touch streams, credits or counts, and is separate from navigation focus.
+
+**What the states do on the A26**, with its music, over USB on 2027-01-02:
+
+| State | The phone's music |
+|---|---|
+| 1 gain | Plays. After 5 it comes back by itself about 1.5 s after the gain |
+| 3 loss | Stops, and **stays off until someone presses play**, also after a new grant and a gain |
+| 4 loss transient, can duck | Goes on playing |
+| 5 loss transient | Pauses |
+
+So use 5 for everything that ends again: a call, a prompt of your own, your own app in front. Use 3 only to stop Android
+Auto's music for good. After a revoke, grant again and send `SetAudioFocus` with 1: nothing else is needed.
 
 ## 9. Latency
 
@@ -771,14 +777,14 @@ earliest sound.
 | Stall | `audiod` | AA |
 |---|---|---|
 | Phone or link late | Runs dry: `count` 0, reason 2. When sound is back, choose the new time and publish it **before** playing | Keeps the last hold, then idle |
-| `audiod` stopped | Its schedule expires. When it runs again: new generation, `count` 0, then the real position | Queues and credits up to capacity |
+| `audiod` stopped | Its schedule expires. When it runs again: new generation, `count` 0, then the real position | Queues up to capacity, then drops and counts (§5) |
 | Output stopped | `count` 0, reason 3, new generation. Then as above | Same |
 
 - **Duty of `audiod`: send the new schedule at least 20 ms before the first resumed frame leaves the output.** It can
   always do that, because it chooses the time. AA doesn't acknowledge it. If it comes late, §4.4 applies: the pictures
   still held follow it, and the bench fails the run.
 - Sound goes on where it stopped. The extra delay drains by rate correction, at standalone's rates of at most 0.5 %,
-  or 1 % above 100 ms. Nothing is skipped.
+  or 1 % above 100 ms. Only what didn't fit the capacity is missing (§5).
 - Video follows up to 700 ms. Beyond that it leads, and each picture counts as a failure until #247 settles otherwise.
 - **Route lost:** frames the old device took and can't account for go to `unknown` (§6.1). Everything after them plays
   on the new route.
@@ -793,7 +799,7 @@ Four PRs, then the freeze.
 | Step | Offers | Where |
 |---|---|---|
 | PR 1 | Nothing | Library and test tool |
-| PR 2 | `audio.handoff.draft=1`, `video=idle` | Only `aa-scripted-phone` |
+| PR 2 | `audio.handoff.draft`, `video=idle` | Only `aa-scripted-phone` |
 | PR 3 | The same: **PCM only**, A/V is not judged | Also the `aa-qa-*` programs, over Wi-Fi first, then USB |
 | PR 4 | `video=follows` | The same programs |
 | Freeze | `audio.handoff=3`, draft keys gone | The same. Needs the live checks of §12 |
@@ -807,10 +813,10 @@ stay until PR 4 removes the prototype.
 See the [silent consumer and independent socket example](../tools/audio-consumer/README.md).
 The tests read the two hex vectors directly from §3.4.
 
-- **Code:** `include/aa/ipc/AudioChannel.hpp` and `src/ipc/audio/` with the records, the credit rule, the ledger with
+- **Code:** `include/aa/ipc/AudioChannel.hpp` and `src/ipc/audio/` with the records, the budget rule, the ledger with
   folding, and the content clock. No D-Bus and no process uses it yet. Also `tools/audio-consumer/`, a small reference
   `audiod` that checks, counts and schedules without sound.
-- **Tests:** the vectors in §3.4; every malformed field; credits at each boundary for windows 1 and 4; `held` never
+- **Tests:** the vectors in §3.4; every malformed field; the budget at each boundary; `held` never
   above capacity with largest and 1-frame deliveries; 10,000 short prompts in one grant; the recorded arrivals `r1`,
   `r4`, `r6`; **19 ms of jitter together with 4 h of drift at ±100 ppm**, checking that every boundary touches the
   next and sound stays within 20 ms of the picture mapping; a jump each way, a late old stamp, a late anchor, no
@@ -835,9 +841,8 @@ relay, then the [scripted phone](scripted-phone.md#managed-sound) and the granto
   lease keeps `audio` unproven; exact totals each time; standalone refuses each member.
 - **Test:** infotainment's proof before AA's, and after it.
 - **Test:** the session ends before `OpenAudio`.
-- **Test:** an owed credit goes out exactly once across a revoke and a new grant.
 - **Infotainment can start:** all of `audiod` and `infotainmentd` against `aa-scripted-phone`, key
-  `audio.handoff.draft=1`. This is its end-to-end seam.
+  `audio.handoff.draft`. This is its end-to-end seam.
 
 ### PR 3. The real transports
 
@@ -851,20 +856,18 @@ arguments are unchanged. Standalone has no relay.
   `wireless.video_delay_ms` and `wired.video_delay_ms`. The grant's `idle_hold_ms` is checked but not used yet, and the
   `video_pacing` settings do nothing.
 - **Tests:** the real supervisor and worker with a scripted link (`tests/managed_qa/wired_audio.py`); the worker killed
-  with sound on its way; `audiod` stalled 0.3, 1.2 and 6 s, and the control bus still answering within its bounds; a
-  stopped supervisor; a check that no `aa-*` client appears in PipeWire in managed mode; the worker has no descriptor of
+  with sound on its way; `audiod` stalled for 0.3, 1.2 and 10 s, dead for 10 s and never there for 10 s, each with the
+  phone session, video and the control bus going on, exact counts and sound again afterwards, on USB and on Wi-Fi; the
+  supervisor and the worker stopped for 1 s; a check that no `aa-*` client appears in PipeWire in managed mode; the worker has no descriptor of
   `audiod`'s socket; the whole standalone audio suite and the wired worker's argument list unchanged.
-- **Measured** on an x86 laptop, never on the Jetson, with sound in all roles and location updates (2027-01-02):
-
-  | | Median | p99 | Worst |
-  |---|---|---|---|
-  | Worker has a delivery, to its credit back in the worker | | 5.5 ms | 5.6 ms |
-  | `PushLocation` withdrawn, until the worker confirms | 0.8 ms | 1.1 ms | 1.1 ms |
-
-  The first is the worker's 5 ms wait on USB, during which it can't see the relay.
+- **Measured** on an x86 laptop with sound in all roles and location updates (2027-01-02): `PushLocation` withdrawn until
+  the worker confirms took 0.8 ms in the median, 1.1 ms at p99 and at worst.
+- **Live** with draft 1, an A26 on USB on the Jetson, 2027-01-02: 48,006 frames/s of media, exact counts in every case, no
+  `aa-*` client in PipeWire. Killing the worker gave END 3, and the next session had sound. That run also showed what draft 2
+  changes (§§5, 8). Draft 2 has not met a real phone yet.
 - **Known limit: the supervisor still waits inside some calls**, and the sound waits with it. It doesn't serve
-  `AudioControl` or the relay meanwhile. Nothing is lost: the phone's credits and `audiod`'s depth cover it or the sound
-  stops for that long.
+  `AudioControl` or the relay meanwhile. Nothing is lost: the relay keeps at least 1 s (§2.3), and `audiod`'s depth covers it
+  or the sound stops for that long.
 
   | Wait | At most |
   |---|---|
@@ -898,7 +901,7 @@ change the prototype's timing.
    - latency, A/V, no loss, underruns, 30 minutes each, then 2 h on Wi-Fi;
    - screen hidden 10 min and the screen app killed 10 times: sound and counts go on;
    - `audiod` killed, `infotainmentd` killed, revoke and grant again, sleep and wake;
-   - focus: what the phone does after `loss`, after a gain that comes late, and whether native video focus changes its
+   - focus: a revoke, a new grant and a gain bring the music back by itself, and whether native video focus changes its
      sound.
 3. **External line capture**, once, 2.5 h, on the chosen transport: schedule against the real output (p99 5 ms, worst
    10 ms), A/V with picture and lighting, latency with the device, the fixed audio/video offset of §4.1.
@@ -910,8 +913,8 @@ input and a cable from the monitor's audio output (or an HDMI audio extractor) f
 
 ## 13. Decided here, and open
 
-Already settled elsewhere: no loss under a live grant, and only a revoke or the session's end cancels (RH §4.3 point
-6, #247). A controller crash ends the session (RH §8 Q1). Wi-Fi has 300 ms (#186). Infotainment owns mix, focus and
+Already settled elsewhere: sound that was taken in is cancelled only by a revoke or the session's end (RH §4.3 point
+6, #247). What doesn't fit is dropped and counted (§5, after #60). A controller crash ends the session (RH §8 Q1). Wi-Fi has 300 ms (#186). Infotainment owns mix, focus and
 route (2026-11-30, #269). The microphone is off in v1 (RH §8 Q4). The transport was chosen on the loopback
 (the socket, 2027-01-01) and is captured externally before the freeze.
 

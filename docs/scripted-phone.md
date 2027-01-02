@@ -48,21 +48,25 @@ The host fixture uses an in-memory wired transport and test handshake with one p
 ## Managed sound
 
 Managed mode is the end-to-end seam for `audiod` and `infotainmentd` (#235). [audio-handoff.md](audio-handoff.md) has the
-whole protocol, and only this program offers it so far: `audio.handoff.draft=1`, `audio.handoff.video=idle`. So `audio`
+whole protocol, and only this program and `aa-qa-receiver` offer it: `audio.handoff.draft=2`, `audio.handoff.video=idle`. So `audio`
 grants need the two terms of its §2.2. [scripted_audio.py](../tests/wired_e2e/scripted_audio.py) is a complete small
 controller and `audiod` in Python, and [aa-audio-consumer](../tools/audio-consumer/README.md) is a silent `audiod`.
 
-The phone speaks as soon as its session starts, with one credit per role, as on USB:
+The phone speaks as soon as its session starts, with one credit per role, as on USB. What it does without a credit and
+after a focus change is what an A26 did on USB (audio-handoff.md §§5, 8):
 
 | Role | Sound | When |
 |---|---|---|
-| Media | 500 Hz, 48 kHz stereo, 2048 frames per delivery | Always, except after an audio focus `loss` (states 3, 5 and 7). A gain starts it again as a new stream |
+| Media | 500 Hz, 48 kHz stereo, 2048 frames per delivery | Always, except after states 3, 5 and 7. After 5 a gain (1, 2, 4 or 6) starts it again as a new stream. After 3 only `play` does |
 | Guidance | 1000 Hz, 16 kHz mono, 1024 frames | A prompt of 1.92 s every 5 s |
 | System | 2000 Hz, 16 kHz mono, 1024 frames | A sound of 256 ms every 3 s |
 
-A revoke sends the phone a `loss`. So after a new grant the music waits for your `SetAudioFocus` with 1. That pause is this
-script's choice. It is no evidence of what a real phone does. Like the A26 it buffers 341 ms while it can't send, and what
-doesn't fit is lost in the phone: the stamps jump and the receiver reports it as `suspected`.
+A revoke sends the phone state 5. So after a new grant the music waits for your `SetAudioFocus` with 1. An A26 returns
+about 1.5 s after the gain, this phone at once.
+
+Like the A26 it buffers 341 ms while it can't send, and what doesn't fit is lost in the phone: the stamps jump and the
+receiver reports it as `suspected`. **It doesn't wait longer than 400 ms for a credit:** then it sends the next delivery
+anyway, past its window. A receiver that withholds credits loses its session that way.
 
 Write one command per line on stdin. Each is answered on stdout by `{"event":"ok"}`, or `{"event":"error","reason":…}`
 with `bad_command` or `no_session`.
@@ -70,13 +74,14 @@ with `bad_command` or `no_session`.
 | Command | Effect |
 |---|---|
 | `focus gain`, `transient`, `duck` or `release` | The phone asks for the focus. Each answer or change it gets appears as `{"event":"audio_focus","state":1,"unsolicited":false}` |
+| `play` | Someone presses play. Needed after state 3. Without the focus the phone asks for it (gain) |
 | `stall MS` | The phone sends no sound for that long, then what its buffer kept |
 | `jump MS` | Its clock steps, back with a negative number. Sound goes on |
 | `prompt guidance` or `prompt system` | One starts now, unless it is already speaking |
 | `reconnect` | The link drops and the same phone comes back: a new audio session under the same grants |
-| `counts` | `{"event":"counts","media":{"sent":…,"lost":…,"outstanding":…},…}`: frames the phone sent and lost, and deliveries it has no credit for yet |
+| `counts` | `{"event":"counts","media":{"sent":…,"lost":…,"outstanding":…},…}`: frames the phone sent and lost, and deliveries that were not acknowledged yet |
 
-Per role, `sent` equals `submitted` of all grants plus `audio.ungranted.<role>`, read while the phone is stalled.
+Per role, `sent` equals `submitted` plus `overflow` of all grants plus `audio.ungranted.<role>`, read while the phone is stalled.
 Use `StopProjection` or `StartSession` with phone 0 to end a session from the controller's side. The same checks run with
 
 ```sh

@@ -20,6 +20,7 @@ function(aa_label_host_tests)
         ci_relay_sandbox
         wireless_e2e_audio_worker
         wireless_e2e_managed_audio
+        wireless_e2e_managed_audiod
         managed_audio_wireless
         audio_pipeline_wireless_arrivals
         audio_pipeline_wireless_live_depths

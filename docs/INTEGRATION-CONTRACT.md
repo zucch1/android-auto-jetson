@@ -179,7 +179,7 @@ Keys marked *extended* are only in `GetExtendedCapabilities`.
 | `resources.wifi` | *Extended.* `true` when the `wifi` resource slot is exposed in managed mode. |
 | `resources.bluetooth` | *Extended.* `true` when the `bluetooth` resource slot is exposed in managed mode. |
 | `resources.audio` | *Extended.* `true` when the `audio` resource slot is exposed in managed mode. |
-| `audio.handoff.draft` | *Extended.* Draft revision of the [audio handoff](#audio-handoff-draft), `1`. Match it exactly. Absent on every installed receiver. |
+| `audio.handoff.draft` | *Extended.* Draft revision of the [audio handoff](#audio-handoff-draft), `2`. Match it exactly. Absent on every installed receiver. |
 | `audio.handoff.video` | *Extended.* Beside the draft key. `idle`: video does not follow the sound's schedule yet. |
 | `resources.screen` | *Extended.* `true` when the `screen` resource slot is exposed in managed mode. |
 | `sensor.location` | *Extended.* `true` supports `SetLocationProvider` and `PushLocation` on wired and wireless. Does not reveal sharing state. |
@@ -401,8 +401,8 @@ Since `1.32.0` (#235, #269) the control side of Android Auto's separate media, g
 
 - **Availability:** only where `GetExtendedCapabilities` has `audio.handoff.draft`. No installed receiver has it. It is
   matched exactly, and any incompatible change raises it. [aa-scripted-phone](scripted-phone.md#managed-sound) in managed
-  mode offers it, to build and test against, and so does the uninstalled `aa-qa-receiver`, for now with sound only over
-  Wi-Fi. Clients must connect with file descriptor passing.
+  mode offers it, to build and test against, and so does the uninstalled `aa-qa-receiver`.
+  Clients must connect with file descriptor passing.
 - **Grant:** there an `audio` grant takes exactly `capacity_ms` (2000–10000) and `idle_hold_ms` (0–300). Everywhere else
   its terms stay free.
 - **Use:** `OpenAudio` returns the socket for `audiod`. `audiod` must ATTACH within 2 s. Retirement needs the receiver's own
@@ -410,6 +410,11 @@ Since `1.32.0` (#235, #269) the control side of Android Auto's separate media, g
   names it in `audio.retiring_grant` and `audio.retiring_session`, and the next registration may confirm and read it.
 - **Status:** `GetResources` adds `audio.session`, `audio.stream_state`, `audio.retiring_grant`,
   `audio.retiring_session` and `audio.ungranted.<role>`. `GetGrant` adds the frame counts per role and per stream.
+- **Draft `2`** (2027-01-02): the receiver acknowledges every delivery from the phone at once. Sound beyond
+  `capacity_ms` is dropped and counted in the new `<role>.overflow` of `GetGrant`, its stream ends with the new END
+  reason 6, and a new stream follows once half the capacity is free. `<role>.withheld_ms` and `<role>.phone_loss` are
+  gone. A revoke, a gain without a grant and a gain nobody answers within 2 s now tell the phone `loss transient` (5)
+  instead of `loss` (3), so its music comes back by itself after the next grant and a gain.
 
 This is not the [speaker timeline](#speaker-timeline-experimental-version-2) fixture below, whose keys are
 `audio.experimental.*`.

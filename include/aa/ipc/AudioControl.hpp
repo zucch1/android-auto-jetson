@@ -43,11 +43,8 @@ struct AudioEndpoint final {
     std::uint32_t version{}, max_payload{};
 };
 
-// The way back to the phone. Neither may block or call AudioControl.
+// The way back to the phone. It may not block or call AudioControl.
 struct AudioPhone final {
-    // Gives back one delivery's credit, called once per token. The transport
-    // drops a token whose channel generation is no longer current.
-    std::function<void(audio::Byte role, std::uint64_t token)> credit{};
     // False while it can't be written yet. AudioControl then tries again.
     std::function<bool(std::uint32_t state, bool unsolicited)> focus{};
 };
@@ -63,24 +60,21 @@ public:
     static constexpr std::chrono::milliseconds kAttachLimit{2000};
     static constexpr std::chrono::milliseconds kFocusLimit{2000};
     static constexpr std::size_t kGrantsKept = 64;
-    // Deliveries a role may have waiting outside the grant's budget.
-    static constexpr std::size_t kMaxWaiting = 64;
     static constexpr int kRecordsPerTurn = 64;
 
     explicit AudioControl(AudioPhone phone = {}) : phone_(std::move(phone)) {}
 
     // --- Transport side. Every call names the session it belongs to. ---
-    // `window` is the credits per role: 1 on USB, 4 on Wi-Fi.
-    std::uint64_t begin_session(std::uint32_t window, Time now);
-    // The same, and from here credits and focus go to `phone`.
-    std::uint64_t begin_session(std::uint32_t window, Time now, AudioPhone phone);
+    std::uint64_t begin_session(Time now);
+    // The same, and from here focus goes to `phone`.
+    std::uint64_t begin_session(Time now, AudioPhone phone);
     void end_session(std::uint64_t session, Time now); // the link is gone
-    // False is a protocol error of the phone, and ends its session. `arrived`
-    // is when the transport took it from the phone, if that was earlier.
-    [[nodiscard]] bool deliver(std::uint64_t session, audio::Byte role, std::uint64_t token,
-                               std::uint64_t phone_us, audio::Bytes pcm, Time now,
-                               Time arrived = Time::max());
-    void stop(std::uint64_t session, audio::Byte role, Time now);
+    // False is a protocol error of the phone, and ends its session. Every other
+    // delivery is counted here, and the transport acknowledges it at once.
+    // `arrived` is when the transport took it from the phone, if that was earlier.
+    [[nodiscard]] bool deliver(std::uint64_t session, audio::Byte role, std::uint64_t phone_us,
+                               audio::Bytes pcm, Time now, Time arrived = Time::max());
+    void stop(std::uint64_t session, audio::Byte role);
     void phone_focus(std::uint64_t session, std::uint32_t type, Time now);
     // Reads reports, sends, checks deadlines. Call when descriptor() is
     // readable and at least every 20 ms. One exception: the Wi-Fi goodbye after
@@ -91,8 +85,7 @@ public:
     [[nodiscard]] bool has_endpoint() const noexcept { return endpoint_.has_value(); }
 
     // --- ControlService side. The caller is the active registration. ---
-    // `clock` is for hooks that the core calls without the time.
-    void bind(ResourceGrantCore& grants, std::function<void(AudioEvent)> emit, std::function<Time()> clock);
+    void bind(ResourceGrantCore& grants, std::function<void(AudioEvent)> emit);
     // The caller is gone. Ends the session, and notes what the next one may confirm.
     void registration_ended(Time now);
     [[nodiscard]] core::Result<std::uint64_t> grant(
@@ -111,8 +104,7 @@ public:
     [[nodiscard]] core::Result<void> set_focus(
         std::uint64_t incarnation, std::uint64_t grant, std::uint64_t session, std::uint32_t state);
     void describe_resources(std::map<std::string, std::string>& out) const;
-    void describe_grant(std::uint64_t grant, std::map<std::string, std::string>& out,
-                        Time now) const;
+    void describe_grant(std::uint64_t grant, std::map<std::string, std::string>& out) const;
     // A later registration may read and confirm the endpoint whose retirement
     // was still pending when the one before it ended (§7.2).
     [[nodiscard]] bool left_behind(std::uint64_t grant) const noexcept { return grant && grant == left_behind_; }
@@ -134,16 +126,15 @@ private:
     };
     // What GetGrant answers, kept after the grant.
     struct Record {
-        Record(U32 capacity_ms) : ledger(capacity_ms, 1) {}
+        Record(U32 capacity_ms) : ledger(capacity_ms) {}
         audio::Ledger ledger;
         std::array<Stats, 4> stats{};
         U64 requests{}, replies{}, set{}, timeouts{};
     };
     struct Delivery {
-        U64 id{}, token{}, phone_us{}, arrival{};
+        U64 id{}, phone_us{}, arrival{};
         U32 frames{}, sent{};
         audio::Timing timing{};
-        std::vector<Byte> pcm{}; // only until the grant's own memory takes it
     };
     struct Stream {
         U64 id{}, sent{};
@@ -157,9 +148,7 @@ private:
     struct Lane {
         std::vector<Byte> memory{}; // the whole capacity, taken with the grant
         U64 written{}, read{};
-        std::deque<std::variant<Delivery, U32>> waiting{}; // U32: END reason
         std::deque<Stream> streams{};
-        std::deque<U64> owed{};
         std::deque<Mark> marks{};
         bool open{};
     };
@@ -186,17 +175,14 @@ private:
 
     [[nodiscard]] bool live() const noexcept { return flow_ && !flow_->revoked; }
     Record& record() { return records_.at(flow_->grant); }
-    void waive(Byte role, const Delivery& delivery, bool credited);
-    void waive_waiting(bool credited);
     void end_stream(Byte role, U32 reason);
-    void admit(Time now);
-    void release_credits(Time now);
     void send();
     [[nodiscard]] bool write(audio::Block block);
     void receive(Time now, int limit = kRecordsPerTurn);
     void observe(const audio::Position& position);
     void fail(std::string_view state, std::string_view cause, Time now);
-    void retire(U32 reason, Time now);
+    void retire(U32 reason);
+    void close_endpoint(U32 reason);
     [[nodiscard]] bool settled();
     void say(U32 state, bool unsolicited);
     void flush_focus();
@@ -207,7 +193,6 @@ private:
     ResourceGrantCore* grants_{};
     std::function<void(AudioEvent)> emit_{};
     U64 session_{}, last_session_{};
-    U32 window_{1};
     audio::Clock clock_{};
     std::array<U64, 4> ungranted_{};
     std::map<U64, Record> records_{};
@@ -219,9 +204,9 @@ private:
     U64 next_stream_{1}, next_delivery_{1}, next_request_{1};
     std::optional<FocusRequest> request_{};
     std::optional<std::pair<U32, bool>> focus_out_{};
+    U32 focus_state_{}; // the newest that was said in this session
     std::string state_{"unattached"};
     std::optional<Time> pressed_{};
-    std::function<Time()> clock_now_{};
 };
 
 } // namespace aa::ipc
