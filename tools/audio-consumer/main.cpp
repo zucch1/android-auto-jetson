@@ -124,16 +124,22 @@ struct Consumer {
     U64 sequence{};
     Input input{};
     std::array<Output, 4> outputs{};
-    bool eof{}, blocked{};
+    bool eof{}, blocked{}, gone{}; // gone: nobody is left to report to
 
     bool send_record(auto record) {
         record.sequence = sequence + 1;
         auto bytes = encode(record, attach.payload);
         if (bytes.empty())
             return false;
+        if (gone)
+            return true;
         auto n = send(fd, bytes.data(), bytes.size(), MSG_DONTWAIT | MSG_NOSIGNAL);
         if (n < 0 && (errno == EAGAIN || errno == EINTR)) {
             blocked = true;
+            return true;
+        }
+        if (n < 0 && (errno == EPIPE || errno == ECONNRESET)) {
+            gone = true; // What was sent to us before is still played.
             return true;
         }
         if (n != static_cast<ssize_t>(bytes.size()))
@@ -145,6 +151,9 @@ struct Consumer {
         for (int i = 0; i < 64 && !eof; ++i) {
             std::array<Byte, 8272> bytes;
             auto n = recv(fd, bytes.data(), bytes.size(), MSG_DONTWAIT | MSG_TRUNC);
+            // Once, if AA closed with our reports unread. Its last records follow.
+            if (n < 0 && errno == ECONNRESET)
+                continue;
             if (n < 0)
                 return errno == EAGAIN || errno == EINTR;
             if (!n) {
@@ -217,10 +226,12 @@ struct Consumer {
             }
             if (eof && empty)
                 return true;
-            pollfd event{fd, static_cast<short>((eof ? 0 : POLLIN) | (blocked ? POLLOUT : 0)), 0};
+            const auto wanted = static_cast<short>((eof ? 0 : POLLIN) | (blocked && !gone ? POLLOUT : 0));
+            pollfd event{wanted ? fd : -1, wanted, 0};
             if (poll(&event, 1, empty && !blocked ? -1 : 2) < 0 && errno != EINTR)
                 return false;
-            if (event.revents & (POLLERR | POLLNVAL | POLLHUP))
+            // An error or a hangup shows in the next recv or send, behind what is left to read.
+            if (event.revents & POLLNVAL)
                 return false;
         }
     }

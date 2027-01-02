@@ -59,7 +59,7 @@ void ControlService::teardown(std::string_view reason, DiagnosticSeverity severi
     verified_paused_generation_ = 0;
     screen_generation_.store(grants_ ? 1 : 0);
     clear_location(true);
-    if (audio_) audio_->end_session(0, now());
+    if (audio_) audio_->registration_ended(now());
     if (grants_) {
         grants_->on_registration_ended(consumer, now());
         sync_managed_screen_generation();
@@ -1095,7 +1095,7 @@ void ControlService::bind_audio() {
             signal.registration = registered_->consumer;
             events_.emit(signal);
         }, event);
-    });
+    }, [this] { return now(); });
 }
 
 core::Result<core::ConsumerId> ControlService::audio_caller(const BusName& caller) {

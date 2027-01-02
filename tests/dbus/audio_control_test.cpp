@@ -826,6 +826,138 @@ TEST(AudioBus, TheNextRegistrationConfirmsForTheLostOne) {
     EXPECT_EQ(totals.at("media.output_cancel"), "2048");
 }
 
+TEST(AudioBus, WhatWasRetiredProperlyIsNotLeftBehind) {
+    for (const bool crash : {false, true}) {
+        Rig rig;
+        const auto grant = rig.grant();
+        const auto session = rig.begin();
+        auto audiod = rig.attached(grant, session);
+        EXPECT_TRUE(rig.revoke(grant));
+        audiod.close();
+        EXPECT_TRUE(rig.confirm(grant, session));
+        EXPECT_TRUE(rig.until([&] { return rig.totals(grant).at("state") == "released"; }));
+        if (!crash) { EXPECT_TRUE(rig.controller->unregister_consumer()); }
+        rig.controller.reset();
+        EXPECT_TRUE(rig.until([&] { const std::scoped_lock held{rig.lock}; return rig.bus->service().registered_consumer().value == 0; }));
+        rig.connect();
+        EXPECT_EQ(code(rig.controller->get_grant(kIncarnation, "audio", grant)), ErrorCode::ipc_peer_unauthorized);
+        EXPECT_EQ(code(rig.confirm(grant, session)), ErrorCode::ipc_peer_unauthorized);
+    }
+}
+
+// The controller may know of audiod's end before AA has read it.
+TEST(AudioBus, ConfirmRightAfterTheClose) {
+    Rig rig;
+    const auto grant = rig.grant();
+    const auto session = rig.begin();
+    auto audiod = rig.attached(grant, session);
+    EXPECT_TRUE(rig.speak(kMedia, 2048));
+    EXPECT_TRUE(rig.until([&] { audiod.read(); return audiod.heard[kMedia].size() == 2048 * 4; }));
+    {
+        const std::scoped_lock held{rig.lock}; // no poll between these
+        for (std::uint64_t frame = 1; frame <= 150; ++frame) EXPECT_TRUE(audiod.report(1, frame));
+        audiod.close();
+        auto& service = rig.bus->service();
+        EXPECT_TRUE(rig.audio.confirm_retired(service.registered_consumer(), kIncarnation, grant, session, "cancelled", rig.now()));
+    }
+    EXPECT_EQ(rig.signal("AudioStateChanged", "eof").grant_number, grant);
+    EXPECT_TRUE(rig.revoke(grant));
+    EXPECT_TRUE(rig.until([&] { return rig.state() == "idle"; }));
+    EXPECT_EQ(rig.totals(grant).at("media.presented"), "150");
+
+    // And before ATTACH was read, or with a bad record in the way.
+    for (const bool bad : {false, true}) {
+        const auto next = rig.grant();
+        auto other = bad ? rig.attached(next, session) : rig.open(next, session);
+        {
+            const std::scoped_lock held{rig.lock};
+            if (bad) { EXPECT_TRUE(other.garbage()); }
+            other.close();
+            EXPECT_TRUE(rig.audio.confirm_retired(rig.bus->service().registered_consumer(), kIncarnation, next, session, "cancelled", rig.now()));
+        }
+        EXPECT_EQ(rig.state(), bad ? "active" : "granted");
+        EXPECT_TRUE(rig.revoke(next));
+        EXPECT_TRUE(rig.until([&] { return rig.state() == "idle"; }));
+    }
+}
+
+TEST(AudioBus, TheWaitingLimitCountsDeliveries) {
+    Rig rig;
+    const auto grant = rig.grant();
+    const auto session = rig.begin();
+    auto audiod = rig.attached(grant, session);
+    EXPECT_TRUE(rig.say(kSystem, 16, 5'000'000));
+    rig.hang_up(); // from here sound waits for the old endpoint
+    rig.begin();
+    EXPECT_TRUE(rig.say(kSystem, 16, 5'000'000));
+    for (int i = 0; i < 64; ++i) {
+        EXPECT_TRUE(rig.say(kGuidance, 16)) << i;
+        for (int again = 0; again < 3; ++again) rig.stop_channel(kGuidance);
+    }
+    EXPECT_FALSE(rig.say(kGuidance, 16, 1'000'000)); // refused whole: its jump back ends nothing
+    EXPECT_TRUE(rig.say(kSystem, 16, 5'001'000));
+    audiod.close();
+    EXPECT_TRUE(rig.confirm(grant, session));
+    EXPECT_TRUE(rig.until([&] { return rig.state() == "granted"; }));
+    auto player = rig.attached(grant, rig.audio.session());
+    EXPECT_TRUE(rig.until([&] { player.read(); return player.streams.size() == 65; }));
+    for (const auto& [id, stream] : player.streams) {
+        EXPECT_EQ(stream.epoch, 1U);
+        EXPECT_EQ(stream.end, stream.role == kGuidance ? 1U : 0U);
+    }
+    EXPECT_EQ(rig.totals(grant).at("guidance.suspected"), "0");
+}
+
+// Time and sound that no poll has seen yet.
+TEST(AudioBus, ARevokeBetweenPolls) {
+    Rig rig;
+    auto grant = rig.grant();
+    auto session = rig.begin();
+    {
+        const std::scoped_lock held{rig.lock};
+        for (int i = 0; i < 20; ++i) EXPECT_TRUE(rig.say(kMedia, 4800));
+        rig.skip(800ms);
+        EXPECT_TRUE(rig.bus->service().resource_grants()->revoke_resource(
+            aa::core::ConsumerId{rig.registration}, kIncarnation, "audio", grant, 5000, "user", rig.now()));
+    }
+    const auto withheld = number(rig.totals(grant), "media.withheld_ms");
+    EXPECT_GE(withheld, 800U);
+    EXPECT_LT(withheld, 1500U);
+
+    grant = rig.grant();
+    auto audiod = rig.attached(grant, session);
+    rig.hang_up();
+    audiod.close();
+    const auto next = rig.begin();
+    EXPECT_TRUE(rig.say(kMedia, 1024));
+    {
+        const std::scoped_lock held{rig.lock};
+        const aa::core::ConsumerId owner{rig.registration};
+        EXPECT_TRUE(rig.audio.confirm_retired(owner, kIncarnation, grant, session, "cancelled", rig.now()));
+        EXPECT_TRUE(rig.bus->service().resource_grants()->revoke_resource(owner, kIncarnation, "audio", grant, 5000, "user", rig.now()));
+    }
+    EXPECT_GT(next, session);
+    EXPECT_EQ(rig.totals(grant).at("media.aa_cancel"), "1024");
+    EXPECT_EQ(rig.resources().at("audio.ungranted.media"), "0");
+}
+
+TEST(AudioBus, AClientWithoutDescriptorsIsRefusedAtOnce) {
+    Rig rig;
+    rig.controller.reset();
+    EXPECT_TRUE(rig.until([&] { const std::scoped_lock held{rig.lock}; return rig.bus->service().registered_consumer().value == 0; }));
+    rig.controller.emplace(ControlBusClient::connect(ControlBusClient::Signals::subscribe).value());
+    ASSERT_TRUE(rig.controller->register_consumer(BusName{"org.custom.AudioTest"}));
+    rig.resume();
+    const auto grant = rig.grant();
+    const auto session = rig.begin();
+    const auto began = Clock::now();
+    EXPECT_EQ(code(rig.controller->open_audio(kIncarnation, grant, session, 3, kPayload)), ErrorCode::channel_unsupported_capability);
+    EXPECT_LT(Clock::now() - began, 500ms);
+    EXPECT_EQ(rig.state(), "granted"); // no attempt was made
+    EXPECT_EQ(rig.signal("AudioStateChanged").reason, "session_started");
+    EXPECT_FALSE(rig.controller->wait_signal(aa::core::Milliseconds{50}));
+}
+
 TEST(AudioBus, Focus) {
     using Told = std::vector<std::pair<std::uint32_t, bool>>;
     Rig rig;

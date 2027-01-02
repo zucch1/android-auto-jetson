@@ -74,7 +74,8 @@ The existing `resources.audio=true` says only that grants exist. It does not mea
 versions 1 and 2 are the prototypes' layouts, so a prototype tool can't be mistaken for version 3.
 
 The caller must connect with D-Bus file descriptor passing (`NEGOTIATE_UNIX_FD`), which the usual client libraries do by
-themselves. Without it `OpenAudio` fails with a D-Bus error and the attempt ends as soon as AA sees its EOF.
+themselves. Without it the bus daemon drops the answer: **the call gets no reply**, not even an error, until the
+client's own timeout. The attempt ends as `attach_eof` and the grant is `granted` again.
 
 `GetResources` gains `audio.session` (0 without one), `audio.stream_state` (the signal's state),
 `audio.retiring_grant` and `audio.retiring_session` (0 when nothing retires), and `audio.ungranted.media`, `.guidance`
@@ -586,7 +587,8 @@ length as `suspected` and never adds them to the equation. It can't tell them ap
 4. `audiod` reads to EOF, plays out or cancels what it holds, sends a final POSITION for each stream and **closes the
    fd**.
 5. The controller calls `ConfirmAudioRetired` once `audiod` has closed and its output is quiet. `drained` or
-   `cancelled` is its statement. AA stores it and doesn't compare it with the counts.
+   `cancelled` is its statement. AA accepts only these two words and treats them alike: it neither keeps the word nor
+   compares it with the counts. What happened to the sound is in the counts.
 6. With both proofs the grant is `released`. After the deadline it is `unproven`, and late proofs still release it.
 
 Schedules and focus are fenced from step 1 on. Reports read after it change only the counts.
@@ -612,7 +614,8 @@ Confirming where no confirmation is needed, or twice, succeeds and does nothing.
 | The grant of another registration, except as in §7.2 | `Error.PeerUnauthorized` |
 | AA can still write to the endpoint: nothing ends it yet, so no statement about its output could last | `Error.StaleState` |
 
-An endpoint that already ended by EOF or a fault may be confirmed before the revoke. The proof is kept for it.
+An endpoint that already ended by EOF or a fault may be confirmed before the revoke, also before AA's `eof` signal came:
+AA first reads what `audiod` sent. The proof is kept for it.
 
 **An endpoint is retired once, whatever ends it.** Proofs belong to the endpoint, and a second cause only changes
 where the grant goes afterwards:
@@ -638,10 +641,11 @@ starts meanwhile, its sound waits in AA's queue while the grant is live, and is 
 | USB worker dies | The session ends. EOF without END. Reaping it is AA's proof | As for a session end |
 | Receiver dies | EOF without END | Retire the old endpoint before granting `audio` in the new incarnation |
 
-**One exception to the ownership rule.** When registration A ends and its attached endpoint is not confirmed yet, the
+**One exception to the ownership rule.** When registration A ends while its attached endpoint still has to be retired, the
 registration B that is active now **may call `ConfirmAudioRetired` and `GetGrant` for A's grant**, if it is the one in
-`audio.retiring_grant` and `audio.retiring_session`. B can do nothing else with it. Until a later endpoint retires, both
-calls also answer after the release, so B can read the final totals and repeat its confirmation. This is safe because in managed
+`audio.retiring_grant` and `audio.retiring_session`. B can do nothing else with it. Both
+calls also answer after the release, as long as B is registered, so B can read the final totals and repeat its
+confirmation. What A had already retired itself stays A's: B gets `Error.PeerUnauthorized` for it. This is safe because in managed
 mode only the provisioned bus name can register (RH §2.4), and the call only ends authority. *Prototype:* it stays
 blocked. `ConfirmScreenRetired` has the same hole today: `ResourceGrantCore::confirm_screen_retired` refuses any other
 registration.

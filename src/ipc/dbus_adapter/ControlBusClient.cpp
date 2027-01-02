@@ -186,6 +186,7 @@ core::Result<std::map<std::string, std::string>> margins_status_reply(const Pars
 
 struct ControlBusClient::Impl final {
     std::optional<BusConnection> connection{};
+    bool descriptors{};
     std::deque<ContractSignal> pending{};
     std::optional<BusName> owner_cache{};
     std::optional<BusName> consumer_name{};
@@ -438,6 +439,7 @@ core::Result<ControlBusClient> ControlBusClient::connect(Signals signals, bool d
     }
     auto impl = std::make_unique<Impl>();
     impl->connection = std::move(connection.value());
+    impl->descriptors = descriptors;
     if (signals == Signals::subscribe) {
         const auto matched = impl->connection->add_match(
             std::string_view{"type='signal',interface='org.custom.AndroidAutoReceiver1'"});
@@ -1192,6 +1194,8 @@ core::Result<AudioEndpoint> ControlBusClient::open_audio(
     std::uint64_t incarnation, std::uint64_t grant, std::uint64_t session, std::uint32_t version,
     std::uint32_t max_payload) {
     if (!impl_) return Error{ErrorCode::transport_closed};
+    // The daemon would drop the answer, and the call would only time out.
+    if (!impl_->descriptors) return Error{ErrorCode::channel_unsupported_capability};
     MessageWriter body;
     body.put_u64(incarnation).put_u64(grant).put_u64(session).put_u32(version).put_u32(max_payload);
     const auto reply = impl_->exchange("OpenAudio", "tttuu", body);
