@@ -65,6 +65,7 @@ public:
     static constexpr std::size_t kGrantsKept = 64;
     // Deliveries a role may have waiting outside the grant's budget.
     static constexpr std::size_t kMaxWaiting = 64;
+    static constexpr int kRecordsPerTurn = 64;
 
     explicit AudioControl(AudioPhone phone) : phone_(std::move(phone)) {}
 
@@ -85,7 +86,10 @@ public:
     [[nodiscard]] bool has_endpoint() const noexcept { return endpoint_.has_value(); }
 
     // --- ControlService side. The caller is the active registration. ---
-    void bind(ResourceGrantCore& grants, std::function<void(AudioEvent)> emit);
+    // `clock` is for hooks that the core calls without the time.
+    void bind(ResourceGrantCore& grants, std::function<void(AudioEvent)> emit, std::function<Time()> clock);
+    // The caller is gone. Ends the session, and notes what the next one may confirm.
+    void registration_ended(Time now);
     [[nodiscard]] core::Result<std::uint64_t> grant(
         core::ConsumerId registration, std::uint64_t incarnation, std::uint64_t want_id,
         std::uint64_t replaces, const std::map<std::string, std::string>& terms, Time now);
@@ -104,9 +108,9 @@ public:
     void describe_resources(std::map<std::string, std::string>& out) const;
     void describe_grant(std::uint64_t grant, std::map<std::string, std::string>& out,
                         Time now) const;
-    // A later registration may read and confirm the endpoint that the one
-    // before it left behind (§7.2).
-    [[nodiscard]] bool left_behind(std::uint64_t grant) const noexcept;
+    // A later registration may read and confirm the endpoint whose retirement
+    // was still pending when the one before it ended (§7.2).
+    [[nodiscard]] bool left_behind(std::uint64_t grant) const noexcept { return grant && grant == left_behind_; }
 
     // --- ResourceProofHooks ---
     [[nodiscard]] bool handles(ResourceKind kind) const override { return kind == ResourceKind::audio; }
@@ -184,10 +188,10 @@ private:
     void release_credits(Time now);
     void send();
     [[nodiscard]] bool write(audio::Block block);
-    void receive(Time now);
+    void receive(Time now, int limit = kRecordsPerTurn);
     void observe(const audio::Position& position);
     void fail(std::string_view state, std::string_view cause, Time now);
-    void retire(U32 reason);
+    void retire(U32 reason, Time now);
     [[nodiscard]] bool settled();
     void say(U32 state, bool unsolicited);
     void flush_focus();
@@ -205,14 +209,14 @@ private:
     std::unique_ptr<Flow> flow_{};
     std::unique_ptr<Flow> reserved_{}; // for the grant that waits to replace
     std::optional<Endpoint> endpoint_{};
-    std::pair<U64, U64> left_behind_{}; // the endpoint retired last
+    U64 left_behind_{}; // a grant
     bool retiring_{}, attempt_failed_{};
     U64 next_stream_{1}, next_delivery_{1}, next_request_{1};
     std::optional<FocusRequest> request_{};
     std::optional<std::pair<U32, bool>> focus_out_{};
     std::string state_{"unattached"};
     std::optional<Time> pressed_{};
-    Time now_{}; // of the last call, for hooks that the core calls without one
+    std::function<Time()> clock_now_{};
 };
 
 } // namespace aa::ipc

@@ -125,7 +125,8 @@ public:
     [[nodiscard]] core::Result<void> confirm_screen_retired(
         std::uint64_t incarnation, std::uint64_t number, std::uint64_t attachment);
     // 1.32.0 (#235): the audio handoff, docs/audio-handoff.md §2.1.
-    // open_audio() needs a connection made with `descriptors`.
+    // open_audio() needs a connection made with `descriptors`, and fails
+    // channel_unsupported_capability at once without it.
     [[nodiscard]] core::Result<AudioEndpoint> open_audio(
         std::uint64_t incarnation, std::uint64_t grant, std::uint64_t session,
         std::uint32_t version, std::uint32_t max_payload);
