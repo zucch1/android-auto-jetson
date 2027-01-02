@@ -1,7 +1,7 @@
 # Audio handoff: Android Auto's separate streams to infotainment's `audiod` (#235, #269)
 
-> **Status: draft. The §11 PR 1 library and silent consumer exist, and the control part of PR 2. No receiver offers
-> this yet.** The transport, our registration-bound `AF_UNIX`
+> **Status: draft. The §11 PR 1 library and silent consumer exist, and PR 2: [aa-scripted-phone](scripted-phone.md#managed-sound)
+> offers it in managed mode. No receiver does yet.** The transport, our registration-bound `AF_UNIX`
 > `SOCK_SEQPACKET` socket, is **provisional until the loopback bench verdict**
 > ([#557](https://github.com/zucch1/android-auto-jetson/pull/557)). The contract is **frozen only after one external
 > line capture** passes on it (§12). Until then a receiver offers it only under a draft key (§2).
@@ -587,7 +587,8 @@ length as `suspected` and never adds them to the equation. It can't tell them ap
    fd**.
 5. The controller calls `ConfirmAudioRetired` once `audiod` has closed and its output is quiet. `drained` or
    `cancelled` is its statement. AA stores it and doesn't compare it with the counts.
-6. With both proofs the grant is `released`. After the deadline it is `unproven`, and late proofs still release it.
+6. With both proofs the grant is `released` in `GetGrant` and the signal, and `GetResources` shows `audio` as `idle`
+   again. After the deadline it is `unproven`, and late proofs still release it.
 
 Schedules and focus are fenced from step 1 on. Reports read after it change only the counts.
 
@@ -787,8 +788,8 @@ The tests read the two hex vectors directly from §3.4.
 
 ### PR 2. Control, proof and the scripted phone
 
-In two parts. The first is done: `include/aa/ipc/AudioControl.hpp` with the D-Bus members, both proofs, `AudioBaseline`
-and the focus relay. The second brings the scripted phone and the grantor's commands, and is the first to offer the key.
+Done, in two parts: `include/aa/ipc/AudioControl.hpp` with the D-Bus members, both proofs, `AudioBaseline` and the focus
+relay, then the [scripted phone](scripted-phone.md#managed-sound) and the grantor's commands.
 
 - **Code:** the D-Bus members, the audio hooks in the grant core (`begin_acquire` at `OpenAudio`, `confirm_acquired`
   at ATTACH, `end_use` at session end), `AudioBaseline`, focus relay. `aa-scripted-phone` in managed mode sends three

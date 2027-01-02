@@ -1,14 +1,14 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Test-only resource grantor tool (docs/resource-handoff.md §7, row 3, #269).
-// Exercises org.custom.AndroidAutoReceiver1 1.22.0 grant methods over the
+// Exercises org.custom.AndroidAutoReceiver1 1.32.0 grant methods over the
 // session D-Bus without installing into production packaging.
 #include <aa/ipc/ControlBusClient.hpp>
 
+#include <algorithm>
 #include <cerrno>
 #include <charconv>
 #include <chrono>
 #include <csignal>
-#include <sys/socket.h>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -16,9 +16,12 @@
 #include <iostream>
 #include <map>
 #include <poll.h>
+#include <spawn.h>
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <sys/socket.h>
+#include <sys/wait.h>
 #include <thread>
 #include <unistd.h>
 #include <utility>
@@ -85,7 +88,7 @@ bool read_line_interruptible(int stdin_fd, int sig_read_fd, std::string& buffer,
 
 constexpr const char* kUsage =
     "usage: aa-test-grantor [--consumer-name NAME] [--input-token-fd N] [--stdin] [--help]\n"
-    "  Test-only resource grantor for org.custom.AndroidAutoReceiver1 (1.22.0, #269).\n"
+    "  Test-only resource grantor for org.custom.AndroidAutoReceiver1 (1.32.0, #269).\n"
     "  Reads commands from stdin (one per line) and writes ok/err lines to stdout:\n"
     "    caps\n"
     "    resources\n"
@@ -108,6 +111,11 @@ constexpr const char* kUsage =
     "    video-support <path> <cause|->\n"
     "    report-path <projection> <path|-> <cause|->\n"
     "    apply | apply-status\n"
+    "    audio-open <grant> <session> <program> [depth_ms=60]\n"
+    "      (OpenAudio, then run PROGRAM FD INCARNATION GRANT SESSION MAX_PAYLOAD DEPTH_MS,\n"
+    "       as tools/audio-consumer takes them. Its output goes to stderr.)\n"
+    "    audio-confirm <grant> <session> <drained|cancelled>\n"
+    "    audio-focus <grant> <session> <state> [request] (answer a request, or without one set)\n"
     "    idr (ask the phone for a keyframe)\n"
     "    send-input-token (to the screen process, needs --input-token-fd)\n"
     "    quit\n";
@@ -161,6 +169,27 @@ std::uint64_t current_incarnation(aa::ipc::ControlBusClient& client) {
     return found != caps.value().end() && parse_u64(found->second, value) ? value : 0;
 }
 
+// Starts the audiod stand-in with the endpoint as its only extra descriptor.
+pid_t spawn_audiod(const std::string& program, int endpoint, const std::vector<std::string>& ids) {
+    constexpr int kFd = 3;
+    std::vector<std::string> words{program, std::to_string(kFd)};
+    words.insert(words.end(), ids.begin(), ids.end());
+    std::vector<char*> argv;
+    for (auto& word : words) argv.push_back(word.data());
+    argv.push_back(nullptr);
+    ::posix_spawn_file_actions_t actions;
+    if (::posix_spawn_file_actions_init(&actions) != 0) return -1;
+    pid_t child = -1;
+    // dup2 also clears close-on-exec, even onto the same number.
+    if (::posix_spawn_file_actions_addopen(&actions, STDIN_FILENO, "/dev/null", O_RDONLY, 0) != 0 ||
+        ::posix_spawn_file_actions_adddup2(&actions, STDERR_FILENO, STDOUT_FILENO) != 0 ||
+        ::posix_spawn_file_actions_adddup2(&actions, endpoint, kFd) != 0 ||
+        ::posix_spawn(&child, program.c_str(), &actions, nullptr, argv.data(), environ) != 0)
+        child = -1;
+    ::posix_spawn_file_actions_destroy(&actions);
+    return child;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -207,7 +236,7 @@ int main(int argc, char** argv) {
     ::sigaction(SIGINT, &sa, nullptr);
     ::sigaction(SIGTERM, &sa, nullptr);
 
-    auto connected = aa::ipc::ControlBusClient::connect(aa::ipc::ControlBusClient::Signals::subscribe);
+    auto connected = aa::ipc::ControlBusClient::connect(aa::ipc::ControlBusClient::Signals::subscribe, true);
     if (!connected) {
         print_error("connect", connected.error());
         return 1;
@@ -241,12 +270,14 @@ int main(int argc, char** argv) {
     }
     bool registered = true;
     std::uint64_t registered_with = incarnation;
+    std::uint64_t registration = reg.value().value;
     std::cout << "ok registered consumer_id=" << reg.value().value << " incarnation=" << incarnation
               << '\n' << std::flush;
 
     std::string input_buffer;
     std::string line;
     while (!g_stop && read_line_interruptible(STDIN_FILENO, sig_pipe[0], input_buffer, line)) {
+        while (::waitpid(-1, nullptr, WNOHANG) > 0) {} // audiods that have ended
         const auto tokens = split_tokens(line);
         if (tokens.empty() || tokens.front().starts_with('#')) {
             continue;
@@ -336,6 +367,41 @@ int main(int argc, char** argv) {
                 const auto outcome = client.pairing_outcome({number});
                 if (!outcome) print_error(cmd, outcome.error());
                 else std::cout << "ok outcome value=" << outcome.value() << std::endl;
+                continue;
+            }
+        }
+        std::uint64_t session = 0;
+        if (tokens.size() >= 4 && cmd.starts_with("audio-") && parse_u64(tokens[1], number) &&
+            parse_u64(tokens[2], session)) {
+            std::uint32_t value = 60;
+            std::uint64_t request = 0;
+            if (cmd == "audio-confirm" && tokens.size() == 4) {
+                answer(client.confirm_audio_retired(incarnation, number, session, tokens[3]));
+                continue;
+            }
+            if (cmd == "audio-focus" && parse_u32(tokens[3], value)) {
+                if (tokens.size() == 4) {
+                    answer(client.set_audio_focus(incarnation, number, session, value));
+                    continue;
+                }
+                if (tokens.size() == 5 && parse_u64(tokens[4], request)) {
+                    answer(client.reply_audio_focus(incarnation, registration, session, number, request, value));
+                    continue;
+                }
+            }
+            if (cmd == "audio-open" && (tokens.size() == 4 || (tokens.size() == 5 && parse_u32(tokens[4], value)))) {
+                const auto opened = client.open_audio(incarnation, number, session, 3, 8192);
+                if (!opened) {
+                    print_error(cmd, opened.error());
+                    continue;
+                }
+                const auto& endpoint = opened.value();
+                const auto child = spawn_audiod(tokens[3], endpoint.fd.get(),
+                                                {std::to_string(incarnation), tokens[1], tokens[2],
+                                                 std::to_string(endpoint.max_payload), std::to_string(value)});
+                // Our copy closes here. A kept one would hide audiod's death.
+                if (child < 0) std::cout << "err audio-open spawn" << std::endl;
+                else std::cout << "ok audio-open pid=" << child << std::endl;
                 continue;
             }
         }
@@ -486,7 +552,12 @@ int main(int argc, char** argv) {
             }
             auto status = client.get_grant(incarnation, tokens[1], number);
             if (!status) print_error("get-grant", status.error());
-            else print_map("ok get-grant", status.value());
+            else {
+                // One word per field: a stream's line has spaces.
+                for (auto& [key, value] : status.value())
+                    if (key.starts_with("stream.")) std::replace(value.begin(), value.end(), ' ', ';');
+                print_map("ok get-grant", status.value());
+            }
             continue;
         }
         if (cmd == "release-all") {
@@ -524,6 +595,14 @@ int main(int argc, char** argv) {
                           << " grant=" << sig.value().grant_number
                           << " state=" << sig.value().resource_state
                           << " reason=" << sig.value().reason << '\n' << std::flush;
+            } else if (sig.value().member == "AudioStateChanged") {
+                std::cout << "ok signal member=AudioStateChanged session=" << sig.value().session
+                          << " grant=" << sig.value().grant_number << " state=" << sig.value().resource_state
+                          << " cause=" << sig.value().reason << std::endl;
+            } else if (sig.value().member == "AudioFocusRequested") {
+                std::cout << "ok signal member=AudioFocusRequested session=" << sig.value().session
+                          << " grant=" << sig.value().grant_number << " request=" << sig.value().focus_request
+                          << " type=" << sig.value().focus_type << std::endl;
             } else {
                 std::cout << "ok signal member=" << sig.value().member;
                 if (sig.value().member == "DiagnosticEvent") std::cout << " name=" << sig.value().event;
@@ -548,7 +627,7 @@ int main(int argc, char** argv) {
             // calls with it.
             bool reconnected = false;
             if (registered) {
-                auto fresh = aa::ipc::ControlBusClient::connect(aa::ipc::ControlBusClient::Signals::subscribe);
+                auto fresh = aa::ipc::ControlBusClient::connect(aa::ipc::ControlBusClient::Signals::subscribe, true);
                 if (!fresh) {
                     print_error("register", fresh.error());
                     continue;
@@ -572,6 +651,7 @@ int main(int argc, char** argv) {
                 print_error("register", again.error());
             } else {
                 registered = true;
+                registration = again.value().value;
                 std::cout << "ok register consumer_id=" << again.value().value << '\n' << std::flush;
             }
             continue;

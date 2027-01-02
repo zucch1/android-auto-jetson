@@ -99,6 +99,14 @@ if(NOT CMAKE_CROSSCOMPILING)
         "${Python3_EXECUTABLE}" "$<TARGET_FILE:aa-scripted-phone>"
         "${CMAKE_SOURCE_DIR}/tests/fixtures/media/h264_720p30_baseline_90f.h264")
     set_tests_properties(scripted_phone PROPERTIES TIMEOUT 45 SKIP_RETURN_CODE 77)
+    foreach(part life frames screen grantor)
+        add_test(NAME scripted_audio_${part} COMMAND dbus-run-session --
+            "${Python3_EXECUTABLE}" -B "${CMAKE_SOURCE_DIR}/tests/wired_e2e/scripted_audio.py"
+            "$<TARGET_FILE:aa-scripted-phone>"
+            "${CMAKE_SOURCE_DIR}/tests/fixtures/media/h264_720p30_baseline_90f.h264"
+            "$<TARGET_FILE:aa-test-grantor>" "$<TARGET_FILE:aa-audio-consumer>" ${part})
+        set_tests_properties(scripted_audio_${part} PROPERTIES TIMEOUT 90)
+    endforeach()
 
     add_executable(aa_wired_e2e_test ${AA_WIRED_TEST_SOURCES})
     add_test(NAME screen_gate COMMAND aa_wired_e2e_test --gtest_filter=ScreenGate.*:ScreenGateWired.*:BothTransports/ScreenGateReplay.*)
