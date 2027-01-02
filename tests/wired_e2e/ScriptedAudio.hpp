@@ -12,7 +12,6 @@
 #include <deque>
 #include <functional>
 #include <iostream>
-#include <map>
 #include <numbers>
 #include <optional>
 #include <string>
@@ -27,7 +26,8 @@ using Micros = std::chrono::microseconds;
 namespace p = aa::protocol;
 
 // The phone: three tones through the real AAP channels (docs/scripted-phone.md),
-// with one credit per role, as on USB.
+// with one credit per role, as on USB. What it does without a credit and after
+// each focus state is what the A26 did on USB (docs/audio-handoff.md §§5, 8).
 class Voices final {
 public:
     using Time = std::chrono::steady_clock::time_point;
@@ -36,6 +36,12 @@ public:
     static constexpr std::uint32_t kWindow = 1;
     // What the A26 keeps while it can't send. Older sound is lost in the phone.
     static constexpr Micros kPhoneBuffer{341'000};
+    // It sends the next delivery without a credit this long after the last one.
+    static constexpr Micros kImpatience{400'000};
+    // It repeats a gain that got no answer this often, and then gives up as after
+    // `loss`. Whether it repeats the other types too is not known.
+    static constexpr Micros kAskAgain{500'000};
+    static constexpr int kRepeats = 10;
 
     // `channels`: media, guidance, system.
     Voices(std::array<std::uint8_t, 3> channels, Say say) : say_(std::move(say)) {
@@ -61,21 +67,33 @@ public:
     void focus(std::uint32_t state, bool unsolicited) {
         say_(R"({"event":"audio_focus","state":)" + std::to_string(state) + R"(,"unsolicited":)" +
              (unsolicited ? "true" : "false") + "}");
-        // This script's choice, like a player that pauses: music follows focus,
-        // prompts don't. It says nothing about what a real phone does.
-        playing_ = state == 1 || state == 2 || state == 4 || state == 6;
+        // Music follows focus, prompts don't. After `loss` (3) the player gives
+        // up, and no gain brings it back until someone presses play.
+        focused_ = state == 1 || state == 2 || state == 4 || state == 6;
+        if (state == 3) pressed_ = false;
+        unanswered_ = 0;
     }
-    void step(const Receive& receive) {
-        const auto now = std::chrono::duration_cast<Micros>(std::chrono::steady_clock::now() - start_);
+    void step(const Receive& receive, Time at = std::chrono::steady_clock::now()) {
+        const auto now = std::chrono::duration_cast<Micros>(at - start_);
+        if (unanswered_ && now - asked_ >= kAskAgain) {
+            if (unanswered_ <= kRepeats) {
+                request(1, receive);
+                asked_ = now;
+                ++unanswered_;
+            } else {
+                unanswered_ = 0;
+                pressed_ = false;
+            }
+        }
         for (auto& voice : voices_) speak(voice, now, receive);
     }
 
     // One command per line (docs/scripted-phone.md).
-    void command(std::string_view line, const Receive& receive) {
+    void command(std::string_view line, const Receive& receive, Time at = std::chrono::steady_clock::now()) {
         const auto split = line.find(' ');
         const auto name = line.substr(0, split);
         const auto rest = split == std::string_view::npos ? std::string_view{} : line.substr(split + 1);
-        const auto now = std::chrono::duration_cast<Micros>(std::chrono::steady_clock::now() - start_);
+        const auto now = std::chrono::duration_cast<Micros>(at - start_);
         const auto value = number(rest);
         bool ok = true;
         if (name == "stall" && value && *value > 0) {
@@ -86,9 +104,10 @@ public:
             constexpr std::array<std::string_view, 4> types{"gain", "transient", "duck", "release"};
             const auto type = std::find(types.begin(), types.end(), rest);
             ok = type != types.end();
-            if (ok)
-                receive(0, {std::byte{0}, std::byte{18}, std::byte{8},
-                            static_cast<std::byte>(type - types.begin() + 1)});
+            if (ok) ask(static_cast<int>(type - types.begin()) + 1, now, receive);
+        } else if (name == "play" && rest.empty()) {
+            pressed_ = true;
+            if (!focused_) ask(1, now, receive);
         } else if (name == "prompt" && (rest == "guidance" || rest == "system")) {
             auto& voice = voices_[rest == "guidance" ? 1 : 2];
             if (!voice.open) voice.next = now;
@@ -113,6 +132,7 @@ private:
         Micros length, every; // one prompt, and the time from one to the next. 0: no end
         Micros next{}; // when the next prompt or piece of music begins
         bool open{};
+        Micros last{}; // when it last sent
         Micros from{}; // when this one began, on the phone's unshifted clock
         std::uint64_t at{}; // frames since then, lost ones included
         std::uint64_t sent{}, lost{};
@@ -129,6 +149,15 @@ private:
         return value;
     }
 
+    void ask(int focus, Micros now, const Receive& receive) {
+        request(focus, receive);
+        asked_ = now;
+        unanswered_ = focus == 1 ? 1 : 0;
+    }
+    static void request(int focus, const Receive& receive) {
+        receive(0, {std::byte{0}, std::byte{18}, std::byte{8}, static_cast<std::byte>(focus)});
+    }
+
     static Micros length(const Voice& voice, std::uint64_t frames) {
         return Micros{static_cast<std::int64_t>(frames * 1'000'000 / voice.rate)};
     }
@@ -137,7 +166,7 @@ private:
         const bool music = voice.length == Micros{};
         if (now < stalled_) return;
         if (!voice.open) {
-            if (now < voice.next || (music && !playing_)) return;
+            if (now < voice.next || (music && !playing())) return;
             receive(voice.channel, p::encode(p::AvSinkStart{++voice.stream, 0}).value());
             voice.open = true;
             voice.from = now;
@@ -149,15 +178,17 @@ private:
             voice.open = false;
             voice.next = std::max(now, voice.from + voice.every);
         };
-        if (music && !playing_) return stop();
-        // A delivery is sent once all of it was captured and there is a credit.
+        if (music && !playing()) return stop();
+        // A delivery is sent once all of it was captured and there is a credit,
+        // or the phone has waited long enough for one.
         for (;;) {
             const auto captured = voice.from + length(voice, voice.at + voice.frames);
             if (captured > now) return;
             if (now - captured > kPhoneBuffer) {
                 voice.at += voice.frames;
                 voice.lost += voice.frames;
-            } else if (voice.outstanding < kWindow) {
+            } else if (voice.outstanding < kWindow || now - voice.last >= kImpatience) {
+                voice.last = now;
                 send(voice, receive);
             } else {
                 return;
@@ -188,10 +219,13 @@ private:
         receive(voice.channel, std::move(message));
     }
 
+    [[nodiscard]] bool playing() const { return focused_ && pressed_; }
+
     Say say_;
-    bool playing_{true};
+    bool focused_{true}, pressed_{true};
     Time start_{};
-    Micros stalled_{}, jump_{};
+    int unanswered_{}; // times that it asked for the gain
+    Micros asked_{}, stalled_{}, jump_{};
     std::array<Voice, 3> voices_{{
         {"media", 48000, 2, 2048, 500, {}, {}},
         {"guidance", 16000, 1, 1024, 1000, Ms{1920}, Ms{5000}, Ms{1000}},
@@ -222,34 +256,21 @@ public:
             delivery.window = kWindow;
             delivery.submit = [this, role](const p::MessageView& message, aa::channels::AvDeliveryId id)
                 -> aa::core::Result<void> {
-                const auto token = ++last_token_;
-                unpaid_.emplace(token, id);
                 const auto& pcm = message.payload;
                 const aa::ipc::audio::Bytes bytes{reinterpret_cast<const aa::ipc::audio::Byte*>(pcm.data()),
                                                   pcm.size()};
-                if (!control_.deliver(audio_session_, role, token, message.header.peer_timestamp_us,
+                if (!control_.deliver(audio_session_, role, message.header.peer_timestamp_us,
                                       bytes, std::chrono::steady_clock::now()))
                     return aa::Error{aa::ErrorCode::protocol_malformed_message};
+                taken_.push_back(id);
                 return {};
             };
             delivery.invalidate = [this, role](p::ChannelRole, std::uint64_t) {
-                control_.stop(audio_session_, role, std::chrono::steady_clock::now());
+                control_.stop(audio_session_, role);
             };
             if (!session.register_deferred_av_sink(kRoles[i], std::move(delivery))) return false;
         }
         return true;
-    }
-
-    // AudioControl may not be called back from inside, so a credit waits for
-    // step(). Each token is paid once: a second or unknown one is a bug here.
-    void credit(std::uint64_t token) {
-        const auto found = unpaid_.find(token);
-        if (found == unpaid_.end()) {
-            broken_ = true;
-            return;
-        }
-        paid_.push_back(found->second);
-        unpaid_.erase(found);
     }
 
     [[nodiscard]] bool focus(std::uint32_t state, bool unsolicited) {
@@ -264,19 +285,19 @@ public:
 
     void begin(const Receive& receive) {
         voices_.begin(receive);
-        audio_session_ = control_.begin_session(kWindow, std::chrono::steady_clock::now());
+        audio_session_ = control_.begin_session(std::chrono::steady_clock::now());
     }
 
     ~Audio() { control_.end_session(audio_session_, std::chrono::steady_clock::now()); }
 
     // False once the receiver broke a rule that this phone can see.
     [[nodiscard]] bool step(const Receive& receive) {
-        for (const auto& id : std::exchange(paid_, {}))
+        for (const auto& id : std::exchange(taken_, {}))
             if (!session_->complete_av_delivery(id, {}) ||
                 !voices_.credit(static_cast<std::size_t>(std::find(kRoles.begin(), kRoles.end(), id.role) -
                                                          kRoles.begin()), id.session_id)) return false;
         voices_.step(receive);
-        return !broken_;
+        return true;
     }
     void command(std::string_view line, const Receive& receive) { voices_.command(line, receive); }
 
@@ -285,10 +306,8 @@ private:
                                        p::ChannelRole::system_audio};
     aa::ipc::AudioControl& control_;
     aa::app::WiredSession* session_{};
-    std::uint64_t audio_session_{}, last_token_{};
-    std::map<std::uint64_t, aa::channels::AvDeliveryId> unpaid_{};
-    std::deque<aa::channels::AvDeliveryId> paid_{};
-    bool broken_{};
+    std::uint64_t audio_session_{};
+    std::deque<aa::channels::AvDeliveryId> taken_{}; // not acknowledged yet
     Voices voices_{{100, 102, 103}, [](const std::string& json) { std::cout << json << std::endl; }};
 };
 

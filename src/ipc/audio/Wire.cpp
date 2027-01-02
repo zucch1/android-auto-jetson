@@ -9,7 +9,7 @@ bool valid(const Block &b, U32 payload) {
         return false;
     if (b.kind == end)
         return !b.flags && !b.frames && !b.delivery && !b.epoch && !b.content && !b.phone_us &&
-               !b.span && b.reason >= 1 && b.reason <= 5 && b.samples.empty();
+               !b.span && b.reason >= 1 && b.reason <= 6 && b.samples.empty();
     if (!b.delivery || b.reason || bool(b.flags & 1) != bool(b.epoch) || (!b.epoch && b.content))
         return false;
     if (b.kind == start)

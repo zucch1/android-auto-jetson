@@ -112,7 +112,7 @@ TEST(Wire, Malformed) {
                      {48, 0},
                      {72, 1}});
     corrupt(finish(),
-            {{3, 1}, {12, 1}, {32, 1}, {48, 1}, {56, 1}, {64, 1}, {72, 0}, {72, 6}, {76, 1}});
+            {{3, 1}, {12, 1}, {32, 1}, {48, 1}, {56, 1}, {64, 1}, {72, 0}, {72, 7}, {76, 1}});
     corrupt(pos(), {{2, 4},
                     {3, 4},
                     {4, 0},
@@ -224,115 +224,121 @@ void check(const Ledger &l, Byte role, U64 expected) {
     ASSERT_LE(r.records, record_limit);
     ASSERT_LE(r.active, stream_limit);
 }
-TEST(Credits, EveryBoundary) {
+// Takes what fits and not one frame more, then nothing until half is free.
+TEST(Budget, EveryBoundary) {
     for (Byte role : {Byte(1), Byte(2), Byte(3)})
-        for (U32 w : {1U, 4U})
-            for (U32 frames : {1U, largest(role)}) {
-                Ledger l(4000, w);
-                const auto cap = 4 * rate(role);
-                const U32 cost = role == 1 ? 19 : 7;
-                U32 count = 0, owed = 0;
-                while (owed < w) {
-                    ASSERT_TRUE(l.submit(role, 1, frames, count + 1));
-                    ++count;
-                    check(l, role, count * frames);
-                    ASSERT_LE(count * frames, cap);
-                    const U32 used = count * (frames == 1 ? 1 : cost) + 2;
-                    ASSERT_EQ(l.budget(role).records, used);
-                    EXPECT_EQ(l.pressure(role),
-                              4 * count * frames >= 3 * (cap - w * largest(role)) ||
-                                  4 * used >= 3 * (record_limit - w * (cost + 2)));
-                    bool room = count * frames + w * largest(role) <= cap &&
-                                used + w * (cost + 2) <= record_limit;
-                    ASSERT_EQ(l.credit(role, count + 1), room);
-                    if (!room)
-                        ++owed;
-                }
-                EXPECT_TRUE(l.pressure(role));
-                EXPECT_TRUE(l.budget(role).withheld);
-                EXPECT_FALSE(l.submit(role, 1, frames, 0));
+        for (U32 frames : {1U, largest(role)}) {
+            Ledger l(4000);
+            const U64 cap = 4 * rate(role);
+            const U32 cost = frames == 1 ? 1 : role == 1 ? 19 : 7;
+            U64 count = 0;
+            while (l.submit(role, 1, frames)) {
+                ++count;
                 check(l, role, count * frames);
-                l.retire();
-                for (U32 n = 0; n < w; ++n)
-                    ASSERT_TRUE(l.credit(role, count + 10));
-                EXPECT_FALSE(l.credit(role, count + 10));
-                l.close();
-                check(l, role, 0);
-                EXPECT_EQ(l.budget(role).totals.aa_cancel, count * frames);
+                ASSERT_LE(count * frames, cap);
+                const U64 used = count * cost + 2;
+                ASSERT_EQ(l.budget(role).records, used);
+                ASSERT_EQ(l.pressure(role), 4 * count * frames >= 3 * cap || 4 * used >= 3 * record_limit);
+                ASSERT_EQ(l.budget(role).overflow, 0U);
             }
-}
-TEST(Credits, EarlyPressureAtMinimumVoiceCapacity) {
-    Ledger l(2000, 4);
-    for (U32 i = 1; i <= 9; ++i) {
-        ASSERT_TRUE(l.submit(2, 1, 1600, i));
-        check(l, 2, 1600 * i);
-        EXPECT_EQ(l.pressure(2), i == 9);
-        ASSERT_TRUE(l.credit(2, i));
-    }
-}
-TEST(Credits, ExactFrameThreshold) {
-    for (Byte role : {Byte(1), Byte(2), Byte(3)})
-        for (U32 window : {1U, 4U}) {
-            Ledger l(2000, window);
-            const auto threshold = 2 * rate(role) - window * largest(role);
-            U32 held = 0;
-            while (held < threshold - 1) {
-                auto n = std::min(largest(role), threshold - 1 - held);
-                ASSERT_TRUE(l.submit(role, 1, n, 0));
-                held += n;
-                check(l, role, held);
-                ASSERT_TRUE(l.credit(role, 0));
-            }
-            ASSERT_TRUE(l.submit(role, 1, 1, 0));
-            check(l, role, threshold);
-            ASSERT_TRUE(l.credit(role, 0));
-            ASSERT_TRUE(l.submit(role, 1, 1, 0));
-            check(l, role, threshold + 1);
-            ASSERT_FALSE(l.credit(role, 0));
+            EXPECT_TRUE(count * frames + frames > cap || (count + 1) * cost + 2 > record_limit);
+            EXPECT_TRUE(l.pressure(role));
+            EXPECT_FALSE(l.submit(role, 2, 1)); // also what would fit
+            EXPECT_EQ(l.budget(role).overflow, frames + 1U);
+            check(l, role, count * frames);
+            EXPECT_TRUE(l.submit(role == 1 ? 2 : 1, 2, 1)); // the other roles go on
             l.retire();
-            ASSERT_TRUE(l.credit(role, 10 * ms));
-            ASSERT_EQ(l.budget(role).withheld_ns, 10 * ms);
-            l.close();
             check(l, role, 0);
+            EXPECT_EQ(l.budget(role).totals.aa_cancel, count * frames);
+            EXPECT_TRUE(l.submit(role, 3, frames));
         }
 }
-TEST(Credits, PartialPositionReleasesFrameAndRecordBudgets) {
-    Ledger l(2000, 1);
-    for (U32 i = 0; i < 20; i++) {
-        ASSERT_TRUE(l.submit(1, 7, 4800, i));
-        EXPECT_EQ(l.credit(1, i), i < 19);
-        check(l, 1, (i + 1) * 4800);
+TEST(Budget, ExactFrameThreshold) {
+    for (Byte role : {Byte(1), Byte(2), Byte(3)}) {
+        Ledger l(2000);
+        const U32 cap = 2 * rate(role);
+        for (U32 held = 0; held < cap; held += largest(role))
+            ASSERT_TRUE(l.submit(role, 1, std::min(largest(role), cap - held)));
+        check(l, role, cap);
+        EXPECT_FALSE(l.budget(role).full);
+        EXPECT_FALSE(l.submit(role, 1, 1));
+        EXPECT_TRUE(l.budget(role).full);
+        EXPECT_EQ(l.budget(role).overflow, 1U);
     }
+}
+TEST(Budget, PositionsFreeFramesAndRecords) {
+    Ledger l(2000);
+    for (U32 i = 0; i < 20; i++)
+        ASSERT_TRUE(l.submit(1, 7, 4800));
+    check(l, 1, 96000);
+    EXPECT_FALSE(l.submit(1, 7, 1));
     ASSERT_TRUE(l.sent(begin(), 8192));
-    U64 offset = 0;
-    for (U32 n : {2048U, 2048U, 704U}) {
-        auto b = data(2 + offset / 2048, 7, 1, n);
-        b.content += offset * 1000 * ms / 48000;
-        b.first = offset;
-        b.span = static_cast<U32>((offset + n) * 1000 * ms / 48000 - offset * 1000 * ms / 48000);
-        b.flags = n == 704 ? 3 : 1;
-        ASSERT_TRUE(l.sent(b, 8192));
-        offset += n;
-        check(l, 1, 96000);
-    }
-    Position p{1, 0, 0, 2, 7, 4800, 4799};
+    U64 offset = 0, seq = 1;
+    for (U64 delivery = 31; delivery < 41; ++delivery)
+        for (U32 n : {2048U, 2048U, 704U}) {
+            auto b = data(++seq, 7, 1, n);
+            b.delivery = delivery;
+            b.content += offset * 1000 * ms / 48000;
+            b.first = offset;
+            b.span = static_cast<U32>((offset + n) * 1000 * ms / 48000 - offset * 1000 * ms / 48000);
+            b.flags = n == 704 ? 3 : 1;
+            ASSERT_TRUE(l.sent(b, 8192));
+            offset += n;
+        }
+    Position p{1, 0, 0, 2, 7, 48000, 4799};
     ASSERT_TRUE(l.report(p));
     check(l, 1, 91201);
-    EXPECT_FALSE(l.credit(1, 20));
     EXPECT_EQ(l.budget(1).records, 364U);
     ++p.presented;
     ASSERT_TRUE(l.report(p));
-    check(l, 1, 91200);
-    ASSERT_TRUE(l.credit(1, 21));
     EXPECT_EQ(l.budget(1).records, 363U);
+    EXPECT_FALSE(l.submit(1, 7, 1)); // there is room, but not half
+    p.presented = 47999;
+    ASSERT_TRUE(l.report(p));
+    EXPECT_FALSE(l.submit(1, 7, 1));
+    ++p.presented;
+    ASSERT_TRUE(l.report(p));
+    check(l, 1, 48000);
+    EXPECT_EQ(l.budget(1).overflow, 3U);
+    ASSERT_TRUE(l.submit(1, 8, 4800));
+    EXPECT_EQ(l.budget(1).overflow, 3U);
+}
+// A new session's sound shares the budget with what the old endpoint still holds.
+TEST(Budget, SharedWithTheSessionBefore) {
+    Ledger l(2000);
+    for (U32 i = 0; i < 2; i++)
+        ASSERT_TRUE(l.submit(1, 7, 2048));
+    ASSERT_TRUE(l.sent(begin(), 8192));
+    ASSERT_TRUE(l.sent(data(2, 7, 1, 2048), 8192));
+    ASSERT_TRUE(l.submit(1, 8, 2048)); // never started
+    l.retire();
+    check(l, 1, 2 * 2048);
+    EXPECT_EQ(l.budget(1).totals.aa_cancel, 2048U);
+    EXPECT_FALSE(l.next_session());
+    ASSERT_TRUE(l.submit(1, 9, 4800));
+    EXPECT_FALSE(l.can_start(1));
+    const auto records = l.budget(1).records;
+    l.shutdown_write(); // the delivery that wasn't sent makes room at once
+    check(l, 1, 2048 + 4800);
+    EXPECT_EQ(l.budget(1).records, records - 8);
+    EXPECT_EQ(l.budget(1).totals.aa_cancel, 2 * 2048U);
+    ASSERT_TRUE(l.report({1, 2, 0, 2, 7, 2048, 0, 2048}));
+    check(l, 1, 4800);
+    EXPECT_EQ(l.budget(1).totals.aa_cancel, 2 * 2048U);
+    ASSERT_TRUE(l.next_session());
+    auto b = begin(1, 9);
+    b.delivery = 33;
+    EXPECT_TRUE(l.sent(b, 8192));
+    l.close();
+    check(l, 1, 0);
+    EXPECT_EQ(l.budget(1).records, 0U);
 }
 TEST(Ledger, PromptsAndStreamLimit) {
-    Ledger l(4000, 4);
+    Ledger l(4000);
     U64 seq = 0, settled = 0;
     for (U64 id = 1; id <= 10000; ++id) {
-        ASSERT_TRUE(l.submit(2, id, 1, id));
+        ASSERT_TRUE(l.submit(2, id, 1));
         check(l, 2, id - settled);
-        ASSERT_TRUE(l.credit(2, id));
         auto b = begin(seq + 1, id, 2);
         b.delivery = id;
         b.content += id * 62500;
@@ -365,9 +371,9 @@ TEST(Ledger, PromptsAndStreamLimit) {
     EXPECT_EQ(l.budget(2).totals.presented, 10000U);
 }
 TEST(Ledger, ReverseFenceAndAccounting) {
-    Ledger l(4000, 1);
+    Ledger l(4000);
     Reports r(attach);
-    ASSERT_TRUE(l.submit(1, 7, 2048, 1));
+    ASSERT_TRUE(l.submit(1, 7, 2048));
     check(l, 1, 2048);
     ASSERT_TRUE(l.sent(begin(), 8192));
     ASSERT_TRUE(l.sent(data(), 8192));
@@ -430,8 +436,8 @@ TEST(Ledger, ReverseFenceAndAccounting) {
     EXPECT_EQ(stream.counts.output_cancel, 1828U);
 }
 TEST(Ledger, DeathDuringSend) {
-    Ledger l(4000, 4);
-    ASSERT_TRUE(l.submit(1, 7, 4096, 1));
+    Ledger l(4000);
+    ASSERT_TRUE(l.submit(1, 7, 4096));
     check(l, 1, 4096);
     ASSERT_TRUE(l.sent(begin(), 8192));
     auto b = data();
@@ -532,8 +538,8 @@ TEST(Content, JumpsLateAnchorAndUnstamped) {
     EXPECT_FALSE(c.stamp(4, 1, 1, 1));
 }
 TEST(Ledger, FinalRequiresEndOrWriteEof) {
-    Ledger l(4000, 1);
-    ASSERT_TRUE(l.submit(1, 7, 2048, 1));
+    Ledger l(4000);
+    ASSERT_TRUE(l.submit(1, 7, 2048));
     ASSERT_TRUE(l.sent(begin(), 8192));
     ASSERT_TRUE(l.sent(data(), 8192));
     l.retire();
@@ -542,11 +548,10 @@ TEST(Ledger, FinalRequiresEndOrWriteEof) {
     l.shutdown_write();
     ASSERT_TRUE(l.report(pos()));
     check(l, 1, 0);
-    ASSERT_TRUE(l.credit(1, 2));
     l.close();
     ASSERT_TRUE(l.next_session());
-    EXPECT_FALSE(l.submit(1, 7, 2048, 3));
-    ASSERT_TRUE(l.submit(1, 8, 2048, 3));
+    EXPECT_FALSE(l.submit(1, 7, 2048));
+    ASSERT_TRUE(l.submit(1, 8, 2048));
     ASSERT_TRUE(l.sent(begin(1, 8), 8192));
     check(l, 1, 2048);
     l.close();
@@ -576,11 +581,10 @@ TEST(Content, OneMissingDeliveryCanHide) {
     EXPECT_EQ(hidden->gap, 0U);
 }
 TEST(Ledger, QueuedStartSurvivesOtherRole) {
-    Ledger l(4000, 4);
+    Ledger l(4000);
     U64 seq = 0;
     for (U64 id = 1; id <= 64; ++id) {
-        ASSERT_TRUE(l.submit(2, id, 1, id));
-        ASSERT_TRUE(l.credit(2, id));
+        ASSERT_TRUE(l.submit(2, id, 1));
         auto b = begin(++seq, id, 2);
         b.delivery = id;
         b.content += id * 62500;
@@ -591,12 +595,10 @@ TEST(Ledger, QueuedStartSurvivesOtherRole) {
         ASSERT_TRUE(l.sent(x, 8192));
         ASSERT_TRUE(l.sent(finish(++seq, id, 2, 1), 8192));
     }
-    ASSERT_TRUE(l.submit(2, 65, 1, 65));
-    ASSERT_TRUE(l.credit(2, 65));
+    ASSERT_TRUE(l.submit(2, 65, 1));
     EXPECT_FALSE(l.can_start(2));
     // Media sends stream 66 while guidance stream 65 waits in AA's queue.
-    ASSERT_TRUE(l.submit(1, 66, 2048, 66));
-    ASSERT_TRUE(l.credit(1, 66));
+    ASSERT_TRUE(l.submit(1, 66, 2048));
     auto mstart = begin(++seq, 66, 1);
     mstart.delivery = 66;
     ASSERT_TRUE(l.sent(mstart, 8192));
@@ -641,9 +643,9 @@ TEST(Wire, CrossRoleIdOrderingAndReuse) {
     EXPECT_TRUE(in.accept(gpcm2, 8192));
 }
 TEST(Ledger, ScheduleAfterEpochStreamsSettle) {
-    Ledger l(4000, 1);
+    Ledger l(4000);
     Reports r(attach);
-    ASSERT_TRUE(l.submit(1, 7, 2048, 1));
+    ASSERT_TRUE(l.submit(1, 7, 2048));
     ASSERT_TRUE(l.sent(begin(), 8192));
     ASSERT_TRUE(l.sent(data(), 8192));
     ASSERT_TRUE(l.sent(finish(), 8192));
@@ -657,7 +659,6 @@ TEST(Ledger, ScheduleAfterEpochStreamsSettle) {
     EXPECT_FALSE(l.knows(2, 4));
     EXPECT_TRUE(r.accept(plan(), l));
     l.retire();
-    ASSERT_TRUE(l.credit(1, 2));
     ASSERT_TRUE(l.next_session());
     EXPECT_FALSE(l.knows(1, 4));
 }
@@ -728,8 +729,8 @@ TEST(Content, LateFirstMessageAndAbsurdStamps) {
     EXPECT_FALSE(extreme.stamp(1, UINT64_MAX, 1000 * ms, 160));
 }
 TEST(Ledger, AdvancePresentedAndUnknownAfterCancel) {
-    Ledger l(4000, 1);
-    ASSERT_TRUE(l.submit(1, 7, 2048, 1));
+    Ledger l(4000);
+    ASSERT_TRUE(l.submit(1, 7, 2048));
     ASSERT_TRUE(l.sent(begin(), 8192));
     ASSERT_TRUE(l.sent(data(), 8192));
     l.retire();
@@ -762,8 +763,8 @@ TEST(Content, BackwardStepBeforeZeroOnStoppedStream) {
     EXPECT_FALSE(next->reset);
 }
 TEST(Ledger, LossRangesCappedAt64) {
-    Ledger l(4000, 1);
-    ASSERT_TRUE(l.submit(1, 7, 2048, 1));
+    Ledger l(4000);
+    ASSERT_TRUE(l.submit(1, 7, 2048));
     ASSERT_TRUE(l.sent(begin(), 8192));
     ASSERT_TRUE(l.sent(data(), 8192));
     for (U64 i = 1; i <= 70; ++i)
@@ -812,20 +813,20 @@ TEST(Wire, ScheduleOverlapSpeakerLimitAndSpanTolerance) {
 TEST(Ledger, UnprotectedReverseAndCancelRules) {
     // Reuse of a stream id (same role and across roles).
     {
-        Ledger l(4000, 1);
-        ASSERT_TRUE(l.submit(1, 7, 2048, 1));
+        Ledger l(4000);
+        ASSERT_TRUE(l.submit(1, 7, 2048));
         ASSERT_TRUE(l.sent(begin(1, 7, 1), 8192));
         ASSERT_TRUE(l.sent(data(2, 7, 1, 2048), 8192));
         ASSERT_TRUE(l.sent(finish(3, 7, 1, 2048), 8192));
-        EXPECT_FALSE(l.submit(1, 7, 2048, 2));
-        EXPECT_FALSE(l.submit(2, 7, 160, 2));
+        EXPECT_FALSE(l.submit(1, 7, 2048));
+        EXPECT_FALSE(l.submit(2, 7, 160));
     }
 
     // Route change without a new generation in POSITION and in SCHEDULE.
     {
-        Ledger l(4000, 1);
+        Ledger l(4000);
         Reports r(attach);
-        ASSERT_TRUE(l.submit(1, 7, 2048, 1));
+        ASSERT_TRUE(l.submit(1, 7, 2048));
         ASSERT_TRUE(l.sent(begin(), 8192));
         ASSERT_TRUE(l.sent(data(), 8192));
         ASSERT_TRUE(r.accept(attach, l));
@@ -865,8 +866,8 @@ TEST(Ledger, UnprotectedReverseAndCancelRules) {
 
     // POSITION that raises unknown with bit 0 (observed) set is rejected.
     {
-        Ledger l(4000, 1);
-        ASSERT_TRUE(l.submit(1, 7, 2048, 1));
+        Ledger l(4000);
+        ASSERT_TRUE(l.submit(1, 7, 2048));
         ASSERT_TRUE(l.sent(begin(), 8192));
         ASSERT_TRUE(l.sent(data(), 8192));
         Position p{1, 1, 1, 2, 7, 2048, 512, 0, 1, origin, origin + 100 * ms, 16};
@@ -878,8 +879,8 @@ TEST(Ledger, UnprotectedReverseAndCancelRules) {
 
     // Final POSITION with received below what was sent is rejected.
     {
-        Ledger l(4000, 1);
-        ASSERT_TRUE(l.submit(1, 7, 2048, 1));
+        Ledger l(4000);
+        ASSERT_TRUE(l.submit(1, 7, 2048));
         ASSERT_TRUE(l.sent(begin(), 8192));
         ASSERT_TRUE(l.sent(data(), 8192));
         ASSERT_TRUE(l.sent(finish(), 8192));
@@ -889,8 +890,8 @@ TEST(Ledger, UnprotectedReverseAndCancelRules) {
 
     // aa_cancel totals when a final POSITION follows END 2 with unsent frames.
     {
-        Ledger l(4000, 1);
-        ASSERT_TRUE(l.submit(1, 7, 4096, 1));
+        Ledger l(4000);
+        ASSERT_TRUE(l.submit(1, 7, 4096));
         ASSERT_TRUE(l.sent(begin(), 8192));
         auto first = data();
         first.flags = 1; // not last block of the 4096-frame delivery

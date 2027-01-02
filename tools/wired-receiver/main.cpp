@@ -462,11 +462,11 @@ using aa::app::service_audio_completions;
 
 using PhoneAudio = aa::tools::PhoneAudio<aa::tools::AudioRelayClient>;
 
-// A credit comes back from the supervisor while the phone waits for it, so the
-// wait on USB is short then. Otherwise it only has to notice a focus answer.
+// Each delivery is acknowledged as soon as it is in the relay. Only a focus
+// answer comes back from there.
 aa::core::Result<bool> receive_with_relay(aa::app::WiredSession &session, PhoneAudio &sound,
                                           const VideoOutlet &video) {
-    const std::chrono::milliseconds wait{sound.owes() || video.has_pending() ? 5 : 20};
+    const std::chrono::milliseconds wait{video.has_pending() ? 5 : 20};
     auto received = session.poll_transport(aa::core::Deadline::Clock::now() + wait);
     sound.poll();
     if (auto serviced = sound.service(session); !serviced) return serviced.error();
@@ -2043,10 +2043,7 @@ int receiver_session(int argc, char **argv, ResumableControl &resumable) {
         control.drain_persistence();
         std::lock_guard lock(session_mutex);
         if (audio_sink) audio_sink->stop();
-        if (phone_audio) {
-            phone_audio->end();
-            log_line_nonblocking(audio_relay.turnaround_json());
-        }
+        if (phone_audio) phone_audio->end();
         (void)control.finish();
         stop_link();
         session.tick();

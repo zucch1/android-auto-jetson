@@ -6,6 +6,7 @@
 #include <charconv>
 #include <new>
 #include <sys/socket.h>
+#include <utility>
 
 namespace aa::ipc {
 
@@ -13,7 +14,9 @@ using namespace audio;
 
 namespace {
 
-constexpr U32 kLoss = 3; // AAP focus state
+// AAP focus states. After `loss` the A26 plays again only when someone presses
+// play. After `loss_transient` a gain is enough (§8).
+constexpr U32 kLoss = 3, kLossTransient = 5;
 constexpr U32 kRelease = 4; // AAP focus request
 constexpr std::size_t kGrantBytes = 48 * 1024; // of the 64 KiB a reply may have
 constexpr auto kPressureQuiet = std::chrono::milliseconds{500};
@@ -47,11 +50,9 @@ std::optional<U32> capacity_term(const std::map<std::string, std::string>& terms
 
 } // namespace
 
-void AudioControl::bind(ResourceGrantCore& grants, std::function<void(AudioEvent)> emit,
-                        std::function<Time()> clock) {
+void AudioControl::bind(ResourceGrantCore& grants, std::function<void(AudioEvent)> emit) {
     grants_ = &grants;
     emit_ = std::move(emit);
-    clock_now_ = std::move(clock);
 }
 
 // --- Grants ---------------------------------------------------------------
@@ -92,8 +93,7 @@ void AudioControl::resource_changed(const ResourceChangedEvent& event) {
         return;
     flow_ = std::move(reserved_);
     flow_->grant = event.number;
-    auto& kept = records_.emplace(event.number, Record{flow_->capacity_ms}).first->second;
-    (void)kept.ledger.set_window(window_);
+    records_.emplace(event.number, Record{flow_->capacity_ms});
     while (records_.size() > kGrantsKept) records_.erase(records_.begin());
 }
 
@@ -123,35 +123,33 @@ core::Result<AudioEndpoint> AudioControl::open(
 
 // --- Sessions and sound from the phone --------------------------------------
 
-std::uint64_t AudioControl::begin_session(std::uint32_t window, Time now) {
+std::uint64_t AudioControl::begin_session(Time now) {
     end_session(0, now);
     session_ = ++last_session_;
-    window_ = window;
     clock_ = {};
-    if (live() && !retiring_) (void)record().ledger.set_window(window_);
+    focus_state_ = 0;
     set_state("unattached", "session_started");
     return session_;
 }
 
-std::uint64_t AudioControl::begin_session(std::uint32_t window, Time now, AudioPhone phone) {
+std::uint64_t AudioControl::begin_session(Time now, AudioPhone phone) {
     end_session(0, now); // the last one still speaks to its own phone
     phone_ = std::move(phone);
-    return begin_session(window, now);
+    return begin_session(now);
 }
 
 void AudioControl::end_session(std::uint64_t session, Time now) {
     if (!session_ || (session && session != session_)) return;
     set_state("unattached", "session_ended");
-    session_ = 0; // from here credits and focus have nowhere to go
+    session_ = 0; // from here focus has nowhere to go
     request_.reset();
     focus_out_.reset();
-    waive_waiting(false);
-    if (!live() || retiring_) return;
-    if (endpoint_) {
+    if (!live()) return;
+    if (endpoint_ && !retiring_) {
         (void)grants_->end_use(endpoint_->fence, now);
     } else {
-        retire(3, now);
-        (void)settled();
+        retire(3);
+        if (!endpoint_) (void)settled(); // else poll() reports it
     }
 }
 
@@ -160,129 +158,65 @@ void AudioControl::registration_ended(Time now) {
     left_behind_ = endpoint_ && endpoint_->attached ? endpoint_->expected.grant : 0;
 }
 
-void AudioControl::waive(Byte role, const Delivery& delivery, bool credited) {
-    ungranted_[role] += delivery.frames;
-    if (credited) phone_.credit(role, delivery.token);
-}
-
-void AudioControl::waive_waiting(bool credited) {
-    if (!flow_) return;
-    for (Byte role = 1; role <= 3; ++role) {
-        for (const auto& item : flow_->lanes[role].waiting)
-            if (const auto* delivery = std::get_if<Delivery>(&item))
-                waive(role, *delivery, credited);
-        flow_->lanes[role].waiting.clear();
-    }
-}
-
-bool AudioControl::deliver(std::uint64_t session, Byte role, std::uint64_t token,
-                           std::uint64_t phone_us, Bytes pcm, Time now, Time arrived) {
+bool AudioControl::deliver(std::uint64_t session, Byte role, std::uint64_t phone_us, Bytes pcm,
+                           Time now, Time arrived) {
     if (!valid_role(role) || pcm.empty() || pcm.size() % frame_bytes(role) ||
         pcm.size() / frame_bytes(role) > largest(role))
         return false;
     Delivery item;
-    item.token = token;
     item.phone_us = phone_us;
     item.arrival = ns(std::min(now, arrived));
     item.frames = static_cast<U32>(pcm.size() / frame_bytes(role));
-    if (!session_ || session != session_) {
-        waive(role, item, false);
+    const bool current = session_ && session == session_;
+    // Only an open stream goes on without a stamp of its own, and sound that is
+    // thrown away moves no clock.
+    auto clock = clock_;
+    if (!live() || !flow_->lanes[role].open) clock.stop(role);
+    if (current) {
+        const auto timing = clock.stamp(role, phone_us, item.arrival, item.frames);
+        if (!timing) return false;
+        item.timing = *timing;
+    }
+    if (!current || !live()) {
+        ungranted_[role] += item.frames;
         return true;
     }
-    // Only a phone that ignores its credit window gets here. Nothing has
-    // changed yet. The ENDs between deliveries are at most one more.
-    if (live()) {
-        const auto& waiting = flow_->lanes[role].waiting;
-        const auto deliveries = std::count_if(waiting.begin(), waiting.end(), [](const auto& entry) {
-            return std::holds_alternative<Delivery>(entry);
-        });
-        if (static_cast<std::size_t>(deliveries) >= kMaxWaiting) return false;
-    }
-    const auto timing = clock_.stamp(role, phone_us, item.arrival, item.frames);
-    if (!timing) return false;
-    item.timing = *timing;
-    if (!live()) {
-        waive(role, item, true);
+    auto& lane = flow_->lanes[role];
+    const bool goes_on = lane.open && !item.timing.reset && !item.timing.reason;
+    if (!record().ledger.submit(role, goes_on ? lane.streams.back().id : next_stream_, item.frames)) {
+        end_stream(role, 6); // it was counted as overflow
+        send();
         return true;
     }
-    if (timing->reset)
+    clock_ = clock;
+    if (item.timing.reset)
         for (Byte other = 1; other <= 3; ++other) end_stream(other, 4);
-    else if (timing->reason)
-        end_stream(role, timing->reason);
-    if (timing->reason == 5) {
+    else if (item.timing.reason)
+        end_stream(role, item.timing.reason);
+    if (item.timing.reason == 5) {
         ++record().stats[role].suspected;
-        record().stats[role].suspected_ns += timing->gap;
+        record().stats[role].suspected_ns += item.timing.gap;
     }
-    item.pcm.assign(pcm.begin(), pcm.end());
-    flow_->lanes[role].waiting.emplace_back(std::move(item));
-    admit(now);
+    if (!lane.open) lane.streams.emplace_back().id = next_stream_++;
+    lane.open = true;
+    for (const Byte byte : pcm) lane.memory[lane.written++ % lane.memory.size()] = byte;
+    item.id = next_delivery_++;
+    lane.streams.back().deliveries.push_back(item);
     send();
     return true;
 }
 
-void AudioControl::stop(std::uint64_t session, Byte role, Time now) {
-    if (!session_ || session != session_ || !valid_role(role)) return;
-    clock_.stop(role);
-    if (!live()) return;
+void AudioControl::stop(std::uint64_t session, Byte role) {
+    if (!session_ || session != session_ || !valid_role(role) || !live()) return;
     end_stream(role, 1);
-    admit(now);
     send();
 }
 
-// Kept in order with the sound that still waits. One END is enough.
+// Its END follows the sound that still waits.
 void AudioControl::end_stream(Byte role, U32 reason) {
     auto& lane = flow_->lanes[role];
-    if (lane.waiting.empty() ? lane.open : std::holds_alternative<Delivery>(lane.waiting.back()))
-        lane.waiting.emplace_back(reason);
-}
-
-// Takes waiting sound into the grant's budget, in order, then returns what
-// credit there is room for. Sound that doesn't fit waits with its credit unpaid.
-void AudioControl::admit(Time now) {
-    if (!live() || retiring_) return;
-    auto& ledger = record().ledger;
-    for (Byte role = 1; role <= 3; ++role) {
-        auto& lane = flow_->lanes[role];
-        while (!lane.waiting.empty()) {
-            if (const auto* end = std::get_if<U32>(&lane.waiting.front())) {
-                if (lane.open) lane.streams.back().end = *end;
-                lane.open = false;
-                lane.waiting.pop_front();
-                continue;
-            }
-            auto& item = std::get<Delivery>(lane.waiting.front());
-            const U64 stream = lane.open ? lane.streams.back().id : next_stream_;
-            if (!ledger.submit(role, stream, item.frames, ns(now))) {
-                // A dead channel's credits still count until there is room.
-                if (!ledger.credit(role, ns(now))) break;
-                phone_.credit(role, lane.owed.front());
-                lane.owed.pop_front();
-                continue;
-            }
-            if (!lane.open) {
-                lane.streams.emplace_back().id = next_stream_++;
-                lane.open = true;
-            }
-            for (const Byte byte : item.pcm) lane.memory[lane.written++ % lane.memory.size()] = byte;
-            item.pcm = {};
-            item.id = next_delivery_++;
-            lane.owed.push_back(item.token);
-            lane.streams.back().deliveries.push_back(std::move(item));
-            lane.waiting.pop_front();
-        }
-    }
-    release_credits(now);
-}
-
-void AudioControl::release_credits(Time now) {
-    auto& ledger = record().ledger;
-    for (Byte role = 1; role <= 3; ++role) {
-        auto& owed = flow_->lanes[role].owed;
-        while (!owed.empty() && ledger.credit(role, ns(now))) {
-            if (session_) phone_.credit(role, owed.front());
-            owed.pop_front();
-        }
-    }
+    if (lane.open) lane.streams.back().end = reason;
+    lane.open = false;
 }
 
 // --- The endpoint -----------------------------------------------------------
@@ -448,49 +382,52 @@ void AudioControl::poll(Time now) {
     receive(now);
     if (endpoint_ && !endpoint_->attached && now >= endpoint_->deadline)
         fail("unattached", "timeout", now);
-    admit(now);
-    send();
     if (request_ && now >= request_->deadline) {
         request_.reset();
         if (live()) ++record().timeouts;
-        say(kLoss, false);
+        say(kLossTransient, false);
     }
     flush_focus();
     watch_pressure(now);
     if (retiring_ && settled())
         if (const auto fence = grants_->pending_retire_fence(ResourceKind::audio))
             (void)grants_->report_proof(*fence, true, "", now);
-    // What waited for the old endpoint belongs to the grant from here on.
-    admit(now);
+    send();
 }
 
 // --- Retirement (§7) --------------------------------------------------------
 
 RetireOutcome AudioControl::begin_retire(const OperationFence&, std::string_view reason) {
     if (!flow_ || attempt_failed_) return RetireOutcome::released;
-    const auto now = clock_now_();
     const bool session_only = reason == "session_ended";
     if (!session_only && !flow_->revoked) {
         flow_->revoked = true;
         request_.reset();
-        waive_waiting(true);
-        record().ledger.retire();
-        release_credits(now);
-        if (session_) say(kLoss, true);
+        // One that was told to stop for good stays so.
+        if (session_) say(focus_state_ == kLoss ? kLoss : kLossTransient, true);
         set_state("unattached", "revoked");
     }
-    if (!retiring_) retire(session_only || !session_ ? 3 : 2, now);
+    retire(session_only || !session_ ? 3 : 2);
     return settled() ? RetireOutcome::released : RetireOutcome::pending;
 }
 
-// Once per endpoint, whatever ends it. A second cause only changes where the
-// grant goes afterwards, and the core gives it a new operation number.
-void AudioControl::retire(U32 reason, Time now) {
-    retiring_ = true;
-    pressed_.reset();
+// Cancels what was not sent. The endpoint is closed once, whatever ends it: a
+// second cause only changes where the grant goes afterwards, and the core gives
+// it a new operation number.
+void AudioControl::retire(U32 reason) {
     auto& ledger = record().ledger;
     ledger.retire();
-    release_credits(now);
+    if (!std::exchange(retiring_, true)) close_endpoint(reason);
+    for (auto& lane : flow_->lanes) {
+        lane.streams.clear();
+        lane.open = false;
+        lane.read = lane.written = 0;
+    }
+}
+
+void AudioControl::close_endpoint(U32 reason) {
+    auto& ledger = record().ledger;
+    pressed_.reset();
     if (endpoint_ && !endpoint_->attached) endpoint_.reset(); // nothing was sent
     const bool reading = descriptor() >= 0;
     if (reading) {
@@ -511,11 +448,6 @@ void AudioControl::retire(U32 reason, Time now) {
     } else {
         ledger.close();
     }
-    for (auto& lane : flow_->lanes) {
-        lane.streams.clear();
-        lane.open = false;
-        lane.read = lane.written = 0;
-    }
 }
 
 // Both proofs (§7.1). True once, and then nothing of the old use is left.
@@ -525,12 +457,8 @@ bool AudioControl::settled() {
     endpoint_.reset();
     retiring_ = false;
     for (auto& lane : flow_->lanes) lane.marks.clear();
-    if (flow_->revoked) {
-        flow_.reset();
-    } else {
-        (void)record().ledger.next_session();
-        (void)record().ledger.set_window(window_);
-    }
+    if (flow_->revoked) flow_.reset();
+    else (void)record().ledger.next_session();
     return true;
 }
 
@@ -559,6 +487,7 @@ core::Result<void> AudioControl::confirm_retired(
 
 void AudioControl::say(U32 state, bool unsolicited) {
     focus_out_ = {state, unsolicited};
+    focus_state_ = state;
     flush_focus();
 }
 
@@ -569,11 +498,13 @@ void AudioControl::flush_focus() {
 
 void AudioControl::phone_focus(std::uint64_t session, std::uint32_t type, Time now) {
     if (!session_ || session != session_ || type < 1 || type > 4) return;
+    // A phone that got no answer yet repeats itself. That is the same request.
+    if (request_ && request_->type == type) return;
     request_.reset();
     const U64 id = next_request_++;
     if (live()) ++record().requests;
-    if (live() && type != kRelease) request_ = FocusRequest{id, now + kFocusLimit};
-    else say(kLoss, false);
+    if (live() && type != kRelease) request_ = FocusRequest{id, type, now + kFocusLimit};
+    else say(type == kRelease ? kLoss : kLossTransient, false);
     emit_(AudioFocusRequested{{}, {}, {}, session_, live() ? flow_->grant : 0, id, type});
 }
 
@@ -633,8 +564,7 @@ void AudioControl::describe_resources(std::map<std::string, std::string>& out) c
         out["audio.ungranted." + std::string{kRoles[role]}] = std::to_string(ungranted_[role]);
 }
 
-void AudioControl::describe_grant(std::uint64_t grant, std::map<std::string, std::string>& out,
-                                  Time now) const {
+void AudioControl::describe_grant(std::uint64_t grant, std::map<std::string, std::string>& out) const {
     const auto found = records_.find(grant);
     if (found == records_.end()) return;
     const auto& kept = found->second;
@@ -653,8 +583,7 @@ void AudioControl::describe_grant(std::uint64_t grant, std::map<std::string, std
         put("aa_cancel", std::to_string(total.aa_cancel));
         put("output_cancel", std::to_string(total.output_cancel));
         put("held", std::to_string(total.held()));
-        put("withheld_ms", std::to_string(kept.ledger.withheld_ns(role, ns(now)) / ms));
-        put("phone_loss", budget.withheld ? "possible" : "none");
+        put("overflow", std::to_string(budget.overflow));
         put("latency_max_ms", std::to_string(stats.latency_ns / ms));
         put("suspected", std::to_string(stats.suspected));
         put("suspected_ms", std::to_string(stats.suspected_ns / ms));

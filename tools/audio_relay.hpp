@@ -12,7 +12,6 @@
 #include <cstring>
 #include <deque>
 #include <functional>
-#include <map>
 #include <optional>
 #include <span>
 #include <string>
@@ -29,14 +28,13 @@ namespace aa::tools {
 struct AudioRelayHeader final {
     enum Kind : std::uint32_t {
         // worker -> supervisor
-        begin = 1,     // value: credit window
-        deliver,       // role, token, phone_us, arrival_ns, then the PCM
+        begin = 1,
+        deliver,       // role, phone_us, arrival_ns, then the PCM
         stop,          // role
         request_focus, // value: the phone's request
         focus_written, // token: the answer that reached the phone
         end,
         // supervisor -> worker
-        credit, // role, token
         focus,  // token, value: state, role: 1 when unsolicited
         refuse, // the phone broke a limit: its session is over
     };
@@ -78,7 +76,7 @@ public:
     void flush() {
         while (!waiting_.empty() && send(waiting_.front().first, waiting_.front().second)) waiting_.pop_front();
     }
-    // Only the newest focus answer matters.
+    // Of each kind only the newest matters.
     void drop_waiting(AudioRelayHeader::Kind kind) {
         std::erase_if(waiting_, [&](const auto& entry) { return entry.first.kind == kind; });
     }
@@ -131,58 +129,52 @@ private:
 class AudioRelayClient final {
 public:
     using Time = ipc::AudioControl::Time;
-    // Messages kept here while the supervisor doesn't read. A phone that keeps
-    // its one credit per role sends a few. More ends its session.
+    // Messages kept here while the supervisor doesn't read, beside what the socket
+    // holds. That covers more than a second of sound. More ends the session.
     static constexpr std::size_t kMaxWaiting = 64;
 
     void adopt(ipc::SharedFd fd) { socket_.adopt(std::move(fd)); }
     [[nodiscard]] bool connected() const noexcept { return socket_.fd() >= 0; }
     // Why the phone session must end: the supervisor refused the phone's sound,
-    // or there is no supervisor any more.
+    // took none for too long, or is gone.
     [[nodiscard]] std::optional<ErrorCode> failure() const noexcept {
-        if (refused_) return ErrorCode::protocol_malformed_message;
+        if (refused_) return refused_;
         return connected() ? std::nullopt : std::optional{ErrorCode::transport_closed};
     }
 
-    std::uint64_t begin_session(std::uint32_t window, Time, ipc::AudioPhone phone) {
+    std::uint64_t begin_session(Time, ipc::AudioPhone phone) {
         phone_ = std::move(phone);
-        put({.kind = AudioRelayHeader::begin, .value = window, .link = ++link_});
+        put({.kind = AudioRelayHeader::begin, .link = ++link_});
         return link_;
     }
     void end_session(std::uint64_t link, Time) {
         put({.kind = AudioRelayHeader::end, .link = link});
         phone_ = {};
-        sent_.clear();
         focus_.reset();
     }
-    [[nodiscard]] bool deliver(std::uint64_t link, ipc::audio::Byte role, std::uint64_t token,
-                               std::uint64_t phone_us, ipc::audio::Bytes pcm, Time now) {
+    // False is a protocol error of the phone. It may be acknowledged otherwise:
+    // it waits in order for the supervisor, or failure() ends the session.
+    [[nodiscard]] bool deliver(std::uint64_t link, ipc::audio::Byte role, std::uint64_t phone_us,
+                               ipc::audio::Bytes pcm, Time now) {
         if (failure() || pcm.empty() || pcm.size() > AudioRelaySocket::kMaxPcm) return false;
-        sent_.emplace(token, now);
-        put({.kind = AudioRelayHeader::deliver, .role = role, .link = link, .token = token, .phone_us = phone_us,
+        put({.kind = AudioRelayHeader::deliver, .role = role, .link = link, .phone_us = phone_us,
              .arrival_ns = now.time_since_epoch().count()}, pcm);
-        return !failure();
+        return true;
     }
-    void stop(std::uint64_t link, ipc::audio::Byte role, Time) {
+    void stop(std::uint64_t link, ipc::audio::Byte role) {
         put({.kind = AudioRelayHeader::stop, .role = role, .link = link});
     }
     void phone_focus(std::uint64_t link, std::uint32_t type, Time) {
         put({.kind = AudioRelayHeader::request_focus, .value = type, .link = link});
     }
 
-    void poll(Time now) {
+    void poll(Time) {
         socket_.flush();
         while (const auto message = socket_.read()) {
             const auto& in = message->header;
-            if (in.link != link_ || !phone_.credit) continue; // for a link that is gone
-            if (in.kind == AudioRelayHeader::refuse) refused_ = true;
+            if (in.link != link_ || !phone_.focus) continue; // for a link that is gone
+            if (in.kind == AudioRelayHeader::refuse) refused_ = ErrorCode::protocol_malformed_message;
             if (in.kind == AudioRelayHeader::focus) focus_ = in;
-            if (in.kind != AudioRelayHeader::credit) continue;
-            const auto sent = sent_.find(in.token);
-            if (sent == sent_.end()) continue;
-            count(now - sent->second);
-            sent_.erase(sent);
-            phone_.credit(static_cast<ipc::audio::Byte>(in.role), in.token);
         }
         // Asked until it reached the phone. Only then may the supervisor count on it.
         if (focus_ && phone_.focus(focus_->value, focus_->role != 0)) {
@@ -191,44 +183,21 @@ public:
         }
     }
 
-    // How long a credit took from the delivery to its return, without the write
-    // to the phone. The percentile is the upper edge of a 250 us step.
-    [[nodiscard]] std::string turnaround_json() const {
-        std::uint64_t seen = 0;
-        std::size_t step = 0;
-        while (step + 1 < steps_.size() && (seen += steps_[step]) * 100 < credits_ * 99) ++step;
-        return "{\"event\":\"audio_relay\",\"credits\":" + std::to_string(credits_) +
-               ",\"p99_us\":" + std::to_string(credits_ ? (step + 1) * 250 : 0) +
-               ",\"worst_us\":" + std::to_string(worst_.count()) +
-               ",\"most_waiting\":" + std::to_string(most_waiting_) + "}";
-    }
-
 private:
     void put(const AudioRelayHeader& header, ipc::audio::Bytes pcm = {}) {
+        socket_.flush(); // the supervisor may have caught up since
         if (socket_.waiting() >= kMaxWaiting) {
-            refused_ = true;
+            refused_ = ErrorCode::ipc_queue_full;
             return;
         }
         socket_.put(header, pcm);
-        most_waiting_ = std::max(most_waiting_, socket_.waiting());
-    }
-    void count(Time::duration took) {
-        const auto us = std::chrono::duration_cast<std::chrono::microseconds>(took);
-        ++credits_;
-        ++steps_[std::min(static_cast<std::size_t>(us.count() / 250), steps_.size() - 1)];
-        worst_ = std::max(worst_, us);
     }
 
     AudioRelaySocket socket_{};
     ipc::AudioPhone phone_{};
     std::uint64_t link_{};
-    std::map<std::uint64_t, Time> sent_{};
     std::optional<AudioRelayHeader> focus_{};
-    bool refused_{};
-    std::uint64_t credits_{};
-    std::size_t most_waiting_{};
-    std::chrono::microseconds worst_{};
-    std::array<std::uint32_t, 400> steps_{}; // up to 100 ms
+    std::optional<ErrorCode> refused_{};
 };
 
 // The supervisor's end: one worker's phone link on the one AudioControl.
@@ -237,12 +206,6 @@ class AudioRelay final {
 public:
     using Clock = std::chrono::steady_clock;
     static constexpr int kMessagesPerTurn = 64;
-    // Messages kept here while the worker doesn't read. All the credits that can
-    // come due at once fit, with the window of 1: each role's waiting deliveries
-    // and the one it is owed, then a focus answer and a refusal. With more the
-    // worker is stuck: the relay closes, and it ends when it reads that.
-    static constexpr std::size_t kMaxWaiting = 256;
-    static_assert(3 * (ipc::AudioControl::kMaxWaiting + 1) + 2 <= kMaxWaiting);
 
     explicit AudioRelay(ipc::AudioControl& control) : control_(control) {}
     AudioRelay(const AudioRelay&) = delete;
@@ -262,7 +225,6 @@ public:
     void poll(int limit = kMessagesPerTurn) {
         if (socket_.fd() < 0) return;
         socket_.flush();
-        if (stuck_) return finish();
         while (limit-- > 0) {
             const auto message = socket_.read();
             if (!message) break;
@@ -271,22 +233,16 @@ public:
         if (socket_.fd() < 0) settle(); // its worker is gone
     }
 
-    // The worker is dead or stuck, and can't send any more. What it handed over
-    // counts first, and only then does its phone session end.
+    // The worker can't send any more. What it handed over counts first, and only
+    // then does its phone session end.
     void finish() {
         if (socket_.fd() >= 0) (void)::shutdown(socket_.fd(), SHUT_RD);
         while (const auto message = socket_.read()) take(*message);
         settle();
         socket_.close();
-        stuck_ = false;
     }
 
 private:
-    // Also from AudioControl's callbacks, so only poll() closes.
-    void put(const AudioRelayHeader& header) {
-        if (socket_.waiting() >= kMaxWaiting) stuck_ = true;
-        else socket_.put(header);
-    }
     void settle() {
         if (session_) control_.end_session(session_, Clock::now());
         session_ = 0;
@@ -303,20 +259,18 @@ private:
         case AudioRelayHeader::begin:
             link_ = in.link;
             asked_.reset();
-            session_ = control_.begin_session(in.value, now, {
-                [this](auto to, auto token) {
-                    put({.kind = AudioRelayHeader::credit, .role = to, .link = link_, .token = token});
-                },
-                [this](auto state, auto unsolicited) { return focus(state, unsolicited); }});
+            session_ = control_.begin_session(
+                now, {[this](auto state, auto unsolicited) { return focus(state, unsolicited); }});
             break;
         case AudioRelayHeader::deliver:
-            if (control_.deliver(session, role, in.token, in.phone_us, message.pcm, now,
+            if (control_.deliver(session, role, in.phone_us, message.pcm, now,
                                  Clock::time_point{Clock::duration{in.arrival_ns}})) break;
             if (!session) break; // refused already
-            put({.kind = AudioRelayHeader::refuse, .link = in.link});
+            socket_.drop_waiting(AudioRelayHeader::refuse);
+            socket_.put({.kind = AudioRelayHeader::refuse, .link = in.link});
             settle();
             break;
-        case AudioRelayHeader::stop: control_.stop(session, role, now); break;
+        case AudioRelayHeader::stop: control_.stop(session, role); break;
         case AudioRelayHeader::request_focus: control_.phone_focus(session, in.value, now); break;
         case AudioRelayHeader::focus_written:
             if (session && asked_ && in.token == asked_->token) {
@@ -338,7 +292,7 @@ private:
             asked_ = {.kind = AudioRelayHeader::focus, .role = own, .value = state, .link = link_, .token = ++answers_};
             written_ = false;
             socket_.drop_waiting(AudioRelayHeader::focus);
-            put(*asked_);
+            socket_.put(*asked_); // so at most one answer and one refusal wait here
         }
         if (!written_) return false;
         asked_.reset();
@@ -350,7 +304,7 @@ private:
     std::uint64_t link_{}, session_{}; // the worker's number, and AudioControl's
     std::uint64_t answers_{};
     std::optional<AudioRelayHeader> asked_{};
-    bool written_{}, stuck_{};
+    bool written_{};
 };
 
 } // namespace aa::tools

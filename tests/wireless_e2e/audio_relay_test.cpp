@@ -5,6 +5,7 @@
 #include "../../tools/audio_relay.hpp"
 #include "../../tools/wireless-receiver/WiredWorker.hpp"
 #include "../dbus/Audiod.hpp"
+#include "../wired_e2e/ScriptedAudio.hpp"
 
 #include <gtest/gtest.h>
 
@@ -29,21 +30,19 @@ struct Relay {
     ResourceGrantCore core{kCore, &control, [this](const auto& event) { control.resource_changed(event); }};
     AudioRelay supervisor{control};
     AudioRelayClient worker;
-    std::vector<std::uint64_t> credits;
     std::vector<std::pair<std::uint32_t, bool>> focus;
     bool phone_busy{};
-    std::uint64_t link{}, tokens{};
+    std::uint64_t link{}, deliveries{};
 
     Relay() {
-        control.bind(core, [](const AudioEvent&) {}, [] { return Clock::now(); });
+        control.bind(core, [](const AudioEvent&) {});
         EXPECT_TRUE(core.report_baseline_clean(*core.pending_retire_fence(ResourceKind::audio)));
         EXPECT_TRUE(core.resume_grants(kCore, core.barrier_generation(), Clock::now()));
         worker.adopt(supervisor.open());
         begin();
     }
     void begin() {
-        link = worker.begin_session(1, Clock::now(), {
-            [this](auto, auto token) { credits.push_back(token); },
+        link = worker.begin_session(Clock::now(), {
             [this](auto state, auto unsolicited) {
                 if (!phone_busy) focus.emplace_back(state, unsolicited);
                 return !phone_busy;
@@ -51,8 +50,7 @@ struct Relay {
     }
     bool say(std::uint32_t frames = 2048, audio::Byte role = 1, Clock::time_point at = Clock::now()) {
         const std::vector<audio::Byte> pcm(std::size_t{frames} * (role == 1 ? 4U : 2U), audio::Byte{7});
-        ++tokens;
-        return worker.deliver(link, role, tokens, 1'000'000 + tokens * 42'667, pcm, at);
+        return worker.deliver(link, role, 1'000'000 + ++deliveries * 42'667, pcm, at);
     }
     void turn() {
         for (int i = 0; i < 3; ++i) {
@@ -69,7 +67,7 @@ struct Relay {
     }
     Map totals(std::uint64_t number) {
         Map out;
-        control.describe_grant(number, out, Clock::now());
+        control.describe_grant(number, out);
         return out;
     }
     std::string ungranted() {
@@ -79,7 +77,7 @@ struct Relay {
     }
 };
 
-TEST(AudioRelay, SoundCrossesOnceAndEachCreditComesBackOnce) {
+TEST(AudioRelay, SoundCrossesOnce) {
     Relay r;
     const auto grant = r.grant();
     r.supervisor.poll();
@@ -87,12 +85,10 @@ TEST(AudioRelay, SoundCrossesOnceAndEachCreditComesBackOnce) {
     ASSERT_TRUE(endpoint);
     test::Audiod audiod{endpoint.value(), kCore, grant, r.control.session()};
     ASSERT_TRUE(audiod.attach());
-    for (std::uint64_t i = 1; i <= 20; ++i) {
+    for (int i = 0; i < 20; ++i) {
         // Latency and content time start when the worker got it, not here.
         ASSERT_TRUE(r.say(2048, 1, Clock::now() - 40ms));
         r.turn();
-        ASSERT_EQ(r.credits.size(), i);
-        EXPECT_EQ(r.credits.back(), i);
         audiod.read();
         audiod.present_all();
     }
@@ -102,17 +98,18 @@ TEST(AudioRelay, SoundCrossesOnceAndEachCreditComesBackOnce) {
     EXPECT_GE(std::stoul(r.totals(grant).at("media.latency_max_ms")), 40U);
 }
 
-TEST(AudioRelay, ACreditForALinkThatIsOverIsDropped) {
+TEST(AudioRelay, AnAnswerForALinkThatIsOverIsDropped) {
     Relay r;
-    ASSERT_TRUE(r.say());
-    r.supervisor.poll(); // its credit is on the way back
+    const auto grant = r.grant();
+    r.turn();
+    ASSERT_TRUE(r.control.set_focus(kCore, grant, r.control.session(), 1)); // on its way
     r.worker.end_session(r.link, Clock::now());
     r.begin();
     r.turn();
-    EXPECT_TRUE(r.credits.empty());
-    ASSERT_TRUE(r.say());
+    EXPECT_TRUE(r.focus.empty());
+    ASSERT_TRUE(r.control.set_focus(kCore, grant, r.control.session(), 2));
     r.turn();
-    EXPECT_EQ(r.credits, std::vector<std::uint64_t>{2});
+    EXPECT_EQ(r.focus, (std::vector<std::pair<std::uint32_t, bool>>{{2, true}}));
 }
 
 TEST(AudioRelay, ARevokeWaitsUntilTheWorkerSaysThatThePhoneWasTold) {
@@ -125,7 +122,7 @@ TEST(AudioRelay, ARevokeWaitsUntilTheWorkerSaysThatThePhoneWasTold) {
     EXPECT_EQ(r.core.state_of(ResourceKind::audio), ResourceState::revoking);
     r.phone_busy = false;
     r.turn();
-    EXPECT_EQ(r.focus, (std::vector<std::pair<std::uint32_t, bool>>{{3, true}}));
+    EXPECT_EQ(r.focus, (std::vector<std::pair<std::uint32_t, bool>>{{5, true}}));
     EXPECT_EQ(r.core.state_of(ResourceKind::audio), ResourceState::idle);
 }
 
@@ -147,21 +144,41 @@ TEST(AudioRelay, OnlyTheNewestFocusAnswerReachesThePhone) {
     EXPECT_EQ(r.focus.size(), 2U);
 }
 
-TEST(AudioRelay, AStuckSupervisorHoldsTheCreditAndNeverTheWorker) {
+TEST(AudioRelay, AStuckSupervisorHoldsUpNobodyAndEndsTheSessionInTheEnd) {
     Relay r;
     const auto grant = r.grant();
     r.turn();
-    std::uint64_t taken = 0;
+    std::uint64_t sent = 0;
     const auto begin = Clock::now();
-    for (; taken < 500 && r.say(); ++taken) r.worker.poll(Clock::now());
+    for (; sent < 500 && !r.worker.failure(); ++sent) {
+        ASSERT_TRUE(r.say());
+        r.worker.poll(Clock::now());
+    }
     EXPECT_LT(Clock::now() - begin, 500ms);
-    // Far beyond one credit per role: this phone ignores its window.
-    EXPECT_GE(taken, AudioRelayClient::kMaxWaiting);
-    EXPECT_LT(taken, 200U);
-    EXPECT_EQ(r.worker.failure(), aa::ErrorCode::protocol_malformed_message);
-    EXPECT_TRUE(r.credits.empty());
+    EXPECT_GE(sent, AudioRelayClient::kMaxWaiting + 10);
+    EXPECT_LT(sent, 200U);
+    EXPECT_EQ(r.worker.failure(), aa::ErrorCode::ipc_queue_full);
+    EXPECT_FALSE(r.say());
     for (int i = 0; i < 20; ++i) r.turn();
-    EXPECT_EQ(std::stoull(r.totals(grant).at("media.submitted")) + std::stoull(r.ungranted()), taken * 2048);
+    const auto t = r.totals(grant); // all but the one that found no room
+    EXPECT_EQ(std::stoull(t.at("media.submitted")) + std::stoull(t.at("media.overflow")), (sent - 1) * 2048);
+    EXPECT_EQ(r.ungranted(), "0");
+}
+
+TEST(AudioRelay, ASupervisorThatCaughtUpInTimeCostsNothing) {
+    Relay r;
+    const auto grant = r.grant();
+    r.turn();
+    // The worker's own queue is full, and the next message finds the socket empty.
+    std::uint64_t sent = 0, room = 0;
+    for (Relay probe; !probe.worker.failure(); ++room) (void)probe.say();
+    for (; sent < room - 2; ++sent) ASSERT_TRUE(r.say());
+    while (!r.worker.failure() && sent < room - 1) ASSERT_TRUE((++sent, r.say()));
+    r.supervisor.poll(1000);
+    for (int i = 0; i < 3; ++i, ++sent) ASSERT_TRUE(r.say());
+    EXPECT_FALSE(r.worker.failure());
+    for (int i = 0; i < 20; ++i) r.turn();
+    EXPECT_EQ(r.totals(grant).at("media.submitted"), std::to_string(sent * 2048));
 }
 
 TEST(AudioRelay, WhatADeadWorkerHandedOverIsCountedBeforeItsSessionEnds) {
@@ -201,7 +218,7 @@ TEST(AudioRelay, TheSupervisorRefusesALinkOnce) {
         EXPECT_EQ(::send(end.get(), bytes.data(), bytes.size(), 0), static_cast<ssize_t>(bytes.size()));
     };
     using Header = aa::tools::AudioRelayHeader;
-    send({.kind = Header::begin, .value = 1, .link = 1});
+    send({.kind = Header::begin, .link = 1});
     for (int i = 0; i < 3; ++i) send({.kind = Header::deliver, .role = 2, .link = 1}, 3201 * 2);
     r.supervisor.poll();
     Header header;
@@ -211,6 +228,32 @@ TEST(AudioRelay, TheSupervisorRefusesALinkOnce) {
     EXPECT_GE(r.supervisor.descriptor(), 0);
 }
 
+TEST(AudioRelay, AtMostOneRefusalWaits) {
+    using Header = aa::tools::AudioRelayHeader;
+    Relay r;
+    const auto end = r.supervisor.open();
+    constexpr std::uint64_t kLinks = 3000;
+    const std::vector<std::byte> bad(sizeof(Header) + 3); // half a frame
+    for (std::uint64_t link = 1; link <= kLinks; ++link) {
+        const Header begin{.kind = Header::begin, .link = link}, sound{.kind = Header::deliver, .role = 1, .link = link};
+        auto bytes = bad;
+        std::memcpy(bytes.data(), &sound, sizeof sound);
+        ASSERT_EQ(::send(end.get(), &begin, sizeof begin, 0), 48);
+        ASSERT_EQ(::send(end.get(), bytes.data(), bytes.size(), 0), static_cast<ssize_t>(bytes.size()));
+        r.supervisor.poll();
+    }
+    Header header;
+    const auto read = [&] { return ::recv(end.get(), &header, sizeof header, MSG_DONTWAIT) == 48; };
+    std::uint64_t in_socket = 0;
+    while (read()) ++in_socket;
+    EXPECT_LT(in_socket, kLinks);
+    r.supervisor.poll();
+    ASSERT_TRUE(read());
+    EXPECT_EQ(header.kind, Header::refuse);
+    EXPECT_EQ(header.link, kLinks);
+    EXPECT_FALSE(read());
+}
+
 TEST(AudioRelay, AMessageOfTheWrongSizeClosesIt) {
     using Header = aa::tools::AudioRelayHeader;
     for (const auto& [kind, size] : {std::pair{Header::stop, 52UL}, {Header::end, 52UL}, {Header::focus_written, 47UL},
@@ -218,7 +261,7 @@ TEST(AudioRelay, AMessageOfTheWrongSizeClosesIt) {
         SCOPED_TRACE(size);
         Relay r;
         const auto end = r.supervisor.open();
-        const Header begin{.kind = Header::begin, .value = 1, .link = 1}, bad{.kind = kind, .role = 1, .link = 1};
+        const Header begin{.kind = Header::begin, .link = 1}, bad{.kind = kind, .role = 1, .link = 1};
         ASSERT_EQ(::send(end.get(), &begin, sizeof begin, 0), 48);
         r.supervisor.poll();
         ASSERT_NE(r.control.session(), 0U);
@@ -231,46 +274,22 @@ TEST(AudioRelay, AMessageOfTheWrongSizeClosesIt) {
     }
 }
 
-// Every credit that can be withheld comes due in one revoke, while the worker
-// doesn't read: nothing is lost. A worker that stays stuck loses its relay.
-TEST(AudioRelay, AStuckWorkerGetsEveryCreditDueAtOnceButNotForever) {
+// A worker that sends and never reads costs the supervisor nothing but its one
+// waiting answer.
+TEST(AudioRelay, AWorkerThatDoesntReadHoldsUpNobody) {
     Relay r;
     const auto grant = r.grant();
-    std::size_t sent = 0;
-    const auto add = [&](int count) {
-        for (int i = 0; i < count; ++i)
-            for (audio::Byte role = 1; role <= 3; ++role) {
-                ++r.tokens;
-                ASSERT_TRUE(r.worker.deliver(r.link, role, r.tokens, 1'000'000 + r.tokens * 100'000,
-                                             std::vector<audio::Byte>(role == 1 ? 19'200 : 6'400), Clock::now()));
-                r.supervisor.poll();
-                ++sent;
-            }
-    };
-    // The capacity of 10 s, then the deliveries that wait outside it.
-    add(49 + 64);
-    ASSERT_NE(r.control.session(), 0U);
-    ASSERT_TRUE(r.core.revoke_resource(kOwner, kCore, "audio", grant, 5000, "other_app", Clock::now()));
-    r.supervisor.poll();
-    ASSERT_GE(r.supervisor.descriptor(), 0);
     r.turn();
-    EXPECT_EQ(r.credits.size(), sent);
-
-    // The worker sends but never reads.
-    std::uint64_t taken = 0;
-    for (; taken < 5000 && r.supervisor.descriptor() >= 0; ++taken) {
+    for (int i = 0; i < 5000; ++i) {
+        ASSERT_TRUE(r.control.set_focus(kCore, grant, r.control.session(), i % 2 ? 1 : 5));
         ASSERT_TRUE(r.say(1, 2));
         r.supervisor.poll();
     }
-    EXPECT_LT(r.supervisor.descriptor(), 0);
-    EXPECT_GE(taken, AudioRelay::kMaxWaiting);
-    EXPECT_LT(taken, 2000U);
-    EXPECT_EQ(r.control.session(), 0U);
-    Map counts;
-    r.control.describe_resources(counts);
-    EXPECT_GE(std::stoull(counts.at("audio.ungranted.guidance")), taken);
-    r.worker.poll(Clock::now());
-    EXPECT_EQ(r.worker.failure(), aa::ErrorCode::transport_closed);
+    ASSERT_GE(r.supervisor.descriptor(), 0);
+    EXPECT_EQ(r.totals(grant).at("guidance.submitted"), "5000");
+    r.turn(); // the socket's old answers in one go, then the one that waited
+    EXPECT_LE(r.focus.size(), 2U);
+    EXPECT_EQ(r.focus.back(), (std::pair<std::uint32_t, bool>{1, true}));
 }
 
 TEST(AudioRelay, AWorkerWithoutItsSupervisorFails) {
@@ -315,6 +334,74 @@ TEST(AudioRelay, TheWorkerInheritsNoDescriptorOfAudiodsSocket) {
     std::filesystem::remove_all(folder);
 }
 
+// Every suite with the scripted phone relies on these two habits of the A26.
+TEST(ScriptedPhone, SendsPastItsWindowAndNeedsPlayAfterALoss) {
+    scripted::Voices voices{{1, 2, 3}, [](const std::string&) {}};
+    std::size_t sound{}, asked{};
+    const auto receive = [&](std::uint8_t channel, const std::vector<std::byte>& message) {
+        sound += channel == 1 && message.size() > 4096;
+        asked += channel == 0;
+    };
+    const auto within = [&](std::chrono::milliseconds time, bool pays) {
+        const auto had = sound;
+        for (const auto end = Clock::now() + time; Clock::now() < end; std::this_thread::sleep_for(1ms)) {
+            const auto before = sound;
+            voices.step(receive);
+            if (pays && sound > before) { EXPECT_TRUE(voices.credit(0, 2)); }
+        }
+        return sound - had;
+    };
+    voices.begin(receive);
+    EXPECT_EQ(within(350ms, false), 1U); // the credit never comes
+    EXPECT_EQ(within(300ms, false), 1U);
+    voices.focus(5, true);
+    EXPECT_EQ(within(60ms, false), 0U);
+    voices.focus(1, true);
+    EXPECT_GE(within(200ms, true), 3U);
+    voices.focus(3, true);
+    voices.focus(1, true);
+    EXPECT_EQ(within(100ms, false), 0U);
+    EXPECT_EQ(asked, 0U);
+    voices.focus(3, true);
+    voices.command("play", receive);
+    EXPECT_EQ(asked, 1U); // for the gain that it has lost
+    EXPECT_EQ(within(60ms, false), 0U);
+    voices.focus(1, false);
+    EXPECT_GE(within(100ms, false), 1U);
+}
+
+TEST(ScriptedPhone, RepeatsAGainAndGivesUp) {
+    scripted::Voices voices{{1, 2, 3}, [](const std::string&) {}};
+    int sound{}, asked{};
+    const auto receive = [&](std::uint8_t channel, const std::vector<std::byte>&) {
+        sound += channel == 1;
+        asked += channel == 0;
+    };
+    voices.begin(receive);
+    auto now = Clock::now();
+    const auto run = [&](std::chrono::milliseconds time) {
+        sound = asked = 0;
+        for (const auto end = now + time; now < end; now += 5ms) voices.step(receive, now);
+    };
+    voices.focus(5, true);
+    voices.command("focus gain", receive, now);
+    run(1200ms);
+    EXPECT_EQ(asked, 2);
+    voices.focus(5, false); // any answer will do
+    run(700ms);
+    EXPECT_EQ(asked, 0);
+    voices.command("focus gain", receive, now);
+    EXPECT_EQ(asked, 1);
+    run(6000ms);
+    EXPECT_EQ(asked, scripted::Voices::kRepeats);
+    voices.focus(1, true); // too late
+    run(100ms);
+    EXPECT_EQ(sound, 0);
+    voices.command("play", receive, now);
+    run(100ms);
+    EXPECT_GT(sound, 0);
+}
+
 TEST(AudioRelay, TheHandoffChannelBringsTheWorkersEnd) {
     int channel[2];
     ASSERT_EQ(::socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, channel), 0);
@@ -334,7 +421,7 @@ TEST(AudioRelay, TheHandoffChannelBringsTheWorkersEnd) {
     r.begin();
     ASSERT_TRUE(r.say());
     r.turn();
-    EXPECT_EQ(r.credits.size(), 1U);
+    EXPECT_EQ(r.ungranted(), "2048");
 }
 
 } // namespace

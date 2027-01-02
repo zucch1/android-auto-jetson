@@ -561,7 +561,7 @@ int run_managed(const Options& options, trust::ApprovedPhoneStore& store, helper
     };
     Supervisor supervisor{SupervisorPorts{
         [&](core::Milliseconds wait) -> core::Result<void> {
-            // A wired phone has one credit, so its next sound waits for this thread.
+            // Sound from the wired worker and audiod's reports don't wait for the next tick.
             const std::array<int, 2> wake{audio_relay.descriptor(), audio_control.descriptor()};
             if (auto step = bus.value().cycle(wait, wake); !step) return step.error();
             audio_relay.poll();

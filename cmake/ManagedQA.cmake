@@ -47,7 +47,7 @@ foreach(suite Admission Binaries ManagedRun)
 endforeach()
 # Managed USB sound through the bench supervisor and the scripted worker. `life` has
 # a private PipeWire beside it, to show that AA stays out of it.
-foreach(part life kill stall stuck timing)
+foreach(part life kill stall dead absent stuck timing)
     set(quiet_audio)
     if(part STREQUAL life)
         set(quiet_audio "${CMAKE_SOURCE_DIR}/tests/wired_e2e/private_audio.sh")

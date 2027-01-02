@@ -401,6 +401,8 @@ phone link is up), stops delivery and accounts for every queued frame. The AAP s
    recovery: that needs #247 and the owner. Accounting for a discard does not make it lossless. Cancelling what is
    queued is allowed only on an explicit revoke or at session end, and is accounted for. Within that, queue bounds
    and timeouts are infotainment's terms, and AA picks none. The protocol document keeps this rule.
+   **Exception (2027-01-02):** sound beyond the granted capacity is dropped and counted as `overflow`, because the phone
+   doesn't wait for a withheld credit and the session would end ([audio-handoff.md](audio-handoff.md) §5, after #60).
 7. **Focus is scoped.** Requests and replies are scoped to the live session and the `audio` grant, so a late gain
    cannot undo a revoke. The phone's request names only a focus type (`include/aa/protocol/Messages.hpp:110`) [V],
    so the stream is `unknown` unless a source for it is defined.
@@ -594,7 +596,7 @@ more credits or an earlier return.
 | NetworkManager or BlueZ owner change | Existing helper quarantine or invalidation [V]; resource `unproven` until baseline |
 | Revoke deadline passes | `unproven(deadline_missed)`; cleanup keeps going; no new grant of it |
 | Phone ignores native focus | Units dropped by the gate, acknowledged, counted |
-| Consumer stops reading audio | Backpressure to the phone's credits; infotainment may revoke on its timeout; no discard while the grant lives |
+| Consumer stops reading audio | AA queues up to the granted capacity, then drops and counts what follows. The phone session goes on; infotainment may revoke on its timeout |
 | Stale, duplicate or foreign call | G1, G5, G7, G8 errors; no state change |
 | Mode or version mismatch | Refused at startup, before side effects (§3.3) |
 

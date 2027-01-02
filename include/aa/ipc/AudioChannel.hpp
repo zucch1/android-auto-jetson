@@ -99,33 +99,31 @@ struct Stream {
 };
 struct Budget {
     Counts totals;
-    U32 records{}, owed{}, active{};
-    bool withheld{};
-    U64 withheld_ns{};
+    U32 records{}, active{};
+    U64 overflow{}; // frames refused, not part of totals
+    bool full{};
 };
-// One grant. submit before returning a credit. sent only after successful send.
-// An admission may wait in AA even when can_start is false.
+// One grant. sent only after successful send.
+// A stream may wait in AA even when can_start is false.
 class Ledger {
   public:
-    Ledger(U32 capacity_ms, U32 window);
-    bool submit(Byte role, U64 id, U32 frames, U64 now);
+    explicit Ledger(U32 capacity_ms);
+    // False: no room, and the frames count as overflow. From then on the role
+    // takes nothing until half of its budget is free, so sound can't chop at the limit.
+    // Also while retiring: such a stream waits for next_session().
+    bool submit(Byte role, U64 id, U32 frames);
     bool can_start(Byte role) const;
     bool sent(const Block &, U32 payload);
-    bool credit(Byte role, U64 now); // caller returns the oldest owed credit
     bool pressure(Byte role) const;
     const Budget &budget(Byte role) const;
     const Stream *find(U64 id) const;
     const auto &recent() const { return recent_; }
     const auto &open() const { return entries_; }   // unsettled streams by id
-    U64 withheld_ns(Byte role, U64 now) const;      // the wait that still runs included
-    // A grant comes before the transport is known and outlives it. Only while
-    // nothing is unsettled or owed.
-    bool set_window(U32 window);
     bool report(const Position &); // counts only, use Reports for wire input
     bool knows(Byte role, U64 epoch) const;
-    void retire();         // closes admission and allows cancellation
-    bool next_session();   // after settlement, keep stream ids and grant totals
-    void shutdown_write(); // after shutdown(SHUT_WR), final reports may omit END
+    void retire();         // cancels streams that never started, and lets audiod cancel the others
+    bool next_session();   // once the started streams settled. Keeps ids, totals and waiting streams
+    void shutdown_write(); // after shutdown(SHUT_WR). Cancels what was not sent, and final reports may omit END
     void close(U64 intent_stream = 0, U64 intent_end = 0); // after last report, or worker death
   private:
     struct Entry : Stream {
@@ -134,11 +132,10 @@ class Ledger {
     };
     struct Role : Budget {
         U64 latest{}, epoch{};
-        std::optional<U64> since;
     };
-    bool room(Byte role) const;
     void fold(U64 id);
-    U64 capacity_, window_;
+    void cancel_unsent(Entry &, U64 sent); // all that was submitted after `sent`
+    U64 capacity_;
     bool retiring_{}, shutdown_{};
     U64 highest_{};
     Input input_;

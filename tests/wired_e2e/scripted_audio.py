@@ -197,7 +197,7 @@ class Controller:
                                          signal_name=member, dbus_interface=RECEIVER)
         self.registration = self.api.RegisterConsumer(name)
         caps = self.api.GetExtendedCapabilities()
-        assert caps['audio.handoff.draft'] == '1' and caps['audio.handoff.video'] == 'idle'
+        assert caps['audio.handoff.draft'] == '2' and caps['audio.handoff.video'] == 'idle'
         self.incarnation = u64(int(caps['resources.incarnation']))
         self.resume()
 
@@ -311,18 +311,31 @@ def whole_life():
             controller.api.ReplyAudioFocus(controller.incarnation, controller.registration, u64(session), first,
                                            request[4], u32(1))
             assert device.event('audio_focus') == {'event': 'audio_focus', 'state': 1, 'unsolicited': False}
+        # A controller that needs a second: the phone asks three times, and that is one request.
+        device.tell('focus gain')
+        request = controller.signal('AudioFocusRequested', lambda s: s[5] == 1)
+        time.sleep(1.2)
+        controller.api.ReplyAudioFocus(controller.incarnation, controller.registration, u64(session), first,
+                                       request[4], u32(1))
+        assert device.event('audio_focus') == {'event': 'audio_focus', 'state': 1, 'unsolicited': False}
+        assert controller.totals(first)['focus.requests'] == '4'
         device.tell('focus release')
         controller.signal('AudioFocusRequested', lambda s: s[5] == 4)
         assert device.event('audio_focus')['state'] == 3
         wait(lambda: audiod.ends(1) == [1], 'pause')
         controller.api.SetAudioFocus(controller.incarnation, first, u64(session), u32(1))
         assert device.event('audio_focus') == {'event': 'audio_focus', 'state': 1, 'unsolicited': True}
+        music = lambda: any(s['role'] == 1 and not s['end'] for s in audiod.streams.values())  # noqa: E731
+        time.sleep(.3)
+        assert not music(), 'a gain is not enough after a loss'
+        device.tell('play')
 
         # The phone's clock jumps: back starts a new epoch, forward is a suspected gap.
-        wait(lambda: any(s['role'] == 1 and not s['end'] for s in audiod.streams.values()), 'music again')
+        wait(music, 'music again')
         device.tell('jump -500')
         wait(lambda: 4 in audiod.ends(1), 'END 4')
-        wait(lambda: max(s['epoch'] for s in audiod.streams.values()) == 2, 'epoch 2')
+        wait(lambda: max(s['epoch'] for s in audiod.streams.values() if s['role'] == 1) == 2, 'epoch 2')
+        time.sleep(.3)  # a prompt that is open has to speak on the new clock too, or the jumps add up for it
         device.tell('jump 300')
         wait(lambda: 5 in audiod.ends(1), 'END 5')
         assert int(controller.totals(first)['media.suspected']) >= 1
@@ -338,7 +351,7 @@ def whole_life():
 
         # A revoke keeps the session. Sound without a grant is acknowledged and counted.
         controller.api.RevokeResource(controller.incarnation, 'audio', first, u32(5000), 'other_app')
-        assert device.event('audio_focus') == {'event': 'audio_focus', 'state': 3, 'unsolicited': True}
+        assert device.event('audio_focus') == {'event': 'audio_focus', 'state': 5, 'unsolicited': True}
         audiod.finish()
         assert controller.state() == 'revoking'
         controller.confirm(first, session)
@@ -348,14 +361,14 @@ def whole_life():
         device.tell('prompt system')
         wait(lambda: int(controller.api.GetResources()['audio.ungranted.system']) > 0, 'ungranted sound')
 
-        # Granted again: music plays once it is given the focus.
+        # Granted again: music plays by itself once it is given the focus.
         second = controller.grant()
         audiod = controller.open(second, session)
         controller.api.SetAudioFocus(controller.incarnation, second, u64(session), u32(1))
         device.event('audio_focus')
         wait(lambda: len(audiod.samples[1]) > 48000, 'sound of the second grant')
 
-        # audiod dies. Nothing is thrown away until the revoke.
+        # audiod dies, and the grant is revoked.
         audiod.kill()
         controller.signal('AudioStateChanged', lambda s: s[4:] == ('eof', 'eof'))
         controller.api.RevokeResource(controller.incarnation, 'audio', second, u32(5000), 'other_app')
@@ -457,7 +470,7 @@ def every_frame():
             audiod.finish()
             controller.confirm(grant, session)
             for role, frames in settled(controller.totals(grant)).items():
-                submitted[role] += frames
+                submitted[role] += frames + int(controller.totals(grant)[f'{role}.overflow'])
         # Hold every voice still while both sides are read.
         device.tell('stall 2000')
         sent, resources = device.counts(), controller.api.GetResources()

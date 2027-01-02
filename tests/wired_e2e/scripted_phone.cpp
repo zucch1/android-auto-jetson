@@ -371,8 +371,7 @@ int main(int argc, char **argv) try {
         config.resource_mode = {ipc::ResourceMode::managed, argv[4]};
     // Both are called only while a phone session is up.
     scripted::Audio *sound{};
-    ipc::AudioControl audio{{[&](ipc::audio::Byte, std::uint64_t token) { sound->credit(token); },
-                             [&](std::uint32_t state, bool unsolicited) {
+    ipc::AudioControl audio{{[&](std::uint32_t state, bool unsolicited) {
                                  return sound->focus(state, unsolicited);
                              }}};
     std::optional<Projection> projection;

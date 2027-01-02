@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Linked into a copy of the managed bench worker in place of USB and TLS: a
-// phone that plays the three tones of docs/scripted-phone.md. It takes the same
-// commands, one per line, on the Unix socket $AA_SCRIPTED_PHONE, and adds to
-// `counts` how long the worker took to answer its pings.
+// phone that plays the three tones of docs/scripted-phone.md and sends small
+// pictures, one credit at a time. It takes the same commands, one per line, on the
+// Unix socket $AA_SCRIPTED_PHONE. `pings` adds how long the worker took to answer
+// its pings, and the pictures it acknowledged.
 #include "ScriptedAudio.hpp"
 #include "harness.hpp"
 
@@ -108,14 +109,22 @@ public:
         raw(wiredtest::control_frame(p::encode(p::VersionResponse{1, 6, 0}).value()));
         raw(wiredtest::control_frame(p::encode(p::EncapsulatedSsl{{std::byte{1}}}).value()));
         raw(wiredtest::discovery_request_frame());
-        for (const int service : {100, 101, 102, 105}) raw(wiredtest::open_request_frame(service));
+        for (const int service : {99, 100, 101, 102, 105}) raw(wiredtest::open_request_frame(service));
         const auto receive = [this](std::uint8_t channel, Bytes payload) { send(channel, std::move(payload)); };
         // Its GNSS fixes, as Maps asks: location, as often as they come.
         send(105, {std::byte{0x80}, std::byte{1}, std::byte{8}, std::byte{1}, std::byte{16}, std::byte{0}});
+        send(99, p::encode(p::AvSinkSetup{p::AvSinkCodec::h264}).value());
+        send(99, p::encode(p::AvSinkStart{1, 0}).value());
         voices_.begin(receive);
         say(R"({"event":"ready"})");
-        for (Clock::time_point ping{}; hear();) {
+        for (Clock::time_point ping{}, picture{}; hear();) {
             voices_.step(receive);
+            if (shown_ == pictures_ && Clock::now() - picture >= 33ms) {
+                picture = Clock::now();
+                ++pictures_;
+                Bytes message(11); // id 0, a stamp of 0, one byte
+                send(99, std::move(message));
+            }
             for (const auto& line : commands()) {
                 if (line == "unplug") { // the cable, without a goodbye
                     const std::lock_guard lock(wire_->mutex);
@@ -123,7 +132,8 @@ public:
                     wire_->changed.notify_all();
                 } else if (line == "pings") {
                     say(R"({"event":"pings","answered":)" + std::to_string(answered_) + R"(,"worst_ms":)" +
-                        std::to_string(std::exchange(worst_, {}).count()) + "}");
+                        std::to_string(std::exchange(worst_, {}).count()) + R"(,"pictures":)" +
+                        std::to_string(shown_) + "}");
                 } else if (line == "oversize") {
                     send(100, Bytes(10 + 4801 * 4));
                 } else {
@@ -165,6 +175,7 @@ private:
         return true;
     }
     void take(std::uint8_t channel, const Bytes& message) {
+        if (channel == 99 && message[0] == std::byte{0x80} && message[1] == std::byte{0x04}) ++shown_;
         if (channel >= 100 && channel <= 102 && message[0] == std::byte{0x80} && message[1] == std::byte{0x04}) {
             for (std::int32_t stream = 1; stream < 10'000; ++stream) {
                 if (message != p::encode_av_sink_ack(stream).value()) continue;
@@ -195,7 +206,7 @@ private:
     int socket_{-1};
     std::string buffer_;
     wiredtest::FakeHandshakeCipher cipher_{1};
-    std::uint64_t answered_{};
+    std::uint64_t answered_{}, pictures_{}, shown_{};
     Clock::time_point heard_{}; // when the newest answered ping was sent
     std::chrono::milliseconds worst_{};
     scripted::Voices voices_{{100, 101, 102}, [this](const std::string& json) { say(json); }};
