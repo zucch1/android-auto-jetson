@@ -31,6 +31,8 @@
 #include <aa/trust/PairingPolicy.hpp>
 #include <aa/trust/Store.hpp>
 
+#include "../dbus/Audiod.hpp"
+
 #include <gtest/gtest.h>
 
 #include <arpa/inet.h>
@@ -49,6 +51,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <poll.h>
 #include <sstream>
 #include <string>
@@ -524,6 +527,7 @@ struct RuntimeFixture final {
     std::optional<ipc::DayNightSettings> day_night;
     // The supervisor's runtime settings (#221) when a test sets them before start().
     std::optional<ipc::RuntimeSettings> runtime_settings;
+    std::optional<aa::tools::ManagedAudio> handoff;
     std::unique_ptr<wr::Media> media;
     std::unique_ptr<app::WirelessReceiver> receiver;
     std::optional<wr::ManagedWifi> managed_wifi;
@@ -561,6 +565,7 @@ struct RuntimeFixture final {
     bool admit_observed{false};
     bool managed_selection{false};
     bool use_managed_video{false};
+    bool use_managed_audio{false}; // instead of the AudioRenderWorker
     bool diagnostic_timing{false};
     int pending_baselines{0};
     bool phone_absent{false};
@@ -622,21 +627,28 @@ struct RuntimeFixture final {
                              audio_catch_up_watermark.count > 0 ? aa::core::Nanoseconds{0}
                                                                 : audio::kWirelessPlayoutDepth);
         if (drift_rules) { audio_policy.playout.lossless = false; }
-        audio_worker = std::make_unique<audio::AudioRenderWorker>(
-            std::move(audio_policy),
-            wr::audio_telemetry(diagnostic_timing),
-            custom_open ? custom_open : make_gated_router(gate),
-            audio::AudioRenderWorker::monotonic_now,
-            audio::AudioRenderWorker::kDefaultAckReleaseDrainTimeout,
-            audio::AudioCreditPolicy{credit_window}, open_limit);
-        ASSERT_TRUE(audio_worker->ready());
-        ASSERT_EQ(audio_worker->credit_window(), credit_window);
+        if (!use_managed_audio) {
+            audio_worker = std::make_unique<audio::AudioRenderWorker>(
+                std::move(audio_policy),
+                wr::audio_telemetry(diagnostic_timing),
+                custom_open ? custom_open : make_gated_router(gate),
+                audio::AudioRenderWorker::monotonic_now,
+                audio::AudioRenderWorker::kDefaultAckReleaseDrainTimeout,
+                audio::AudioCreditPolicy{credit_window}, open_limit);
+            ASSERT_TRUE(audio_worker->ready());
+            ASSERT_EQ(audio_worker->credit_window(), credit_window);
+        }
 
         diag_out = std::make_unique<wr::DiagnosticOutput>(true);
         diagnostics = std::make_unique<aa::diagnostics::Diagnostics>(*diag_out);
         phones = std::make_unique<aa::trust::PairingPolicy>(store, trust_clock);
-        media = std::make_unique<wr::Media>(*audio_worker, aa::tools::kWirelessVideoCreditWindow,
-                                            diagnostic_timing);
+        if (use_managed_audio) {
+            handoff.emplace(audio::kWirelessCreditWindow, [](const std::string& line) { wr::log_line(line); });
+            media = std::make_unique<wr::Media>(*handoff, aa::tools::kWirelessVideoCreditWindow, diagnostic_timing);
+        } else {
+            media = std::make_unique<wr::Media>(*audio_worker, aa::tools::kWirelessVideoCreditWindow,
+                                                diagnostic_timing);
+        }
         media->send = [this](proto::ChannelRole role, std::vector<std::byte> payload) {
             auto* session = receiver->session();
             return session ? session->send_channel_payload(role, std::move(payload))
@@ -665,7 +677,8 @@ struct RuntimeFixture final {
                                    (video_settings || managed_selection || runtime_settings) ? &video_policy : nullptr,
                                    {}, nullptr, false,
                                    day_night ? &*day_night : nullptr,
-                                   managed_wifi ? &*managed_wifi : nullptr});
+                                   managed_wifi ? &*managed_wifi : nullptr,
+                                   handoff ? &handoff->control() : nullptr});
         ASSERT_TRUE(bus_res);
         bus = std::move(bus_res).value();
         if (screen_token_source) {
@@ -697,7 +710,8 @@ struct RuntimeFixture final {
                 (void)bus->cycle(aa::core::Milliseconds{5});
             }
         });
-        auto c_res = ipc::ControlBusClient::connect();
+        auto c_res = handoff ? ipc::ControlBusClient::connect(ipc::ControlBusClient::Signals::subscribe, true)
+                             : ipc::ControlBusClient::connect();
         ASSERT_TRUE(c_res);
         consumer_client = std::move(c_res).value();
         ASSERT_TRUE(consumer_client->register_consumer(ipc::BusName{"org.custom.TestConsumer"}));
@@ -1060,6 +1074,439 @@ TEST(WirelessAudioRuntime, ManagedNamedStartRetriesPendingBaselineAndKeepsGrant)
     }
     EXPECT_EQ(f.backend->reconnect_calls(), 1U);
     ASSERT_EQ(f.runtime_exit.load(), 0);
+}
+
+// --- Managed sound (docs/audio-handoff.md §11 PR 3) --------------------------
+// The real Runtime, a phone over TCP and TLS, and infotainment's `audiod`.
+struct ManagedSound {
+    static constexpr std::uint64_t kCore = 42;
+    static constexpr std::uint32_t kFrames = 2048;
+    static constexpr std::size_t kWindow = audio::kWirelessCreditWindow;
+    RuntimeFixture f;
+    std::unique_ptr<PhonePeer> phone;
+    std::int32_t stream{-7};
+    std::size_t outstanding{}, credited{}, old_credits{}, deliveries{};
+    std::vector<ipc::audio::Byte> said;
+    std::vector<std::pair<std::uint32_t, bool>> focus;
+    std::uint64_t grant{}, session{};
+    std::int64_t last_ping{1000};
+    std::array<std::size_t, 256> acks{}; // for the other channels
+    std::function<void(app::WiredSession&, bool)> before_service{}; // on the receiver's thread
+
+    void start() {
+        f.managed_selection = f.use_managed_audio = true;
+        f.video_policy.active_transport = ipc::ProjectionTransport::wireless;
+        f.keep_running = [this](auto, const auto&) { return f.bus->service().selected_session().has_value(); };
+        ASSERT_NO_FATAL_FAILURE(f.start(Clock::now() + 40s, before_service));
+        ASSERT_TRUE(f.backend->wait_authorized(1));
+        auto connected = PhonePeer::connect(f.port);
+        ASSERT_TRUE(connected);
+        phone = std::move(connected).value();
+        ASSERT_NO_FATAL_FAILURE(phone->handshake_and_open_av(stream));
+        ASSERT_NO_FATAL_FAILURE(f.await_active(*phone));
+        session = std::stoull(resources().at("audio.session"));
+        ASSERT_GT(session, 0U);
+    }
+    ~ManagedSound() { EXPECT_EQ(f.gate->sinks_opened, 0U) << "AA opened a sound output"; }
+
+    std::map<std::string, std::string> resources() {
+        auto state = f.consumer_client->get_resources();
+        EXPECT_TRUE(state);
+        return state ? state.value() : std::map<std::string, std::string>{};
+    }
+    std::map<std::string, std::string> totals(std::uint64_t number) {
+        auto state = f.consumer_client->get_grant(kCore, "audio", number);
+        EXPECT_TRUE(state);
+        return state ? state.value() : std::map<std::string, std::string>{};
+    }
+    void take_grant(std::uint64_t replaces = 0) {
+        const auto number = f.consumer_client->grant_resource(
+            kCore, "audio", 0, replaces, {{"capacity_ms", "2000"}, {"idle_hold_ms", "120"}});
+        ASSERT_TRUE(number);
+        grant = number.value();
+    }
+    ipc::test::Audiod attach() {
+        auto endpoint = f.consumer_client->open_audio(kCore, grant, session, 3, 4096);
+        EXPECT_TRUE(endpoint);
+        ipc::test::Audiod audiod{endpoint ? endpoint.value() : ipc::AudioEndpoint{}, kCore, grant, session};
+        EXPECT_TRUE(audiod.attach());
+        EXPECT_TRUE(until([&] { return resources().at("audio.state") == "active"; }));
+        return audiod;
+    }
+    // Takes all that the receiver has sent, up to its answer to a ping. (A
+    // receive that times out closes the phone's link.)
+    void hear() {
+        const auto id = ++last_ping;
+        ASSERT_TRUE(tell(0, proto::encode(proto::PingRequest{id, false, {}}).value()));
+        for (bool answered = false; !answered;) {
+            const auto got = phone->recv_msg(5s);
+            ASSERT_TRUE(got) << "the receiver went quiet";
+            const auto& message = got.value();
+            if (message.channel == 100) {
+                if (message.payload == proto::encode_av_sink_ack(stream).value()) {
+                    ASSERT_GT(outstanding, 0U) << "a credit came back twice";
+                    --outstanding;
+                    ++credited;
+                } else {
+                    ++old_credits;
+                }
+            } else if (message.channel == 0 && message.payload.size() > 2 && message.payload[1] == std::byte{19}) {
+                focus.emplace_back(static_cast<std::uint32_t>(message.payload[3]),
+                                   message.payload.size() > 5 && message.payload[5] == std::byte{1});
+            } else if (message.channel != 0) {
+                acks[message.channel] += message.payload.size() > 1 && message.payload[0] == std::byte{0x80} &&
+                                         message.payload[1] == std::byte{4};
+            } else {
+                const auto pong = proto::decode_ping_response(message.payload);
+                answered = pong && pong.value().timestamp == id;
+            }
+        }
+    }
+    aa::core::Result<void> tell(std::uint8_t channel, std::vector<std::byte> payload) {
+        phone->tcp->set_io_deadline(Clock::now() + 5s);
+        return phone->send_msg(channel, std::move(payload));
+    }
+    bool speak(std::uint32_t frames = kFrames) {
+        if (outstanding >= kWindow) return false;
+        std::vector<std::byte> pcm(std::size_t{frames} * 4);
+        for (std::size_t i = 0; i < pcm.size(); ++i) pcm[i] = static_cast<std::byte>(deliveries * 31 + i * 7);
+        const auto us = 1'000'000 + said.size() / 4 * 1'000'000 / 48'000;
+        for (const auto byte : pcm) said.push_back(static_cast<ipc::audio::Byte>(byte));
+        EXPECT_TRUE(tell(100, av_data_msg(us, pcm)));
+        ++outstanding;
+        ++deliveries;
+        return true;
+    }
+    // As many as the phone gets credits for, up to `count`.
+    void speak_all(std::size_t count, std::chrono::milliseconds limit = 3s) {
+        const auto until_time = Clock::now() + limit;
+        while (count && Clock::now() < until_time) {
+            if (speak()) --count;
+            else ASSERT_NO_FATAL_FAILURE(hear());
+        }
+        EXPECT_EQ(count, 0U);
+    }
+    bool until(const std::function<bool()>& done, std::chrono::milliseconds limit = 3s) {
+        for (const auto end = Clock::now() + limit; Clock::now() < end; std::this_thread::sleep_for(2ms))
+            if (done()) return true;
+        return done();
+    }
+    // The phone link and the control bus both answer, and soon.
+    void expect_responsive() {
+        const auto asked = Clock::now();
+        (void)resources();
+        EXPECT_LT(Clock::now() - asked, 250ms) << "the control bus was held up";
+        const auto pinged = Clock::now();
+        ASSERT_NO_FATAL_FAILURE(hear());
+        EXPECT_LT(Clock::now() - pinged, 250ms) << "the phone session was held up";
+    }
+    bool revoke(std::uint32_t deadline = 5000) {
+        return f.consumer_client->revoke_resource(kCore, "audio", grant, deadline, "other_app").has_value();
+    }
+    aa::core::Result<void> confirm(std::string_view proof = "cancelled") {
+        return f.consumer_client->confirm_audio_retired(kCore, grant, session, proof);
+    }
+    static std::uint64_t number(const std::map<std::string, std::string>& map, const std::string& key) {
+        return std::stoull(map.at(key));
+    }
+    // §6.1 for media: nothing is held and every frame has one result.
+    void expect_balanced(const std::map<std::string, std::string>& t, std::uint64_t submitted) {
+        EXPECT_EQ(number(t, "media.submitted"), submitted);
+        EXPECT_EQ(number(t, "media.held"), 0U);
+        EXPECT_EQ(number(t, "media.presented") + number(t, "media.output_lost") + number(t, "media.unreported") +
+                      number(t, "media.aa_cancel") + number(t, "media.output_cancel"), submitted);
+    }
+};
+
+TEST(WirelessManagedAudio, SoundReachesAudiodAndEveryCreditReturnsOnce) {
+    ManagedSound s;
+    ASSERT_NO_FATAL_FAILURE(s.start());
+    ASSERT_NO_FATAL_FAILURE(s.take_grant());
+    auto audiod = s.attach();
+    for (int i = 0; i < 100; ++i) {
+        ASSERT_NO_FATAL_FAILURE(s.speak_all(1));
+        audiod.read();
+        audiod.present_all();
+    }
+    ASSERT_TRUE(s.until([&] { s.hear(); audiod.read(); return !s.outstanding && audiod.heard[1].size() == s.said.size(); }));
+    EXPECT_EQ(audiod.heard[1], s.said);
+    EXPECT_EQ(s.credited, 100U);
+    EXPECT_EQ(audiod.streams.size(), 1U);
+
+    // Guidance and system sound, 16 kHz mono, in their own roles.
+    for (const std::uint8_t role : {std::uint8_t{2}, std::uint8_t{3}}) {
+        const auto channel = static_cast<std::uint8_t>(99 + role);
+        ASSERT_TRUE(s.tell(0, proto::encode(proto::ChannelOpenRequest{0, proto::ServiceKey{channel}}).value()));
+        ASSERT_TRUE(s.tell(channel, proto::encode(proto::AvSinkSetup{}).value()));
+        ASSERT_TRUE(s.tell(channel, proto::encode(proto::AvSinkStart{role, 0}).value()));
+        const std::vector<std::byte> voice(1024 * 2, std::byte{role});
+        for (std::size_t i = 1; i <= 3; ++i) {
+            ASSERT_TRUE(s.tell(channel, av_data_msg(9'000'000 + i * 64'000, voice)));
+            ASSERT_TRUE(s.until([&] { s.hear(); audiod.read(); return s.acks[channel] == i &&
+                                          audiod.heard[role].size() == i * voice.size(); }));
+        }
+        EXPECT_EQ(audiod.heard[role], std::vector<ipc::audio::Byte>(3 * voice.size(), role));
+    }
+    audiod.present_all();
+    s.expect_responsive();
+
+    // The link goes: END `session_ended`, then AA closes its side.
+    s.phone->close();
+    ASSERT_TRUE(s.until([&] { audiod.read(); return audiod.eof; }));
+    EXPECT_EQ(audiod.streams.begin()->second.end, 3U);
+    audiod.settle_all();
+    audiod.close();
+    ASSERT_EQ(s.f.join_runtime(), 0);
+    EXPECT_FALSE(s.f.handoff->active());
+    // As run_managed's loop does between phone sessions.
+    std::jthread supervisor{[&](const std::stop_token& stop) {
+        while (!stop.stop_requested()) {
+            s.f.handoff->poll();
+            (void)s.f.bus->cycle(aa::core::Milliseconds{5});
+        }
+    }};
+    ASSERT_TRUE(s.confirm("drained"));
+    ASSERT_TRUE(s.until([&] { return s.resources().at("audio.state") == "granted"; }));
+    const auto t = s.totals(s.grant);
+    s.expect_balanced(t, 100 * ManagedSound::kFrames);
+    EXPECT_EQ(s.number(t, "media.presented"), 100 * ManagedSound::kFrames);
+    EXPECT_EQ(t.at("media.phone_loss"), "none");
+    for (const std::string role : {"guidance", "system"}) {
+        EXPECT_EQ(s.number(t, role + ".submitted"), 3 * 1024U);
+        EXPECT_EQ(s.number(t, role + ".presented"), 3 * 1024U);
+    }
+}
+
+TEST(WirelessManagedAudio, SoundWithoutAGrantIsAcknowledgedAndCounted) {
+    ManagedSound s;
+    ASSERT_NO_FATAL_FAILURE(s.start());
+    ASSERT_NO_FATAL_FAILURE(s.speak_all(40));
+    ASSERT_TRUE(s.until([&] { s.hear(); return !s.outstanding; }));
+    EXPECT_EQ(s.credited, 40U);
+    EXPECT_EQ(s.number(s.resources(), "audio.ungranted.media"), 40 * ManagedSound::kFrames);
+    s.expect_responsive();
+}
+
+TEST(WirelessManagedAudio, FocusIsTheControllersAndARevokeTellsThePhoneFirst) {
+    ManagedSound s;
+    ASSERT_NO_FATAL_FAILURE(s.start());
+    const auto ask = [&](std::uint8_t type) {
+        ASSERT_TRUE(s.tell(0, {std::byte{0}, std::byte{18}, std::byte{8}, std::byte{type}}));
+    };
+    const auto told = [&](std::uint32_t state, bool unsolicited) {
+        EXPECT_TRUE(s.until([&] { s.hear(); return !s.focus.empty(); }));
+        const auto got = std::exchange(s.focus, {});
+        ASSERT_EQ(got.size(), 1U);
+        EXPECT_EQ(got[0].first, state);
+        EXPECT_EQ(got[0].second, unsolicited);
+    };
+    // Without a grant AA answers, and never with a gain.
+    ask(1);
+    told(3, false);
+    ASSERT_NO_FATAL_FAILURE(s.take_grant());
+    ask(1);
+    ipc::ControlBusClient::ContractSignal request;
+    ASSERT_TRUE(s.until([&] {
+        auto next = s.f.consumer_client->wait_signal(aa::core::Milliseconds{20});
+        if (!next || next.value().member != "AudioFocusRequested" || !next.value().grant_number) return false;
+        request = next.value();
+        return true;
+    }));
+    s.hear();
+    EXPECT_TRUE(s.focus.empty()) << "AA answered for the controller";
+    ASSERT_TRUE(s.f.consumer_client->reply_audio_focus(
+        ManagedSound::kCore, request.registration.value, s.session, s.grant, request.focus_request, 1));
+    told(1, false);
+    ASSERT_TRUE(s.f.consumer_client->set_audio_focus(ManagedSound::kCore, s.grant, s.session, 5));
+    told(5, true);
+    auto audiod = s.attach();
+    ASSERT_TRUE(s.revoke());
+    told(3, true);
+    EXPECT_FALSE(s.f.consumer_client->set_audio_focus(ManagedSound::kCore, s.grant, s.session, 1));
+    EXPECT_EQ(s.resources().at("audio.state"), "revoking");
+    audiod.close();
+    ASSERT_TRUE(s.confirm());
+    EXPECT_TRUE(s.until([&] { return s.totals(s.grant).at("state") == "released"; }));
+    s.expect_responsive();
+}
+
+TEST(WirelessManagedAudio, AStalledAudiodHoldsUpNobodyAndLosesNothing) {
+    ManagedSound s;
+    std::size_t pictures{};
+    ASSERT_NO_FATAL_FAILURE(s.start());
+    ASSERT_NO_FATAL_FAILURE(s.take_grant());
+    auto audiod = s.attach();
+    for (const auto stall : {300ms, 1200ms, 6000ms}) {
+        SCOPED_TRACE(stall.count());
+        const auto began = Clock::now();
+        const auto before = s.deliveries;
+        const auto shown = s.acks[99];
+        while (Clock::now() - began < stall) {
+            if (s.acks[99] == pictures) {
+                ASSERT_TRUE(s.tell(99, av_data_msg(1'000'000 + ++pictures * 33'333, {std::byte{0}})));
+            }
+            // In real time: 2048 frames every 42.7 ms.
+            if (Clock::now() - began > (s.deliveries - before) * 42'667us) (void)s.speak();
+            ASSERT_NO_FATAL_FAILURE(s.expect_responsive());
+        }
+        // 2 s fit. What the phone still holds it sends later: no loss in AA.
+        const auto t = s.totals(s.grant);
+        EXPECT_EQ(t.at("media.phone_loss"), stall > 2s ? "possible" : "none");
+        EXPECT_EQ(s.outstanding, stall > 2s ? ManagedSound::kWindow : s.outstanding);
+        EXPECT_GT(s.acks[99] - shown, static_cast<std::size_t>(stall / 50ms)) << "video was held up";
+        ASSERT_TRUE(s.until([&] {
+            audiod.read();
+            audiod.present_all();
+            s.hear();
+            return !s.outstanding && audiod.heard[1].size() == s.said.size();
+        }));
+    }
+    EXPECT_EQ(audiod.heard[1], s.said);
+    EXPECT_EQ(s.credited, s.deliveries);
+    EXPECT_TRUE(s.until([&] { return s.number(s.totals(s.grant), "media.held") == 0; }));
+}
+
+TEST(WirelessManagedAudio, ADeadAudiodLeavesThePhoneSessionAloneUntilTheNextGrant) {
+    ManagedSound s;
+    ASSERT_NO_FATAL_FAILURE(s.start());
+    ASSERT_NO_FATAL_FAILURE(s.take_grant());
+    {
+        auto audiod = s.attach();
+        ASSERT_NO_FATAL_FAILURE(s.speak_all(10));
+        ASSERT_TRUE(s.until([&] { audiod.read(); return audiod.heard[1].size() == s.said.size(); }));
+    }
+    ASSERT_TRUE(s.until([&] { return s.resources().at("audio.stream_state") == "eof"; }));
+    while (s.credited < 46) { // 2000 ms of 2048 frames, the rest waits unpaid
+        const auto had = s.credited;
+        (void)s.speak();
+        ASSERT_NO_FATAL_FAILURE(s.hear());
+        if (s.credited == had && s.outstanding == ManagedSound::kWindow) break;
+    }
+    s.expect_responsive();
+    const auto first = s.grant;
+    ASSERT_NO_FATAL_FAILURE(s.take_grant(first));
+    const auto second = std::exchange(s.grant, first);
+    ASSERT_TRUE(s.confirm());
+    s.grant = second;
+    EXPECT_TRUE(s.until([&] { s.hear(); return !s.outstanding; })) << "a credit was lost";
+    EXPECT_EQ(s.credited, s.deliveries);
+    const auto t = s.totals(first);
+    const auto ungranted = s.number(s.resources(), "audio.ungranted.media");
+    s.expect_balanced(t, s.deliveries * ManagedSound::kFrames - ungranted);
+    EXPECT_EQ(s.number(t, "media.unreported"), 10 * ManagedSound::kFrames);
+
+    auto audiod = s.attach();
+    const auto from = s.said.size();
+    ASSERT_NO_FATAL_FAILURE(s.speak_all(10));
+    ASSERT_TRUE(s.until([&] { audiod.read(); return audiod.heard[1].size() == s.said.size() - from; }));
+    EXPECT_TRUE(std::equal(audiod.heard[1].begin(), audiod.heard[1].end(), s.said.begin() + static_cast<std::ptrdiff_t>(from)));
+}
+
+TEST(WirelessManagedAudio, ARestartedChannelIsNotPaidForTheOneBefore) {
+    ManagedSound s;
+    ASSERT_NO_FATAL_FAILURE(s.start());
+    ASSERT_NO_FATAL_FAILURE(s.take_grant());
+    // No endpoint. The sound waits until the capacity is full.
+    for (int quiet = 0; quiet < 2;) {
+        const auto had = s.credited;
+        while (s.speak()) {}
+        ASSERT_NO_FATAL_FAILURE(s.hear());
+        quiet = s.credited == had ? quiet + 1 : 0;
+    }
+    ASSERT_EQ(s.outstanding, ManagedSound::kWindow);
+    ASSERT_TRUE(s.tell(100, proto::encode(proto::AvSinkStop{}).value()));
+    ASSERT_TRUE(s.tell(100, proto::encode(proto::AvSinkStart{++s.stream, 0}).value()));
+    s.outstanding = s.credited = s.old_credits = 0;
+    ASSERT_TRUE(s.speak());
+    s.hear();
+    EXPECT_EQ(s.credited, 0U);
+    ASSERT_TRUE(s.revoke());
+    EXPECT_TRUE(s.until([&] { s.hear(); return s.credited == 1; }));
+    s.hear();
+    EXPECT_EQ(s.credited, 1U);
+    EXPECT_EQ(s.old_credits, 0U);
+}
+
+TEST(WirelessManagedAudio, ARestartedChannelIsANewStream) {
+    ManagedSound s;
+    ASSERT_NO_FATAL_FAILURE(s.start());
+    ASSERT_NO_FATAL_FAILURE(s.take_grant());
+    auto audiod = s.attach();
+    const auto all_heard = [&] {
+        return s.until([&] { s.hear(); audiod.read(); return !s.outstanding && audiod.heard[1].size() == s.said.size(); });
+    };
+    ASSERT_NO_FATAL_FAILURE(s.speak_all(5));
+    ASSERT_TRUE(all_heard());
+    ASSERT_TRUE(s.tell(100, proto::encode(proto::AvSinkStop{}).value()));
+    ASSERT_TRUE(s.tell(100, proto::encode(proto::AvSinkStart{++s.stream, 0}).value()));
+    ASSERT_NO_FATAL_FAILURE(s.speak_all(3));
+    ASSERT_TRUE(all_heard());
+    EXPECT_EQ(audiod.heard[1], s.said);
+    ASSERT_EQ(audiod.streams.size(), 2U);
+    const auto& first = audiod.streams.begin()->second;
+    const auto& second = audiod.streams.rbegin()->second;
+    EXPECT_EQ(first.end, 1U);
+    EXPECT_EQ(first.frames, 5 * ManagedSound::kFrames);
+    EXPECT_EQ(second.end, 0U);
+    EXPECT_EQ(second.frames, 3 * ManagedSound::kFrames);
+    audiod.present_all();
+    ASSERT_TRUE(s.until([&] { return s.number(s.totals(s.grant), "media.held") == 0; }));
+    const auto t = s.totals(s.grant);
+    s.expect_balanced(t, 8 * ManagedSound::kFrames);
+    EXPECT_EQ(s.number(t, "media.presented"), 8 * ManagedSound::kFrames);
+}
+
+TEST(WirelessManagedAudio, AnUnattachedGrantIsRevokedOnlyOnceThePhoneWasTold) {
+    ManagedSound s;
+    std::atomic<int> revoke{0}; // 1 asks for it, 2 when done
+    ipc::ResourceState unwritten{};
+    // Just before the receiver writes to the phone: the old grant's gain still
+    // waits there when the revoke comes.
+    s.before_service = [&](app::WiredSession&, bool) {
+        if (revoke != 1) return;
+        auto& service = s.f.bus->service();
+        auto& grants = *service.resource_grants();
+        auto& control = s.f.handoff->control();
+        EXPECT_TRUE(control.set_focus(ManagedSound::kCore, s.grant, s.session, 1));
+        control.poll(Clock::now());
+        EXPECT_TRUE(grants.revoke_resource(service.registered_consumer(), ManagedSound::kCore, "audio", s.grant, 5000,
+                                           "other_app", Clock::now()));
+        for (int i = 0; i < 3; ++i) control.poll(Clock::now());
+        unwritten = grants.state_of(ipc::ResourceKind::audio);
+        revoke = 2;
+    };
+    ASSERT_NO_FATAL_FAILURE(s.start());
+    ASSERT_NO_FATAL_FAILURE(s.take_grant());
+    revoke = 1;
+    ASSERT_TRUE(s.until([&] { s.hear(); return revoke == 2 && !s.focus.empty(); }));
+    EXPECT_EQ(unwritten, ipc::ResourceState::revoking) << "released before the phone was told";
+    EXPECT_TRUE(s.until([&] { return s.totals(s.grant).at("state") == "released"; }));
+    s.hear();
+    EXPECT_EQ(s.focus.back(), (std::pair<std::uint32_t, bool>{3, true}));
+}
+
+TEST(WirelessManagedAudio, AnOversizeDeliveryEndsThePhoneSession) {
+    ManagedSound s;
+    ASSERT_NO_FATAL_FAILURE(s.start());
+    ASSERT_NO_FATAL_FAILURE(s.take_grant());
+    auto audiod = s.attach();
+    ASSERT_TRUE(s.speak(4801));
+    ASSERT_TRUE(s.until([&] { audiod.read(); return audiod.eof; }));
+    EXPECT_EQ(s.f.join_runtime(), 0);
+    EXPECT_FALSE(s.f.handoff->active());
+}
+
+TEST(WirelessManagedAudio, ADeadControllerEndsTheSessionAndTheEndpoint) {
+    ManagedSound s;
+    ASSERT_NO_FATAL_FAILURE(s.start());
+    ASSERT_NO_FATAL_FAILURE(s.take_grant());
+    auto audiod = s.attach();
+    ASSERT_NO_FATAL_FAILURE(s.speak_all(10));
+    ASSERT_TRUE(s.until([&] { audiod.read(); return audiod.heard[1].size() == s.said.size(); }));
+    s.f.consumer_client.reset();
+    ASSERT_TRUE(s.until([&] { audiod.read(); return audiod.eof; }));
+    EXPECT_EQ(audiod.streams.begin()->second.end, 3U);
+    EXPECT_EQ(s.f.join_runtime(), 0);
 }
 
 // The phone never comes: the attempt ends at its limit, and the grant stays for the next StartSession.

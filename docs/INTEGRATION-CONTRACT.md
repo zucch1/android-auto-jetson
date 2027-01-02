@@ -401,7 +401,8 @@ Since `1.32.0` (#235, #269) the control side of Android Auto's separate media, g
 
 - **Availability:** only where `GetExtendedCapabilities` has `audio.handoff.draft`. No installed receiver has it. It is
   matched exactly, and any incompatible change raises it. [aa-scripted-phone](scripted-phone.md#managed-sound) in managed
-  mode offers it, to build and test against. Clients must connect with file descriptor passing.
+  mode offers it, to build and test against, and so does the uninstalled `aa-qa-receiver`, for now with sound only over
+  Wi-Fi. Clients must connect with file descriptor passing.
 - **Grant:** there an `audio` grant takes exactly `capacity_ms` (2000–10000) and `idle_hold_ms` (0–300). Everywhere else
   its terms stay free.
 - **Use:** `OpenAudio` returns the socket for `audiod`. `audiod` must ATTACH within 2 s. Retirement needs the receiver's own

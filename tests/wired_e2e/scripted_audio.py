@@ -58,6 +58,8 @@ class Audiod:
 
     def write(self, layout, *fields):
         try:
+            # After a stall the reports come in a burst, and the socket does not block.
+            assert select.select([], [self.socket], [], 2)[1], 'AA reads no reports'
             self.socket.sendall(layout.pack(*fields))
         except (BrokenPipeError, ConnectionResetError):
             return  # AA is gone. What it sent before is still to be read.

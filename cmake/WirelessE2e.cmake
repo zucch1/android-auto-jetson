@@ -78,6 +78,8 @@ if(NOT CMAKE_CROSSCOMPILING)
     endif()
     target_compile_options(aa_wireless_audio_worker_test PRIVATE
         -Wall -Wextra -Wpedantic -Wconversion -Wsign-conversion -Werror)
+    # As above: the helper hashes this whole file on every call.
+    target_link_options(aa_wireless_audio_worker_test PRIVATE -Wl,--compress-debug-sections=zlib)
     if(AA_ENABLE_ASAN)
         target_compile_options(aa_wireless_audio_worker_test PRIVATE
             -fsanitize=address -fno-omit-frame-pointer)
@@ -89,7 +91,13 @@ if(NOT CMAKE_CROSSCOMPILING)
                 "${CMAKE_SOURCE_DIR}" "$<TARGET_FILE:aa_wireless_audio_worker_test>")
     # The A26 capture replays (#255, #256) take about 70 s of it on the Jetson.
     set_tests_properties(wireless_e2e_audio_worker PROPERTIES
-        TIMEOUT 180 ENVIRONMENT "AA_TLS_RUN_TIMEOUT=170")
+        TIMEOUT 180 ENVIRONMENT "AA_TLS_RUN_TIMEOUT=170;GTEST_FILTER=-WirelessManagedAudio.*")
+    add_test(NAME wireless_e2e_managed_audio
+        COMMAND "${AA_DBUS_RUN_SESSION}" -- "${Python3_EXECUTABLE}" -B
+                "${CMAKE_SOURCE_DIR}/tests/transport/tls_run.py"
+                "${CMAKE_SOURCE_DIR}" "$<TARGET_FILE:aa_wireless_audio_worker_test>")
+    set_tests_properties(wireless_e2e_managed_audio PROPERTIES
+        TIMEOUT 90 ENVIRONMENT "AA_TLS_RUN_TIMEOUT=80;GTEST_FILTER=WirelessManagedAudio.*")
     add_test(NAME wireless_e2e_audio_worker_telemetry
         COMMAND "${AA_DBUS_RUN_SESSION}" -- "${Python3_EXECUTABLE}" -B
                 "${CMAKE_SOURCE_DIR}/tests/wireless_e2e/test_audio_worker_telemetry.py"

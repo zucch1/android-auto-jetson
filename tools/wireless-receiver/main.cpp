@@ -46,54 +46,59 @@ int run_wireless_projection(const Options& options, app::WirelessReceiver& recei
                             WirelessKeep keep_running = {},
                             ManagedVideoBroker* managed_video = nullptr,
                             WirelessAudioLifecycle* audio_lifecycle = nullptr, ManagedWifi* wifi = nullptr,
-                            ManagedBluetooth* bluetooth = nullptr) {
+                            ManagedBluetooth* bluetooth = nullptr,
+                            tools::ManagedAudio* managed_audio = nullptr) {
     WirelessAudioLifecycle local_lifecycle;
     auto& lifecycle = audio_lifecycle != nullptr ? *audio_lifecycle : local_lifecycle;
-    auto startup = start_wireless_audio_ready(
-        lifecycle,
-        [&options] {
-            return std::make_unique<aa::audio::AudioRenderWorker>(
-                audio_config(options.audio_backend,
-                             aa::core::Nanoseconds{options.audio_catch_up_watermark_ms * 1'000'000LL},
-                             aa::core::Nanoseconds{options.audio_playout_ms * 1'000'000LL},
-                             options.adaptive_audio),
-                audio_telemetry(options.diagnostic_timing),
-                aa::audio::AudioRouter::open,
-                aa::audio::AudioRenderWorker::monotonic_now,
-                aa::audio::AudioRenderWorker::kDefaultAckReleaseDrainTimeout,
-                aa::audio::AudioCreditPolicy{options.audio_max_unacked});
-        },
-        [&bus](core::Milliseconds wait) -> core::Result<void> {
-            if (auto step = bus.cycle(wait); !step) return step.error();
-            return {};
-        },
-        [&bus] { return bus.service().state(); },
-        video, managed_video, keep_running, deadline, running);
-    if (startup.bus_error) {
-        report("session bus dispatch", startup.bus_error->code());
-        running.store(false);
-        return 1;
-    }
-    if (startup.stopped || !startup.opened) return 0;
-    if (!startup.worker) {
-        // The sound output did not open within the limit. Fail this start; the
-        // next one waits, again with a limit, for the stuck open to return.
-        report("audio output open", startup.opened->error().code());
-        log_line(aa::audio::audio_failure_event_json("audio_open", startup.opened->error().code(), {}));
-        return 3;
-    }
-    const RetireAudioAtEnd retire_audio{lifecycle, startup.worker};
-    auto& audio_sink = *startup.worker;
-    const auto& opened = *startup.opened;
-    if (const auto report_sink = audio_sink.sink_report();
-        opened || !report_sink.cause.empty() || !report_sink.candidates.empty()) {
-        aa::audio::log_sink_selected(report_sink, "open", audio_telemetry());
-    }
-    if (!opened) {
-        report("audio router", opened.error().code());
-        log_line(aa::audio::audio_failure_event_json("audio_router", opened.error().code(),
-                                                     audio_sink.failure_context()));
-        return 3;
+    WirelessAudioStartupResult startup;
+    std::optional<RetireAudioAtEnd> retire_audio;
+    if (!managed_audio) { // else infotainment plays, and AA opens no sound output
+        startup = start_wireless_audio_ready(
+            lifecycle,
+            [&options] {
+                return std::make_unique<aa::audio::AudioRenderWorker>(
+                    audio_config(options.audio_backend,
+                                 aa::core::Nanoseconds{options.audio_catch_up_watermark_ms * 1'000'000LL},
+                                 aa::core::Nanoseconds{options.audio_playout_ms * 1'000'000LL},
+                                 options.adaptive_audio),
+                    audio_telemetry(options.diagnostic_timing),
+                    aa::audio::AudioRouter::open,
+                    aa::audio::AudioRenderWorker::monotonic_now,
+                    aa::audio::AudioRenderWorker::kDefaultAckReleaseDrainTimeout,
+                    aa::audio::AudioCreditPolicy{options.audio_max_unacked});
+            },
+            [&bus](core::Milliseconds wait) -> core::Result<void> {
+                if (auto step = bus.cycle(wait); !step) return step.error();
+                return {};
+            },
+            [&bus] { return bus.service().state(); },
+            video, managed_video, keep_running, deadline, running);
+        if (startup.bus_error) {
+            report("session bus dispatch", startup.bus_error->code());
+            running.store(false);
+            return 1;
+        }
+        if (startup.stopped || !startup.opened) return 0;
+        if (!startup.worker) {
+            // The sound output did not open within the limit. Fail this start; the
+            // next one waits, again with a limit, for the stuck open to return.
+            report("audio output open", startup.opened->error().code());
+            log_line(aa::audio::audio_failure_event_json("audio_open", startup.opened->error().code(), {}));
+            return 3;
+        }
+        retire_audio.emplace(lifecycle, startup.worker);
+        auto& audio_sink = *startup.worker;
+        const auto& opened = *startup.opened;
+        if (const auto report_sink = audio_sink.sink_report();
+            opened || !report_sink.cause.empty() || !report_sink.candidates.empty()) {
+            aa::audio::log_sink_selected(report_sink, "open", audio_telemetry());
+        }
+        if (!opened) {
+            report("audio router", opened.error().code());
+            log_line(aa::audio::audio_failure_event_json("audio_router", opened.error().code(),
+                                                         audio_sink.failure_context()));
+            return 3;
+        }
     }
     // Runtime settings (#221, 1.11.0, packaged supervisor): the consumer's
     // values replace the operator flags for this projection. The non-live
@@ -114,15 +119,20 @@ int run_wireless_projection(const Options& options, app::WirelessReceiver& recei
             if (settings) settings->end_session();
         }
     } end_runtime_session{runtime_settings};
-    Media media{audio_sink, video_max_unacked, options.diagnostic_timing};
+    Media media = managed_audio ? Media{*managed_audio, video_max_unacked, options.diagnostic_timing}
+                                : Media{*startup.worker, video_max_unacked, options.diagnostic_timing};
     media.sensors.set_driving_limits(options.driving_limits);  // Runtime::run() applies the saved choice
-    const aa::tools::PlayoutOptions playout_options{
+    aa::tools::PlayoutOptions playout_options{
         options.audio_playout_ms, options.audio_catch_up_watermark_ms,
         runtime_settings ? runtime_settings->video_delay_ms(kWireless) : options.video_delay_ms,
         runtime_settings ? runtime_settings->video_pacing(kWireless) : options.video_pacing};
     std::chrono::milliseconds video_hold{};
     bool follow = false;
-    aa::tools::configure_video_hold(media.video, media.audio, playout_options, follow, video_hold);
+    if (managed_audio) {
+        video_hold = aa::tools::configure_idle_hold(media.video, playout_options);
+    } else {
+        aa::tools::configure_video_hold(media.video, *startup.worker, playout_options, follow, video_hold);
+    }
     // Held frames leave at their due on the outlet's own timer, not only
     // when the owner thread next reaches a checkpoint (window 14).
     if (follow || video_hold.count() > 0) {
@@ -138,8 +148,8 @@ int run_wireless_projection(const Options& options, app::WirelessReceiver& recei
     // video_delay_ms is always a number: the fixed hold, or the hold used
     // until the first playout write when video_hold is "match".
     log_line(aa::tools::media_policy_json("wireless_media_policy", playout_options,
-                                          options.audio_max_unacked, follow, video_hold,
-                                          video_max_unacked));
+                                          managed_audio ? audio::kWirelessCreditWindow : options.audio_max_unacked,
+                                          follow, video_hold, video_max_unacked));
     // Receiver precedes ControlService so its confirmation observer is valid
     // throughout bus dispatch and the bus's final owner teardown.
     auto link_config = media.config(options.video_profiles);
@@ -445,9 +455,13 @@ int run_managed(const Options& options, trust::ApprovedPhoneStore& store, helper
         report("trust store directory sync", ErrorCode::trust_store_not_durable);
     }
     WiredWorker probe;
+    // The sound of a managed phone session goes to infotainment (#235).
+    tools::ManagedAudio managed_audio{audio::kWirelessCreditWindow, log_line_nonblocking};
+    auto& audio_control = managed_audio.control();
     auto bus = ipc::ControlBusService::start({ipc::current_uid(), true, mode_policy},
         {ids, directory, &receiver.confirmation(),
-         projection_idr_gate(receiver, wired), &policy, {}, &margins, true, &day_night, &resource_hooks});
+         projection_idr_gate(receiver, wired), &policy, {}, &margins, true, &day_night, &resource_hooks,
+         managed_mode ? &audio_control : nullptr});
     if (!bus) {
         report("session control bus", bus.error().code());
         return 3;
@@ -544,7 +558,8 @@ int run_managed(const Options& options, trust::ApprovedPhoneStore& store, helper
     };
     Supervisor supervisor{SupervisorPorts{
         [&](core::Milliseconds wait) -> core::Result<void> {
-            if (auto step = bus.value().cycle(wait); !step) return step.error();
+            const std::array<int, 1> wake{audio_control.descriptor()};
+            if (auto step = bus.value().cycle(wait, wake); !step) return step.error();
             return {};
         },
         [&]() -> ipc::ControlService& { return bus.value().service(); },
@@ -606,7 +621,8 @@ int run_managed(const Options& options, trust::ApprovedPhoneStore& store, helper
                                            deadline, sockets->video, sockets->input, totals, keep,
                                            &video_broker, &wireless_audio,
                                            bus.value().service().resource_grants() ? &wifi : nullptr,
-                                           bus.value().service().resource_grants() ? &bluetooth : nullptr);
+                                           bus.value().service().resource_grants() ? &bluetooth : nullptr,
+                                           managed_mode ? &managed_audio : nullptr);
         },
         [live_receiver] { return !live_receiver->session() && !live_receiver->bootstrapping(); },
         [&] {
@@ -714,8 +730,11 @@ int run_managed(const Options& options, trust::ApprovedPhoneStore& store, helper
         }
         const auto remaining = std::chrono::ceil<std::chrono::milliseconds>(
             deadline - Runtime::Clock::now()).count();
+        // An old endpoint can still be retiring between phone sessions.
+        managed_audio.poll();
         const std::int64_t slice_cap =
-            (sockets && video_broker.has_pending_handshake(sockets->video)) ? 5 : 50;
+            (sockets && video_broker.has_pending_handshake(sockets->video)) ? 5
+            : audio_control.has_endpoint()                                 ? 20 : 50;
         const core::Milliseconds wait{std::clamp<std::int64_t>(remaining, 0, slice_cap)};
         // Keep the control bus and both radio proofs live while an orphan
         // still owns media. Do not open listeners or launch another worker.
@@ -732,8 +751,8 @@ int run_managed(const Options& options, trust::ApprovedPhoneStore& store, helper
                 continue;
             }
             (void)AudioBaseline::poll(*grants, screen_baseline.descriptor(),
-                                      wireless_audio.has_retiring() || WirelessAudioLifecycle::has_abandoned() ||
-                                          wired.running() || wired.exiting() || probe.running() || probe.exiting());
+                                      audio_control.has_endpoint() || wireless_audio.has_retiring() ||
+                                          WirelessAudioLifecycle::has_abandoned() || wired.running() || wired.exiting() || probe.running() || probe.exiting());
         }
         if (const auto exit = supervisor.step(wait)) {
             supervisor.stop_approval();

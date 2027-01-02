@@ -9,6 +9,7 @@
 #include <chrono>
 #include <functional>
 #include <memory>
+#include <span>
 
 namespace aa::ipc {
 
@@ -76,7 +77,9 @@ public:
     // Returns the number of messages dispatched. Fully drained oversize or
     // big-endian traffic returns zero and emits dbus_message_dropped; timeout /
     // transport errors are typed; a closed export yields transport_closed.
-    [[nodiscard]] core::Result<std::size_t> cycle(core::Milliseconds idle_interval);
+    // Also returns, with 0, when one of `wake` is readable. Negative ones are skipped.
+    [[nodiscard]] core::Result<std::size_t> cycle(core::Milliseconds idle_interval,
+                                                  std::span<const int> wake = {});
 
     // Serves the bus until an approval that is still being written has ended
     // (#90), then for one more second so a client that polls can read the

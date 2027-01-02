@@ -205,8 +205,9 @@ struct Runtime final {
     }
 
     bool service_audio_failure() {
-        media.audio.expire_reopen();
-        const auto error = media.audio.failure();
+        if (!media.audio) return false; // a handoff's failure never ends the phone session
+        media.audio->expire_reopen();
+        const auto error = media.audio->failure();
         if (!error) return false;
         failed = true;
         stop_runtime();
@@ -216,7 +217,7 @@ struct Runtime final {
         if (!audio_failure_reported) {
             audio_failure_reported = true;
             log_line_nonblocking(audio::audio_failure_event_json(
-                "audio_sink_failure", error->code(), media.audio.failure_context()));
+                "audio_sink_failure", error->code(), media.audio->failure_context()));
         }
         return true;
     }
@@ -225,8 +226,8 @@ struct Runtime final {
     // meanwhile. Gives up at once on one whose sink has already timed out.
     bool wait_audio_exited() {
         const auto until = Clock::now() + kAudioStopLimit;
-        while (!media.audio.wait_exited_for(std::chrono::milliseconds{5})) {
-            if (Clock::now() >= until || (media.audio.reopening() && media.audio.failure())) return false;
+        while (!media.audio->wait_exited_for(std::chrono::milliseconds{5})) {
+            if (Clock::now() >= until || (media.audio->reopening() && media.audio->failure())) return false;
             if (!keep_running || bus_failed) continue;  // run() has shut the bus down, or it is gone
             if (auto step = bus.cycle(core::Milliseconds{0}); !step) {
                 report("session bus dispatch", step.error().code());
@@ -274,7 +275,9 @@ struct Runtime final {
         if (on_before_audio_completions_for_test) {
             on_before_audio_completions_for_test(*audio_session, in_poll_);
         }
-        const auto serviced = app::service_audio_completions(*audio_session, media.audio, false);
+        const auto serviced = media.managed_audio
+                                  ? media.managed_audio->service(*audio_session)
+                                  : app::service_audio_completions(*audio_session, *media.audio, false);
         if (on_after_audio_completions_for_test) {
             on_after_audio_completions_for_test(*audio_session, in_poll_, serviced);
         }
@@ -284,6 +287,12 @@ struct Runtime final {
     }
 
     void checkpoint() {
+        // Before anything that can return early: a phone that stopped reading,
+        // or a link that is ending, must not hold up the reports or a revoke.
+        if (media.managed_audio) {
+            if (!receiver.session() || receiver.session() != configured) media.managed_audio->end();
+            media.managed_audio->poll();
+        }
         if (retiring_wifi) return; // The bounded ByeBye send can re-enter TCP work.
         if (!running.load() || Clock::now() >= deadline) stop_runtime();
         if (stopping) {
@@ -324,7 +333,7 @@ struct Runtime final {
             return;
         }
         receiver.set_io_checkpoint_interval(
-            (media.video.has_pending() || media.audio.outstanding())
+            (media.video.has_pending() || media.audio_pending())
                 ? std::chrono::milliseconds{5}
                 : std::chrono::milliseconds{25});
         // Make a just-received request visible to this turn's D-Bus reads.
@@ -563,6 +572,7 @@ struct Runtime final {
         bus.service().report_navigation_request(std::nullopt);
         if (auto* settings = bus.service().video_policy()) settings->retire_phone();
         selection_watchdog.reset();
+        if (media.managed_audio) media.managed_audio->end();
         receiver.stop(); media.video.reset(); configured = nullptr; attempting = false; acquisition.reset();
         baseline_pending_until_.reset();
         const bool managed = bus.service().resource_grants() != nullptr;
@@ -768,9 +778,11 @@ struct Runtime final {
                                                          : polled.error().code();
                     if (code == ErrorCode::ipc_queue_full ||
                         code == ErrorCode::channel_not_registered) {
-                        log_line(app::poll_error_json(
-                            code, media.audio, receiver.last_reject(),
-                            receiver.last_queue_rejection()));
+                        log_line(media.audio
+                                     ? app::poll_error_json(code, *media.audio, receiver.last_reject(),
+                                                            receiver.last_queue_rejection())
+                                     : app::poll_error_json(code, receiver.last_reject(),
+                                                            receiver.last_queue_rejection()));
                     }
                     report("wireless link retired", code);
                     defer();
@@ -809,7 +821,7 @@ struct Runtime final {
             // WirelessLink::poll() calls blocking session_->poll_transport(), which
             // runs this checkpoint() on TcpIo's configurable poll slices while TCP is idle.
             // While video frames or audio completions are outstanding, TcpIo uses 5 ms slices.
-            const auto poll_step = (media.video.has_pending() || media.audio.outstanding())
+            const auto poll_step = (media.video.has_pending() || media.audio_pending())
                 ? std::chrono::milliseconds{5}
                 : std::chrono::milliseconds{10};
             if (!stopping && (!polled || !polled.value())) {
@@ -822,7 +834,8 @@ struct Runtime final {
             // An approval still being written is reported first, below (#90).
             if (!bus.service().approval_pending()) bus.service().shutdown();
         }
-        media.audio.stop();
+        if (media.audio) media.audio->stop();
+        if (media.managed_audio) media.managed_audio->end();
         receiver.stop();
         if (wifi) wifi->stopped(*bus.service().resource_grants());
         if (bluetooth) bluetooth->stopped(*bus.service().resource_grants());
@@ -842,21 +855,22 @@ struct Runtime final {
         media.video.close();
         // finish() joins, which a sound output stuck in open() would make wait
         // forever. The caller parks such a worker (WirelessAudioLifecycle, #520).
-        const auto finished = wait_audio_exited()
-                                  ? media.audio.finish()
+        const auto finished = !media.audio ? core::Result<void>{}
+                              : wait_audio_exited()
+                                  ? media.audio->finish()
                                   : core::Result<void>{Error{ErrorCode::timeout}};
         if (!finished) {
             if (!audio_failure_reported) {
                 audio_failure_reported = true;
                 log_line(audio::audio_failure_event_json(
-                    "audio_finish", finished.error().code(), media.audio.failure_context()));
+                    "audio_finish", finished.error().code(), media.audio->failure_context()));
             }
             failed = true;
         }
         log_line("{\"event\":\"stopping\",\"input_dropped\":" +
                  std::to_string(queued_input.dropped()) + "}");
         if (totals) {
-            totals->add_sound(media.audio.final_account());
+            if (media.audio) totals->add_sound(media.audio->final_account());
             totals->pictures_dropped += media.video.dropped();
             totals->input_dropped += queued_input.set_visible(false);  // with what was still queued
         }
