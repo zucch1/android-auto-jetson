@@ -95,6 +95,10 @@ protected:
                     status << value.incarnation << value.registration.value
                            << ipc::to_string(value.resource) << value.number
                            << ipc::to_string(value.state) << value.reason;
+                else if constexpr (std::is_same_v<T, ipc::AudioStateChanged>)
+                    status << value.state << value.cause;
+                else if constexpr (std::is_same_v<T, ipc::AudioFocusRequested>)
+                    status << value.request << value.type;
                 else status << value.request.value;
             }, event);
         }

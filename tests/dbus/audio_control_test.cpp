@@ -232,7 +232,7 @@ struct Rig {
     // One delivery with its own samples, whatever the window says.
     bool say(Byte role, std::uint32_t frames, std::optional<std::uint64_t> stamp = {}) {
         const std::scoped_lock held{lock};
-        std::vector<Byte> pcm(frames * (role == kMedia ? 4U : 2U));
+        std::vector<Byte> pcm(std::size_t{frames} * (role == kMedia ? 4U : 2U));
         for (std::size_t i = 0; i < pcm.size(); ++i) pcm[i] = static_cast<Byte>(next_token * 31 + i * 7 + role);
         const auto us = stamp.value_or(phone_us + frames_sent[role] * 1'000'000 / audio::rate(role));
         ++outstanding[role];
