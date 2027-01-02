@@ -118,6 +118,11 @@ foreach(test IN LISTS host_tests)
        test MATCHES "^(system_helper_delivery_policy|system_helper_bond_restart|system_helper_several_bonds|system_helper_named_fallback|wireless_receiver_helper_startup)$")
         set_tests_properties("${test}" PROPERTIES RUN_SERIAL TRUE)
     endif()
+    # The live audio bench plays in real time and judges to the millisecond. Its judge's
+    # own tests (audio_bench_judge, audio_bench_capture) use one core and no clock.
+    if(test MATCHES "^audio_bench_(socket|pipewire|rejects_[a-z]+)$")
+        set_tests_properties("${test}" PROPERTIES RUN_SERIAL TRUE)
+    endif()
     # target_safety_* suites each receive an isolated per-test TMPDIR under the build dir
     # so they run in parallel; suites with real elapsed-time bounds or a shared,
     # shallow TMPDIR remain in idle_host_tests above.

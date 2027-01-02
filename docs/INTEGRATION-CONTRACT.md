@@ -1440,8 +1440,9 @@ the speaker at sample time. They cannot move a video deadline or return credit.
 The simulated display carries `video.epoch`, `video.phone_us` (segment start),
 `video.origin_ns`, `video.ppm` and `video.content_ns`. Interpolate only
 within a fresh covering range on the selected route, adding device delay.
-Keep at most 64 schedule ranges per route. Gaps, expiry, stall, EOF and
-revocation yield `unknown` for timing decisions. `lighting.due_ns` gives
+Keep at most 64 schedule ranges per route. Gaps, expiry, EOF and revocation
+yield `unknown` for timing decisions. A credit older than `stall_ms` reports
+pressure only. Its age neither clears a schedule nor blocks a fresh report. `lighting.due_ns` gives
 the absolute speaker deadline. `video.hold_ns` gives the remaining wait
 for the latest frame. The simulated display records `video.paints` and
 `video.last_paint_ns`. It caps the wait at 700 ms from frame arrival and
@@ -1538,7 +1539,9 @@ mask droughts, so these runs cannot qualify buffering or audio latency.
 Infotainment owns consumer buffering policy and must validate it with
 the real mixer. Standalone buffering is unchanged.
 Real audiod, physical latency, lighting and paint alignment, output loss
-and the choice of transport still require qualification.
+and the choice of transport still require qualification. A loopback
+bench on this prototype chooses the transport
+([resource handoff §4.3](resource-handoff.md#43-audio)).
 
 ---
 

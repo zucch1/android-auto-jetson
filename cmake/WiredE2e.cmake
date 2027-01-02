@@ -361,3 +361,36 @@ if(AA_TEST_MANAGED_AUDIO AND NOT CMAKE_CROSSCOMPILING)
         set_tests_properties(managed_audio_timeline_${trace} PROPERTIES TIMEOUT 600)
     endforeach()
 endif()
+
+# Transport bench for docs/resource-handoff.md section 4.3. Never installed.
+# The judge's own tests need neither the bench nor PipeWire.
+if(NOT CMAKE_CROSSCOMPILING)
+    add_test(NAME audio_bench_judge COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_SOURCE_DIR}/tests/audio_bench/test_judge.py")
+    set_tests_properties(audio_bench_judge PROPERTIES TIMEOUT 120)
+endif()
+option(AA_TEST_AUDIO_BENCH "Build the private-PipeWire audio transport bench" OFF)
+if(AA_TEST_AUDIO_BENCH AND NOT CMAKE_CROSSCOMPILING)
+    pkg_check_modules(AA_BENCH_PIPEWIRE REQUIRED IMPORTED_TARGET libpipewire-0.3)
+    add_executable(aa-audio-bench tests/audio_bench/main.cpp tests/audio_bench/source.cpp
+        tests/audio_bench/consumer.cpp tests/audio_bench/capture.cpp tests/audio_bench/locate.cpp
+        tests/audio_bench/render.cpp)
+    target_compile_features(aa-audio-bench PRIVATE cxx_std_20)
+    target_compile_options(aa-audio-bench PRIVATE -O2 -Wall -Wextra -Wconversion -Werror)
+    target_link_libraries(aa-audio-bench PRIVATE aa_channels aa_protocol_adapter aa_core
+        PkgConfig::AA_BENCH_PIPEWIRE)
+    foreach(transport socket pipewire)
+        add_test(NAME audio_bench_${transport} COMMAND "${Python3_EXECUTABLE}" -B
+            "${CMAKE_SOURCE_DIR}/tests/audio_bench/bench.py" $<TARGET_FILE:aa-audio-bench>
+            --transport ${transport})
+        set_tests_properties(audio_bench_${transport} PROPERTIES TIMEOUT 180)
+    endforeach()
+    foreach(fault schedule lifetime loss mute delay route)
+        add_test(NAME audio_bench_rejects_${fault} COMMAND "${Python3_EXECUTABLE}" -B
+            "${CMAKE_SOURCE_DIR}/tests/audio_bench/bench.py" $<TARGET_FILE:aa-audio-bench>
+            --transport socket --inject ${fault})
+        set_tests_properties(audio_bench_rejects_${fault} PROPERTIES TIMEOUT 120)
+    endforeach()
+    add_test(NAME audio_bench_capture COMMAND "${Python3_EXECUTABLE}" -B
+        "${CMAKE_SOURCE_DIR}/tests/audio_bench/test_judge.py" $<TARGET_FILE:aa-audio-bench>)
+    set_tests_properties(audio_bench_capture PROPERTIES TIMEOUT 120)
+endif()

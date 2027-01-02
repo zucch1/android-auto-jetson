@@ -146,19 +146,25 @@ class Timeline final : public aa::protocol::MessageSink {
 
 public:
     using Report = std::array<Id, 13>;
+    // Bench only (tests/audio_bench): what took effect, never what was only
+    // received. Kind 1 or 2 with its range, 3 for a barrier, 0 for a withdrawal.
+    std::function<void(Id kind, Id route, const Range&)> changed;
 
     void begin() {
         clear();
+        if (changed) changed(0, 0, {});
         generation_ = now_ = failures_ = paints_ = last_paint_ = 0;
         clock_.reset();
     }
     void lighting(Id content) { cue_ = content; }
     explicit Timeline(std::function<bool()> live) : live_(std::move(live)) {}
 
-    // Host pressure can expire a schedule even while manual time stands
-    // still. Keep generation fences, but never revive pre-stall ranges.
+    // A report backlog or a closed link invalidates timing even while
+    // manual time stands still. Keep generation fences.
     bool refresh() {
         if (live_()) return true;
+        if (changed && (!routes_[0].schedules.empty() || !routes_[1].schedules.empty() ||
+                        routes_[0].observed.until || routes_[1].observed.until)) changed(0, 0, {});
         routes_ = {};
         return false;
     }
@@ -172,6 +178,7 @@ public:
         auto segment = clock_.stamp(channel, us, span_us);
         if (before != clock_.epoch()) {
             clear();
+            if (changed) changed(0, 0, {});
             generation_ = 0;
         }
         return segment;
@@ -197,6 +204,7 @@ public:
                 routes_ = {};
                 generation_ = generation;
                 selected_ = route;
+                if (changed) changed(3, route, {});
             }
             return true;
         }
@@ -211,8 +219,10 @@ public:
         const Range range{sampled, until, first, end, output, through, start, stop, delay};
         if (!range.valid(now_)) return true;
         if (kind == 2) {
-            if (sampled >= state.observed.sampled && through >= state.observed.through)
+            if (sampled >= state.observed.sampled && through >= state.observed.through) {
                 state.observed = range;
+                if (changed) changed(2, route, range);
+            }
             return true;
         }
 
@@ -230,6 +240,7 @@ public:
             if (match == history.end() || sampled <= match->sampled) return true;
             *match = range;
         }
+        if (changed) changed(1, route, range);
         present(now_);
         return true;
     }

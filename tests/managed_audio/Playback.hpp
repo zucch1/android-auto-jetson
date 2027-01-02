@@ -7,6 +7,8 @@
 #include <cerrno>
 #include <deque>
 #include <algorithm>
+#include <functional>
+#include <span>
 #include <poll.h>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -58,6 +60,10 @@ class Playback final {
         Bytes samples;
     };
     std::optional<Decode> decoding_;
+
+    ssize_t transmit(const Bytes& bytes) {
+        return carrier ? carrier(bytes) : send(fd_, bytes.data(), bytes.size(), MSG_NOSIGNAL);
+    }
 
     void split(unsigned i, Stream stream, std::span<const std::byte> samples) {
         while (!samples.empty()) {
@@ -113,6 +119,12 @@ class Playback final {
     }
 
 public:
+    // Bench only (tests/audio_bench). Another carrier for the same records, with
+    // send(2)'s result and errno, and a call before each timeline report.
+    std::function<ssize_t(std::span<const std::byte>)> carrier;
+    std::function<void()> before_report;
+    // The stream instance of a role, and the frames admitted to it so far.
+    std::pair<Id, Id> admitted(unsigned i) const { return {admitted_[i].epoch, admitted_[i].next}; }
     Timeline timeline{[this] { return timing_live(); }};
     bool timed() const { return version_ == 2; }
     explicit Playback(unsigned window) : window_(window) {}
@@ -130,7 +142,7 @@ public:
         ledger_.stalled = std::any_of(pending_.begin(), pending_.end(), [&](const auto& q) {
             return !q.empty() && now - q.front().since >= std::chrono::milliseconds(terms_.stall_ms);
         });
-        return active() && healthy() && !ledger_.stalled && !backlog_;
+        return active() && healthy() && !backlog_;
     }
     Fields status() {
         const bool live = timeline.refresh();
@@ -183,7 +195,7 @@ public:
 
 private:
     bool drain_reports(bool allow_drop, std::optional<Clock::time_point> until = {}) {
-        // Fence old ranges before a late watermark can retire a stalled credit.
+        // Invalidate old ranges before clearing a report backlog.
         if (timed()) timeline.refresh();
         backlog_ = false;
         if (fd_ < 0) return true;
@@ -218,6 +230,7 @@ private:
             for (unsigned i = 0; i < bytes.size(); ++i)
                 v[i / 8] |= Id{bytes[i]} << (8 * (i % 8));
             if (timed() && size == static_cast<ssize_t>(sizeof v)) {
+                if (before_report) before_report();
                 if (!closing_ && !timeline.receive(v))
                     ledger_.fault.emplace("fault", "invalid_timeline");
                 continue;
@@ -241,7 +254,7 @@ public:
         }
         while (!queue_.empty()) {
             const auto& packet = queue_.front();
-            const auto n = send(fd_, packet.bytes.data(), packet.bytes.size(), MSG_NOSIGNAL);
+            const auto n = transmit(packet.bytes);
             if (n < 0 && errno == EINTR) continue;
             if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) return;
             if (n != static_cast<ssize_t>(packet.bytes.size())) {

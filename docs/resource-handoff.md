@@ -361,7 +361,7 @@ user prompt. The transaction:
 ### 4.3 Audio
 
 This document fixes ownership, the grant and the requirements. The audio protocol gets its own document under #235
-after the bench test below. Shared memory, track metadata and the microphone stay out.
+after the bench tests below. Shared memory, track metadata and the microphone stay out.
 
 **Ownership.** Infotainment owns mixing, ducking, focus decisions, routing, volume, output and clock. In managed mode
 AA does not mix, duck, resample or rate-correct. Its `pulsesink` path, the sink-side hold, retime and rate correction
@@ -410,27 +410,130 @@ registration, with one presentation clock. A cumulative position snapshot with e
 over a reply per record, if it meets the timing requirements. Native PipeWire streams from AA are the alternative.
 Today's `pulsesink` fails the per-stream and timing requirements and stays standalone only.
 
-**Bench test (before the audio document).**
-- **Same conditions for both options:** native playback, mixer and lighting inputs, sink, source blocks, buffering
+**Order of the bench tests** (owner decision, 2026-12-31):
+1. **Choose the transport on a loopback bench**, on one machine and without external hardware. It captures the
+   monitor of the sink. `tests/audio_bench/bench.py` runs it and judges the limits below that a loopback can judge.
+   On the Jetson the socket runs first. PipeWire runs only if the socket fails, because it needs the socket anyway and
+   loses audio silently when one of [its three rules](#pipewire-gate) is broken.
+2. **Capture the line output externally, once, on the chosen transport.** This stays required. It comes before the
+   contract is frozen and before production.
+
+A sink's monitor shows what the mixer handed to the sink. It cannot show what the HDMI device or the screen adds
+after that: their delay, their own clock, or sound they lose. Only the external run judges that part.
+
+- **Same conditions for every option that runs:** native playback, mixer and lighting inputs, sink, source blocks, buffering
   matrix and stall points.
 - **What the PipeWire option must show first:** distinguishable PCM, timestamps, discontinuities and bounded pressure
-  reach infotainment before its mixer.
+  reach infotainment before its mixer. [Shown for one configuration](#pipewire-gate).
 - **Measurement method:**
-  - correlated audio markers, with the line output captured externally;
-  - video paint and lighting timing synchronized to that capture;
+  - correlated audio markers, captured at the sink's monitor on the loopback bench, and at the line output in the
+    external run;
+  - video paint and lighting timing synchronized to the external capture;
   - steady drift and CPU;
-  - at least 2.5 h, past the 1.5-2.3 h degradation window of #80.
+  - at least 2.5 h, past the 1.5-2.3 h degradation window of #80, in both tests.
 - **Conditions covered:** a route change, producer and consumer stall, disconnect, guidance without media, and
   recovery beyond 700 ms.
 - **Pass criteria, fixed before the run** [P]:
-  - the existing A/V clauses unchanged (A/V ≤ 50 ms, audio latency ≤ 200 ms, the window-mean clause);
+  - the existing A/V clauses unchanged (A/V ≤ 50 ms, the window-mean clause, and steady audio latency
+    ≤ 200 ms on USB or ≤ 300 ms on Wi-Fi under [#186](https://github.com/zucch1/android-auto-jetson/issues/186));
   - schedule against captured output within 5 ms at p99 and 10 ms at worst in steady state;
   - `unknown` reported within 100 ms of a stall or route change;
   - submitted = presented + discarded + unknown, exactly, in every run;
   - receiver CPU within its existing gate.
 - **Allowed results:** the socket option passes, the PipeWire option passes, or **neither passes**. If neither
   passes, the audio document records what failed and the owner decides.
+- **No evidence is never a pass.** A limit needs evidence for the whole time it applies to. Missing or expired
+  evidence fails it, and a condition that was left out keeps the run from passing.
 - Raw captures stay out of evidence exports (`tools/qualification/check_privacy.py`).
+
+| Limit | Loopback bench | External run |
+|---|---|---|
+| Schedule error p99 and worst | against the sink's monitor | against the line output |
+| Observed output position | against the sink's monitor | against the line output |
+| `unknown` after a stall or route change | yes | yes |
+| Exact accounting, per stream and channel | every sample | markers |
+| Audio latency | from delivery in AA to the sink | to the line output |
+| Steady drift | without a device clock | with the device clock |
+| CPU | the bench's AA side only | the real receiver |
+| A/V, paint and lighting | no | yes |
+
+#### Reading a loopback result
+
+The two profiles use the same r4 arrival pattern after removing slow wander over five seconds. Select one with
+`--profile`. Each uses four credits per role and a 256-frame graph cycle (5.33 ms) by default.
+
+| Profile | Peak replay lateness | Mixer depth | Steady latency limit |
+|---|---:|---:|---:|
+| `wifi` (default) | 201.66 ms from r4 | 210 ms | 300 ms |
+| `usb` | 45 ms assumed, scaled from r4 | 60 ms | 200 ms |
+
+The USB profile models a link. The [wired measurements](qualification/wired-perf-runbook.md) found 43.3 ms at p99
+with the sink on time. The Wi-Fi buffer covers the recorded droughts plus a graph cycle and the source tick.
+Running dry in steady playback fails either profile.
+
+The locator correlates long markers, then splits them at the exact sample where the monitor stops, restarts or
+changes sink. The judge streams one table in output order, with at most 1 ms of sound per row. Each row identifies
+the stream and source positions, both channels, the original packet arrival, the sink, and the schedule and observed
+position AA held then. Consecutive silent rows are stored as intervals. The three output repeats of each 16 kHz
+sample count separately. A lost channel, an unexplained sample or a hole in a presented prefix fails accounting.
+
+- Replay accepted changes on the selected route only. A barrier clears the old schedule immediately. Compare
+  observations retrospectively with the captured content they describe, using the same 5/10 ms checks. Require
+  a comparable observation for every playing role before and after a fault. Allow the first observation to arrive
+  within 100 ms of starting sound, then require continuous validity. Errors are weighted by channel samples.
+- Measure steady delay against phone time independently for each role. More than 5 ms of change or a silent
+  interruption outside a declared fault fails the drift check. A new anchor does not restart the measurement.
+  Each steady segment starts a new measurement, because its starting delay depends on its first arrivals. So in a
+  long run also compare the steady values in `latency.segments`: a delay that grows from one to the next is a finding.
+- Suspend schedule and position checks only from the declared fault to the first resumed sample. Both states must
+  previously be known, become unknown within 100 ms (from running dry for a producer stall), and stay unknown
+  until fresh evidence exists. A new forward schedule may precede sound. A position requires captured sound.
+- Measure latency from packet arrival through the last sample. Apply the profile limit before each fault and in
+  every segment without a fault, including the one after disconnect. From a fault until that segment ends,
+  `recovery_latency` allows only the profile limit plus the captured interruption. Report the number of rows,
+  duration, limit and worst latency for each recovery. This mixer keeps every sample and plays at a fixed rate,
+  so that interruption shifts the remaining sound. A disconnect has no resumed sound in its segment.
+- A credit older than `stall_ms` indicates pressure. It does not invalidate a fresh speaker schedule.
+- The `beyond_cap` challenge must exceed 700 ms and resume. Record that hold as `counted_failure` without
+  failing the carrier verdict. Every other hold above 700 ms fails. This does not approve a recovery envelope
+  under #247.
+- After an output stall the mixer waits 20 ms more before sound resumes, so that AA has the new schedule first.
+- `not_run` with a missing `segment_end` counts against the carrier until explained. A carrier that loses records
+  stops playback that way.
+
+With the bench built, recheck a directory saved by `--keep` without starting a sound server or changing the files:
+
+```sh
+python3 -B tests/audio_bench/bench.py build/host-dev/aa-audio-bench --judge DIR
+```
+
+This rebuilds the table from `capture.idx`, `capture.pcm`, `packets.csv`, `timeline.csv`, `states.csv` and
+`run.json`. Runs saved before profiles retain the earlier 200 ms limit. Early captures lack command settings
+and sampled combined route flags every 4 ms. The accepted
+timeline and captured sink still identify the active route. State changes between polls cannot be proven.
+
+#### PipeWire gate
+
+Checked with small experiments on PipeWire 1.0.5 and WirePlumber 0.4.17 (x86-64 host, private session), sending 300
+records through one 16 kHz role stream. The bench then runs all three roles with the working configuration:
+
+| Set-up | Result |
+|---|---|
+| Ordinary audio stream | **Fails.** The link carries 32-bit float at the graph rate, so guidance is resampled, and no metadata is negotiated: no timestamp, no discontinuity. |
+| Stream in `passthrough` port mode (`adapter.auto-port-config`) | Samples bit-exact at each role's own rate. Timestamp, sequence number, discontinuity flag and a private 96-byte record header arrive with every buffer. |
+| The same, consumer stopped for 1 s | **Loses about 100 records without an error**, as the next cycle overwrites the last. |
+| The same, but AA starts a cycle only after `trigger_done` for the one before | No loss, and AA is held after one record. |
+| The same, buffers taken in the consumer's main thread while that is blocked | **Loses about 100 records.** The consumer must copy them in PipeWire's data thread. |
+
+So the gate is met by one configuration only, and it depends on three rules that PipeWire does not enforce. PipeWire
+also has no path back for schedules, positions and credits, so this option still needs the socket for those, and any
+client of the same user can open or link to its streams, while the socket belongs to one registration.
+
+#### Still open for the audio document
+
+The prototype returns a credit once the delivery has been heard. With the wired default of one credit, the next
+delivery then arrives only after the last one has ended, so playback cannot keep up on either transport. Wired needs
+more credits or an earlier return.
 
 ### 4.4 Screen, video and GPU
 
@@ -527,7 +630,7 @@ receiver methods takes the next receiver minor when it lands. Rows marked "helpe
 | 5 | Screen gate on both transports; start without a video consumer; two consumers | receiver | Hide and show, and kill the UI 10 times: same AAP session, no transport or audio reset, no decode or input while hidden, fresh frames on return. A disconnected but live UI, and a crash with GPU work pending: the new attachment waits for the confirmation |
 | 6 | `wifi` grant, `release_ap`, proof, `GetBaselineV1` | receiver, helper | Revoke at 1, 5 and 30 min: time to proof; uplink return; re-grant bootstrap |
 | 7 | Bluetooth managed: no agent or quiet, named observation, adoption, `LookupPhone` | receiver, helper | An infotainment-paired A26 adopted; a second bonded device present; `bluetooth` revoke during a session (profile stays registered and refuses the phone, #535) |
-| 8 | Audio bench, then the [audio document](audio-handoff.md) (draft), then the audio implementation | receiver, audio ABI | The bench criteria of §4.3 |
+| 8 | Loopback bench to choose the transport, then the [audio document](audio-handoff.md) (draft), then the audio implementation, then the external line capture before the contract is frozen | receiver, audio ABI | The bench criteria of §4.3 |
 | 9 | `ReleaseAll`, `ResumeGrants`, sleep | receiver | Suspend and resume with a live session; consecutive sleep and abort cycles; a delayed old `ResumeGrants`; a receiver restart under the barrier |
 | 10 | Allow managed in production | — | Full managed run with infotainment |
 
