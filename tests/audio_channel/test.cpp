@@ -317,8 +317,11 @@ TEST(Budget, SharedWithTheSessionBefore) {
     EXPECT_FALSE(l.next_session());
     ASSERT_TRUE(l.submit(1, 9, 4800));
     EXPECT_FALSE(l.can_start(1));
-    l.shutdown_write();
-    check(l, 1, 2 * 2048 + 4800);
+    const auto records = l.budget(1).records;
+    l.shutdown_write(); // the delivery that wasn't sent makes room at once
+    check(l, 1, 2048 + 4800);
+    EXPECT_EQ(l.budget(1).records, records - 8);
+    EXPECT_EQ(l.budget(1).totals.aa_cancel, 2 * 2048U);
     ASSERT_TRUE(l.report({1, 2, 0, 2, 7, 2048, 0, 2048}));
     check(l, 1, 4800);
     EXPECT_EQ(l.budget(1).totals.aa_cancel, 2 * 2048U);

@@ -311,6 +311,14 @@ def whole_life():
             controller.api.ReplyAudioFocus(controller.incarnation, controller.registration, u64(session), first,
                                            request[4], u32(1))
             assert device.event('audio_focus') == {'event': 'audio_focus', 'state': 1, 'unsolicited': False}
+        # A controller that needs a second: the phone asks three times, and that is one request.
+        device.tell('focus gain')
+        request = controller.signal('AudioFocusRequested', lambda s: s[5] == 1)
+        time.sleep(1.2)
+        controller.api.ReplyAudioFocus(controller.incarnation, controller.registration, u64(session), first,
+                                       request[4], u32(1))
+        assert device.event('audio_focus') == {'event': 'audio_focus', 'state': 1, 'unsolicited': False}
+        assert controller.totals(first)['focus.requests'] == '4'
         device.tell('focus release')
         controller.signal('AudioFocusRequested', lambda s: s[5] == 4)
         assert device.event('audio_focus')['state'] == 3
@@ -326,7 +334,8 @@ def whole_life():
         wait(music, 'music again')
         device.tell('jump -500')
         wait(lambda: 4 in audiod.ends(1), 'END 4')
-        wait(lambda: max(s['epoch'] for s in audiod.streams.values()) == 2, 'epoch 2')
+        wait(lambda: max(s['epoch'] for s in audiod.streams.values() if s['role'] == 1) == 2, 'epoch 2')
+        time.sleep(.3)  # a prompt that is open has to speak on the new clock too, or the jumps add up for it
         device.tell('jump 300')
         wait(lambda: 5 in audiod.ends(1), 'END 5')
         assert int(controller.totals(first)['media.suspected']) >= 1

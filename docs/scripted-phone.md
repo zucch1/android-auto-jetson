@@ -68,6 +68,9 @@ Like the A26 it buffers 341 ms while it can't send, and what doesn't fit is lost
 receiver reports it as `suspected`. **It doesn't wait longer than 400 ms for a credit:** then it sends the next delivery
 anyway, past its window. A receiver that withholds credits loses its session that way.
 
+Also like the A26, **it repeats `focus gain` every 0.5 s until it gets any answer**, ten times. Then it gives up, and its
+music stays off until `play`. The repeats are one request: one signal, one id.
+
 Write one command per line on stdin. Each is answered on stdout by `{"event":"ok"}`, or `{"event":"error","reason":…}`
 with `bad_command` or `no_session`.
 

@@ -170,6 +170,7 @@ private:
     };
     struct FocusRequest {
         U64 id{};
+        U32 type{};
         Time deadline{};
     };
 

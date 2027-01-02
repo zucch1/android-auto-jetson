@@ -129,11 +129,18 @@ bool Ledger::report(const Position &p) {
         s.boundaries.pop_front();
     }
     if (final) {
-        c.aa_cancel = c.submitted - s.sent;
-        r.totals.aa_cancel += c.aa_cancel;
+        cancel_unsent(s, s.sent);
         fold(s.id);
     }
     return true;
+}
+void Ledger::cancel_unsent(Entry &s, U64 sent) {
+    auto &r = roles_[s.role];
+    const U64 rest = s.counts.submitted - sent - s.counts.aa_cancel;
+    s.counts.aa_cancel += rest;
+    r.totals.aa_cancel += rest;
+    for (; !s.boundaries.empty() && s.boundaries.back() > sent; s.boundaries.pop_back())
+        --r.records;
 }
 void Ledger::retire() {
     retiring_ = true;
@@ -159,6 +166,10 @@ void Ledger::shutdown_write() {
     if (!retiring_)
         retire();
     shutdown_ = true;
+    // Nothing more will be sent, and the next session may need the room.
+    for (auto &[id, s] : entries_)
+        if (s.started)
+            cancel_unsent(s, s.sent);
 }
 void Ledger::close(U64 id, U64 intent) {
     if (!retiring_)
@@ -169,9 +180,7 @@ void Ledger::close(U64 id, U64 intent) {
             continue;
         auto &c = s.counts;
         auto &t = roles_[s.role].totals;
-        auto possible = s.id == id ? std::clamp(intent, s.sent, c.submitted) : s.sent;
-        c.aa_cancel = c.submitted - possible;
-        t.aa_cancel += c.aa_cancel;
+        cancel_unsent(s, s.id == id && !shutdown_ ? std::clamp(intent, s.sent, c.submitted) : s.sent);
         c.unreported = c.held();
         t.unreported += c.unreported;
         fold(s.id);

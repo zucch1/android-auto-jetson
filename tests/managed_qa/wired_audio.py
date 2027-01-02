@@ -160,6 +160,13 @@ class Bench:
         assert phone.ask('counts')['media']['lost'] == lost, 'a credit was held back'
 
 
+def gone(pid):
+    try:
+        return Path(f'/proc/{pid}/stat').read_text().rpartition(')')[2].split()[0] in 'ZX'
+    except (FileNotFoundError, ProcessLookupError):  # it can end at any time, also between open and read
+        return True
+
+
 @contextlib.contextmanager
 def bench():
     if Path('/etc/android-auto-receiver').exists():
@@ -195,8 +202,11 @@ def whole_life():
 
         # The worker has no descriptor of audiod's socket.
         def sockets(pid):
-            links = (os.readlink(entry) for entry in Path(f'/proc/{pid}/fd').iterdir())
-            return {link for link in links if link.startswith('socket:')}
+            found = set()
+            for entry in Path(f'/proc/{pid}/fd').iterdir():
+                with contextlib.suppress(FileNotFoundError):  # closed since
+                    found.add(os.readlink(entry))
+            return {link for link in found if link.startswith('socket:')}
         # `ss` names both inodes of a pair in one line.
         mine = str(os.fstat(audiod.socket.fileno()).st_ino)
         lines = subprocess.run(['ss', '-xH'], check=True, capture_output=True, text=True).stdout.splitlines()
@@ -278,8 +288,9 @@ def worker_dies():
             worker = run.worker()
             if step == 'audiod stalled':
                 audiod.stalled = True
-                time.sleep(2.5)  # longer than the grant's capacity
-                audiod.stalled = False
+                # More than the socket takes, so the rest waits in AA. Less than the grant's capacity.
+                wait(lambda: int(controller.totals(grant)['media.held']) > 48000, 'unsent sound')
+                cancelled = int(controller.totals(grant)['media.aa_cancel'])
             exact = step == 'handed over'
             if exact:
                 phone.quiet(200)
@@ -301,12 +312,17 @@ def worker_dies():
                 os.kill(run.process.pid, signal.SIGCONT)
             if step == 'before ATTACH':
                 os.close(attempt.take())
-            if audiod:
-                audiod.finish()
-                if step != 'focus unsent':
-                    assert 3 in audiod.ends(1), (step, audiod.ends(1))
-                    controller.confirm(grant, session)
             wait(lambda: int(run.api.GetResources()['audio.session']) != session, f'the end ({step})')
+            if audiod:
+                audiod.stalled = False
+                audiod.finish()
+                if step == 'audiod stalled':
+                    assert int(controller.totals(grant)['media.aa_cancel']) > cancelled
+                if step != 'focus unsent':
+                    # A full socket has no room for the END. EOF says the same.
+                    end = [s['end'] for s in audiod.streams.values() if s['role'] == 1][-1]
+                    assert end == 3 or end == 0 and step != 'playing', (step, end)
+                    controller.confirm(grant, session)
             if exact:
                 taken = run.taken(grant)
                 assert {role: taken[role] - already[role] for role in taken} == sent, (taken, already, sent)
@@ -327,7 +343,8 @@ def audiod_stalls():
             totals = controller.totals(grant)
             audiod.stalled = False
             # The grant's capacity of 2 s covers the short ones.
-            assert (int(totals['media.overflow']) > 48000 * 6) == (seconds > 2), totals
+            overflow = int(totals['media.overflow'])
+            assert overflow > 48000 * 6 if seconds > 2 else overflow == 0, totals
             assert int(totals['media.held']) <= 96000
             heard = len(audiod.samples[1])
             wait(lambda: len(audiod.samples[1]) > heard + 144000, 'sound after the stall')
@@ -396,10 +413,8 @@ def supervisor_stops():
         worker = run.worker()
         audiod.stalled = True  # nobody reads its reports
         os.kill(run.process.pid, signal.SIGSTOP)
-        gone = lambda: (not Path(f'/proc/{worker}/fd').exists() or  # noqa: E731
-                        Path(f'/proc/{worker}/stat').read_text().split()[2] == 'Z')
         begin = time.monotonic()
-        wait(gone, 'end of the worker', 12)
+        wait(lambda: gone(worker), 'end of the worker', 12)
         print(f'the worker waited {time.monotonic() - begin:.1f} s for its supervisor')
         os.kill(run.process.pid, signal.SIGCONT)
         audiod.stalled = False
@@ -419,7 +434,7 @@ def supervisor_stops():
         audiod.thread.join(1)
         assert not audiod.thread.is_alive() and not audiod.error
         assert 3 not in audiod.ends(1)  # a bare EOF
-        wait(gone, 'end of the worker', 2)
+        wait(lambda: gone(worker), 'end of the worker', 2)
 
 
 def timing():

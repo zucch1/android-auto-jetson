@@ -147,7 +147,7 @@ focus requests go up. Focus answers come down. Queue, counts, clock and schedule
 - **Bound up:** what the socket holds and 64 waiting messages in the worker. Together that is at least 1 s of sound in all
   roles. With the scripted phone it was 4.1 s on a laptop. A supervisor that stands still for longer costs the phone
   session: the worker ends it with `ipc_queue_full`.
-- **Down** at most two messages can wait: the newest focus answer and a refusal.
+- **Down** at most two messages can wait: the newest focus answer and the newest refusal.
 - A message of the wrong size closes the relay: only a delivery has sound behind its header.
 - The time of a delivery is when the worker had all of it.
 - If either end dies, the other reads EOF. The worker then ends its session, as it does without its supervisor today.
@@ -388,6 +388,8 @@ test gives zero jumps over 42,666, 42,578 and 42,580 deliveries respectively. Ar
 - **A new stream** in the same role and epoch never begins before the content end of the one before. Its begin is
   moved up to there.
 - **No stamp** (`phone_us` 0) in a running stream: the count goes on without correction.
+- **Only an open stream goes on that way.** After its end, whatever ended it, the next delivery is the first of a new one.
+  Sound that is dropped or `ungranted` moves no clock, and a jump in it isn't `suspected`.
 - **A stream that starts without a stamp** has `content_epoch` 0 and no times. `audiod` plays it and it gets no
   schedule. At the first usable stamp AA sends END 4 and a new START with times. So does a channel that joins a new
   epoch.
@@ -488,7 +490,8 @@ if `max_payload` were 1024, and a START as 2 (itself and its END). The budget is
   streams show the gap.
 - Each role has its own budget, and the others go on.
 - **Sound that arrives while an old endpoint still retires** follows the same rule in the same budget, which the old
-  endpoint's unsettled sound still uses. It waits in AA. If that session also ends, or the grant is revoked, it is
+  endpoint's unsettled sound still uses. That is only what `audiod` was sent: the rest is `aa_cancel` as soon as AA closes its
+  write side. The new sound waits in AA. If that session also ends, or the grant is revoked, it is
   `aa_cancel`.
 - **`pressure` comes first,** at three quarters of either budget. If the stall goes on, the controller should retire the
   grant now, while nothing is lost. AA sends no signal for the overflow itself: the counts have it.
@@ -558,7 +561,7 @@ last 32 settled ones. It answers during and after the grant, for the last 64 gra
 | `<role>.overflow` | Frames that didn't fit the budget and were dropped (§5). Not part of `submitted` |
 | `<role>.latency_max_ms` | The largest latency (§9) of a delivery that an observed POSITION covered |
 | `<role>.suspected`, `.suspected_ms` | Count and length of the forward jumps (§6.3) |
-| `focus.requests`, `.replies`, `.set`, `.timeouts` | Requests from the phone, accepted `ReplyAudioFocus` and `SetAudioFocus`, and requests AA answered after 2 s |
+| `focus.requests`, `.replies`, `.set`, `.timeouts` | Requests from the phone (one for each signal, repeats not counted, §8), accepted `ReplyAudioFocus` and `SetAudioFocus`, and requests AA answered after 2 s |
 | `stream.<id>` | One line: role, `queued`, `open`, `unsettled` or `settled`, then `name=value` pairs: `epoch`, `end` (the END reason, 0 before it), `submitted`, `sent`, `received`, `presented`, `output_lost`, `unreported`, `aa_cancel`, `output_cancel`, and `lost=first+frames,…` when there are loss ranges |
 | `streams.omitted` | Streams left out because the answer would pass 48 KiB. The oldest settled ones go first. The totals always count them |
 
@@ -689,6 +692,9 @@ controller's to retire, as with the decoder.
 - **Release** is answered by AA with `loss` (3) at once, and the signal is information. Nothing is left to decide.
 - **Gain** needs `ReplyAudioFocus` with an AAP focus state, 1–7. A new request replaces the open one, and a reply to
   an older one is `Error.StaleState`. Every id must match.
+- **A repeat is not a new request.** If the phone asks for the same type again while its request is open, nothing changes:
+  same id, no second signal, same deadline, and `focus.requests` stays. After an answer the next one is new, also if it
+  crossed that answer on its way. So answer every signal.
 - **The ids are checked again where the message is written to the phone**, on USB in the worker. There every answer has a number
   that only grows, only the newest is written, and one for an older link is dropped. So a late gain can't undo a revoke.
 - No answer within 2 s: AA answers `loss transient` (5) and counts `focus.timeouts`. Infotainment's rule today is to allow
@@ -709,6 +715,9 @@ controller's to retire, as with the decoder.
 | 3 loss | Stops, and **stays off until someone presses play**, also after a new grant and a gain |
 | 4 loss transient, can duck | Goes on playing |
 | 5 loss transient | Pauses |
+
+**It repeats a gain that gets no answer**, every 0.5 s and about ten times. Then it gives up, and its music stays off until
+someone presses play. The 2 s count from the first time it asked, so AA's answer comes well before that.
 
 So use 5 for everything that ends again: a call, a prompt of your own, your own app in front. Use 3 only to stop Android
 Auto's music for good. After a revoke, grant again and send `SetAudioFocus` with 1: nothing else is needed.
@@ -864,7 +873,11 @@ arguments are unchanged. Standalone has no relay.
   the worker confirms took 0.8 ms in the median, 1.1 ms at p99 and at worst.
 - **Live** with draft 1, an A26 on USB on the Jetson, 2027-01-02: 48,006 frames/s of media, exact counts in every case, no
   `aa-*` client in PipeWire. Killing the worker gave END 3, and the next session had sound. That run also showed what draft 2
-  changes (§§5, 8). Draft 2 has not met a real phone yet.
+  changes (§§5, 8).
+- **Live** with draft 2, the same phone and Jetson, USB, 2027-01-02: `audiod` stalled for 0.3, 1.2, 6 and 10 s, `audiod`
+  killed, the supervisor stopped for 1 s, a revoke and a new grant, and 10 s without `OpenAudio`. The session went on, the
+  counts were exact and the music came back by itself each time. That run showed the repeated focus requests (§8); the rule
+  for them is newer and has only met the scripted phone. Draft 2 has not run over Wi-Fi with a real phone.
 - **Known limit: the supervisor still waits inside some calls**, and the sound waits with it. It doesn't serve
   `AudioControl` or the relay meanwhile. Nothing is lost: the relay keeps at least 1 s (§2.3), and `audiod`'s depth covers it
   or the sound stops for that long.

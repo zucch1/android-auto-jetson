@@ -668,6 +668,36 @@ TEST(AudioBus, ANewSessionWaitsForTheOldEndpoint) {
     }
 }
 
+// What the old session didn't send makes room at once, however long its audiod drains.
+TEST(AudioBus, AnOldEndpointHoldsOnlyWhatItGot) {
+    Rig rig;
+    const auto grant = rig.grant();
+    const auto session = rig.begin();
+    auto audiod = rig.attached(grant, session);
+    for (int i = 0; i < 20; ++i) EXPECT_TRUE(rig.say(kMedia, 4800)); // it reads none of it
+    rig.settle();
+    rig.hang_up();
+    const auto next = rig.begin();
+    const auto sent = number(rig.totals(grant), "media.held");
+    EXPECT_GT(sent, 0U);
+    EXPECT_LT(sent, 48'000U);
+    for (int i = 0; i < 10; ++i) EXPECT_TRUE(rig.say(kMedia, 4800));
+    auto totals = rig.totals(grant);
+    EXPECT_EQ(totals.at("media.overflow"), "0");
+    EXPECT_EQ(number(totals, "media.held"), sent + 48'000);
+    EXPECT_EQ(number(totals, "media.aa_cancel"), 96'000 - sent);
+    EXPECT_TRUE(rig.until([&] { audiod.read(); return audiod.eof; }));
+    audiod.settle_all();
+    audiod.close();
+    EXPECT_TRUE(rig.confirm(grant, session));
+    EXPECT_TRUE(rig.until([&] { return rig.state() == "granted"; }));
+    totals = rig.totals(grant);
+    EXPECT_EQ(number(totals, "media.held"), 48'000U);
+    EXPECT_EQ(number(totals, "media.aa_cancel"), 96'000 - sent);
+    auto player = rig.attached(grant, next);
+    EXPECT_TRUE(rig.until([&] { player.read(); return player.heard[kMedia].size() == 48'000 * 4; }));
+}
+
 TEST(AudioBus, AudiodDiesAtEachStep) {
     for (const int step : {1, 2, 3}) {
         Rig rig;
@@ -929,6 +959,47 @@ TEST(AudioBus, Focus) {
     EXPECT_TRUE(rig.told().empty());
 }
 
+// An A26 repeats a gain that has no answer every 0.5 s (§8).
+TEST(AudioBus, ARepeatedFocusRequestIsTheSameOne) {
+    using Told = std::vector<std::pair<std::uint32_t, bool>>;
+    Rig rig;
+    const auto session = rig.begin();
+    const auto grant = rig.grant();
+    const auto repeat = [&](int times) {
+        for (; times > 0; --times) {
+            rig.skip(500ms);
+            rig.ask(1);
+        }
+        rig.settle();
+    };
+    rig.ask(1);
+    const auto id = rig.signal("AudioFocusRequested").focus_request;
+    repeat(2); // the controller needs a second
+    EXPECT_TRUE(rig.told().empty());
+    EXPECT_TRUE(rig.controller->reply_audio_focus(kIncarnation, rig.registration, session, grant, id, 1));
+    EXPECT_EQ(rig.told(), (Told{{1, false}}));
+
+    rig.ask(1); // a new one, since the last was answered
+    EXPECT_EQ(rig.signal("AudioFocusRequested").focus_request, id + 1);
+    repeat(3);
+    EXPECT_TRUE(rig.told().empty());
+    rig.skip(500ms); // 2 s after the first time it asked
+    EXPECT_TRUE(rig.until([&] { const std::scoped_lock held{rig.lock}; return !rig.focus.empty(); }));
+    EXPECT_EQ(rig.told(), (Told{{5, false}}));
+
+    rig.ask(1);
+    rig.ask(2); // another type is another request
+    EXPECT_EQ(rig.signal("AudioFocusRequested").focus_request, id + 2);
+    EXPECT_EQ(rig.signal("AudioFocusRequested").focus_request, id + 3);
+    rig.ask(2);
+    rig.ask(4);
+    EXPECT_EQ(rig.signal("AudioFocusRequested").focus_type, 4U);
+    EXPECT_EQ(rig.told(), (Told{{3, false}}));
+    const auto totals = rig.totals(grant);
+    EXPECT_EQ(totals.at("focus.requests"), "5"); // as many as there were signals
+    EXPECT_EQ(totals.at("focus.timeouts"), "1");
+}
+
 // 3 stops the phone's player until someone presses play, 5 until a gain (§8).
 TEST(AudioBus, ARevokeOnlyPausesUnlessThePhoneWasStopped) {
     using Told = std::vector<std::pair<std::uint32_t, bool>>;
@@ -968,6 +1039,61 @@ TEST(AudioBus, ClockJumpsSplitStreams) {
     const auto totals = rig.totals(grant);
     EXPECT_EQ(totals.at("guidance.suspected"), "1");
     EXPECT_EQ(totals.at("guidance.suspected_ms"), "100");
+}
+
+// A stream can begin without a stamp. Only what runs on may keep its time.
+TEST(AudioBus, NoStampAfterDroppedSound) {
+    Rig rig;
+    auto grant = rig.grant();
+    const auto session = rig.begin();
+    auto audiod = rig.attached(grant, session);
+    for (int i = 0; i < 21; ++i) EXPECT_TRUE(rig.say(kMedia, 4800)); // one too many
+    EXPECT_TRUE(rig.until([&] { audiod.read(); return audiod.streams.size() == 1 && audiod.streams.begin()->second.end == 6; }));
+    audiod.present_all();
+    audiod.settle_all();
+    EXPECT_TRUE(rig.until([&] { return number(rig.totals(grant), "media.held") == 0; }));
+    EXPECT_TRUE(rig.say(kMedia, 2048, 0));
+    EXPECT_TRUE(rig.say(kGuidance, 1024));
+    EXPECT_TRUE(rig.until([&] { audiod.read(); return audiod.streams.size() == 3 && audiod.heard[kGuidance].size() == 2048; }));
+    EXPECT_EQ(std::next(audiod.streams.begin())->second.epoch, 0U);
+    EXPECT_EQ(audiod.streams.rbegin()->second.epoch, 1U);
+
+    EXPECT_TRUE(rig.revoke(grant));
+    EXPECT_TRUE(rig.say(kMedia, 2048)); // ungranted
+    EXPECT_TRUE(rig.until([&] { audiod.read(); return audiod.eof; }));
+    audiod.settle_all();
+    audiod.close();
+    EXPECT_TRUE(rig.confirm(grant, session));
+    EXPECT_TRUE(rig.until([&] { return rig.state() == "idle"; }));
+    grant = rig.grant();
+    auto next = rig.attached(grant, session);
+    for (const Byte role : {kMedia, kGuidance, kSystem}) EXPECT_TRUE(rig.say(role, 1024, 0));
+    EXPECT_TRUE(rig.until([&] { next.read(); return next.streams.size() == 3 && next.heard[kSystem].size() == 2048; }));
+    for (const auto& [id, stream] : next.streams) EXPECT_EQ(stream.epoch, 0U) << id;
+    EXPECT_EQ(rig.state(), "active");
+}
+
+TEST(AudioBus, AClockJumpInDroppedSoundEndsTheStreamOnce) {
+    for (const std::uint64_t us : {std::uint64_t{1'000'000}, std::uint64_t{90'000'000}}) {
+        Rig rig;
+        const auto grant = rig.grant();
+        auto audiod = rig.attached(grant, rig.begin());
+        EXPECT_TRUE(rig.say(kSystem, 320, 50'000'000));
+        for (std::uint64_t i = 0; i < 20; ++i) EXPECT_TRUE(rig.say(kMedia, 4800, 50'000'000 + i * 100'000));
+        EXPECT_TRUE(rig.say(kMedia, 4800, us)); // no room
+        EXPECT_TRUE(rig.say(kMedia, 4800, us + 500'000));
+        EXPECT_TRUE(rig.until([&] { audiod.read(); return audiod.streams.size() == 2 && audiod.streams.rbegin()->second.end != 0; }));
+        EXPECT_EQ(audiod.streams.rbegin()->second.end, 6U);
+        EXPECT_EQ(audiod.streams.begin()->second.end, 0U); // it has seen no jump
+        const auto totals = rig.totals(grant);
+        EXPECT_EQ(totals.at("media.suspected"), "0");
+        EXPECT_EQ(totals.at("media.overflow"), "9600");
+        // The other role finds the jump in its own sound.
+        EXPECT_TRUE(rig.say(kSystem, 320, us + 600'000));
+        EXPECT_TRUE(rig.until([&] { audiod.read(); return audiod.streams.size() == 3; }));
+        EXPECT_EQ(audiod.streams.begin()->second.end, us < 50'000'000 ? 4U : 5U);
+        EXPECT_EQ(audiod.streams.rbegin()->second.epoch, us < 50'000'000 ? 2U : 1U);
+    }
 }
 
 TEST(AudioBus, ManyPromptsStayReadable) {

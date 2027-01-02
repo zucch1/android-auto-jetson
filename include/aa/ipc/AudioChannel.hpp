@@ -123,7 +123,7 @@ class Ledger {
     bool knows(Byte role, U64 epoch) const;
     void retire();         // cancels streams that never started, and lets audiod cancel the others
     bool next_session();   // once the started streams settled. Keeps ids, totals and waiting streams
-    void shutdown_write(); // after shutdown(SHUT_WR), final reports may omit END
+    void shutdown_write(); // after shutdown(SHUT_WR). Cancels what was not sent, and final reports may omit END
     void close(U64 intent_stream = 0, U64 intent_end = 0); // after last report, or worker death
   private:
     struct Entry : Stream {
@@ -134,6 +134,7 @@ class Ledger {
         U64 latest{}, epoch{};
     };
     void fold(U64 id);
+    void cancel_unsent(Entry &, U64 sent); // all that was submitted after `sent`
     U64 capacity_;
     bool retiring_{}, shutdown_{};
     U64 highest_{};

@@ -76,7 +76,7 @@ public:
     void flush() {
         while (!waiting_.empty() && send(waiting_.front().first, waiting_.front().second)) waiting_.pop_front();
     }
-    // Only the newest focus answer matters.
+    // Of each kind only the newest matters.
     void drop_waiting(AudioRelayHeader::Kind kind) {
         std::erase_if(waiting_, [&](const auto& entry) { return entry.first.kind == kind; });
     }
@@ -185,6 +185,7 @@ public:
 
 private:
     void put(const AudioRelayHeader& header, ipc::audio::Bytes pcm = {}) {
+        socket_.flush(); // the supervisor may have caught up since
         if (socket_.waiting() >= kMaxWaiting) {
             refused_ = ErrorCode::ipc_queue_full;
             return;
@@ -265,6 +266,7 @@ private:
             if (control_.deliver(session, role, in.phone_us, message.pcm, now,
                                  Clock::time_point{Clock::duration{in.arrival_ns}})) break;
             if (!session) break; // refused already
+            socket_.drop_waiting(AudioRelayHeader::refuse);
             socket_.put({.kind = AudioRelayHeader::refuse, .link = in.link});
             settle();
             break;

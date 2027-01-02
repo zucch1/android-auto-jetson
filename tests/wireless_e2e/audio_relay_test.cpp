@@ -165,6 +165,22 @@ TEST(AudioRelay, AStuckSupervisorHoldsUpNobodyAndEndsTheSessionInTheEnd) {
     EXPECT_EQ(r.ungranted(), "0");
 }
 
+TEST(AudioRelay, ASupervisorThatCaughtUpInTimeCostsNothing) {
+    Relay r;
+    const auto grant = r.grant();
+    r.turn();
+    // The worker's own queue is full, and the next message finds the socket empty.
+    std::uint64_t sent = 0, room = 0;
+    for (Relay probe; !probe.worker.failure(); ++room) (void)probe.say();
+    for (; sent < room - 2; ++sent) ASSERT_TRUE(r.say());
+    while (!r.worker.failure() && sent < room - 1) ASSERT_TRUE((++sent, r.say()));
+    r.supervisor.poll(1000);
+    for (int i = 0; i < 3; ++i, ++sent) ASSERT_TRUE(r.say());
+    EXPECT_FALSE(r.worker.failure());
+    for (int i = 0; i < 20; ++i) r.turn();
+    EXPECT_EQ(r.totals(grant).at("media.submitted"), std::to_string(sent * 2048));
+}
+
 TEST(AudioRelay, WhatADeadWorkerHandedOverIsCountedBeforeItsSessionEnds) {
     Relay r;
     const auto grant = r.grant();
@@ -210,6 +226,32 @@ TEST(AudioRelay, TheSupervisorRefusesALinkOnce) {
     EXPECT_EQ(header.kind, Header::refuse);
     EXPECT_LT(::recv(end.get(), &header, sizeof header, MSG_DONTWAIT), 0);
     EXPECT_GE(r.supervisor.descriptor(), 0);
+}
+
+TEST(AudioRelay, AtMostOneRefusalWaits) {
+    using Header = aa::tools::AudioRelayHeader;
+    Relay r;
+    const auto end = r.supervisor.open();
+    constexpr std::uint64_t kLinks = 3000;
+    const std::vector<std::byte> bad(sizeof(Header) + 3); // half a frame
+    for (std::uint64_t link = 1; link <= kLinks; ++link) {
+        const Header begin{.kind = Header::begin, .link = link}, sound{.kind = Header::deliver, .role = 1, .link = link};
+        auto bytes = bad;
+        std::memcpy(bytes.data(), &sound, sizeof sound);
+        ASSERT_EQ(::send(end.get(), &begin, sizeof begin, 0), 48);
+        ASSERT_EQ(::send(end.get(), bytes.data(), bytes.size(), 0), static_cast<ssize_t>(bytes.size()));
+        r.supervisor.poll();
+    }
+    Header header;
+    const auto read = [&] { return ::recv(end.get(), &header, sizeof header, MSG_DONTWAIT) == 48; };
+    std::uint64_t in_socket = 0;
+    while (read()) ++in_socket;
+    EXPECT_LT(in_socket, kLinks);
+    r.supervisor.poll();
+    ASSERT_TRUE(read());
+    EXPECT_EQ(header.kind, Header::refuse);
+    EXPECT_EQ(header.link, kLinks);
+    EXPECT_FALSE(read());
 }
 
 TEST(AudioRelay, AMessageOfTheWrongSizeClosesIt) {
@@ -326,6 +368,38 @@ TEST(ScriptedPhone, SendsPastItsWindowAndNeedsPlayAfterALoss) {
     EXPECT_EQ(within(60ms, false), 0U);
     voices.focus(1, false);
     EXPECT_GE(within(100ms, false), 1U);
+}
+
+TEST(ScriptedPhone, RepeatsAGainAndGivesUp) {
+    scripted::Voices voices{{1, 2, 3}, [](const std::string&) {}};
+    int sound{}, asked{};
+    const auto receive = [&](std::uint8_t channel, const std::vector<std::byte>&) {
+        sound += channel == 1;
+        asked += channel == 0;
+    };
+    voices.begin(receive);
+    auto now = Clock::now();
+    const auto run = [&](std::chrono::milliseconds time) {
+        sound = asked = 0;
+        for (const auto end = now + time; now < end; now += 5ms) voices.step(receive, now);
+    };
+    voices.focus(5, true);
+    voices.command("focus gain", receive, now);
+    run(1200ms);
+    EXPECT_EQ(asked, 2);
+    voices.focus(5, false); // any answer will do
+    run(700ms);
+    EXPECT_EQ(asked, 0);
+    voices.command("focus gain", receive, now);
+    EXPECT_EQ(asked, 1);
+    run(6000ms);
+    EXPECT_EQ(asked, scripted::Voices::kRepeats);
+    voices.focus(1, true); // too late
+    run(100ms);
+    EXPECT_EQ(sound, 0);
+    voices.command("play", receive, now);
+    run(100ms);
+    EXPECT_GT(sound, 0);
 }
 
 TEST(AudioRelay, TheHandoffChannelBringsTheWorkersEnd) {

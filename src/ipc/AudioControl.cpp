@@ -168,8 +168,12 @@ bool AudioControl::deliver(std::uint64_t session, Byte role, std::uint64_t phone
     item.arrival = ns(std::min(now, arrived));
     item.frames = static_cast<U32>(pcm.size() / frame_bytes(role));
     const bool current = session_ && session == session_;
+    // Only an open stream goes on without a stamp of its own, and sound that is
+    // thrown away moves no clock.
+    auto clock = clock_;
+    if (!live() || !flow_->lanes[role].open) clock.stop(role);
     if (current) {
-        const auto timing = clock_.stamp(role, phone_us, item.arrival, item.frames);
+        const auto timing = clock.stamp(role, phone_us, item.arrival, item.frames);
         if (!timing) return false;
         item.timing = *timing;
     }
@@ -177,6 +181,14 @@ bool AudioControl::deliver(std::uint64_t session, Byte role, std::uint64_t phone
         ungranted_[role] += item.frames;
         return true;
     }
+    auto& lane = flow_->lanes[role];
+    const bool goes_on = lane.open && !item.timing.reset && !item.timing.reason;
+    if (!record().ledger.submit(role, goes_on ? lane.streams.back().id : next_stream_, item.frames)) {
+        end_stream(role, 6); // it was counted as overflow
+        send();
+        return true;
+    }
+    clock_ = clock;
     if (item.timing.reset)
         for (Byte other = 1; other <= 3; ++other) end_stream(other, 4);
     else if (item.timing.reason)
@@ -185,24 +197,17 @@ bool AudioControl::deliver(std::uint64_t session, Byte role, std::uint64_t phone
         ++record().stats[role].suspected;
         record().stats[role].suspected_ns += item.timing.gap;
     }
-    auto& lane = flow_->lanes[role];
-    if (!record().ledger.submit(role, lane.open ? lane.streams.back().id : next_stream_, item.frames)) {
-        end_stream(role, 6); // it was counted as overflow
-    } else {
-        if (!lane.open) lane.streams.emplace_back().id = next_stream_++;
-        lane.open = true;
-        for (const Byte byte : pcm) lane.memory[lane.written++ % lane.memory.size()] = byte;
-        item.id = next_delivery_++;
-        lane.streams.back().deliveries.push_back(item);
-    }
+    if (!lane.open) lane.streams.emplace_back().id = next_stream_++;
+    lane.open = true;
+    for (const Byte byte : pcm) lane.memory[lane.written++ % lane.memory.size()] = byte;
+    item.id = next_delivery_++;
+    lane.streams.back().deliveries.push_back(item);
     send();
     return true;
 }
 
 void AudioControl::stop(std::uint64_t session, Byte role) {
-    if (!session_ || session != session_ || !valid_role(role)) return;
-    clock_.stop(role);
-    if (!live()) return;
+    if (!session_ || session != session_ || !valid_role(role) || !live()) return;
     end_stream(role, 1);
     send();
 }
@@ -493,10 +498,12 @@ void AudioControl::flush_focus() {
 
 void AudioControl::phone_focus(std::uint64_t session, std::uint32_t type, Time now) {
     if (!session_ || session != session_ || type < 1 || type > 4) return;
+    // A phone that got no answer yet repeats itself. That is the same request.
+    if (request_ && request_->type == type) return;
     request_.reset();
     const U64 id = next_request_++;
     if (live()) ++record().requests;
-    if (live() && type != kRelease) request_ = FocusRequest{id, now + kFocusLimit};
+    if (live() && type != kRelease) request_ = FocusRequest{id, type, now + kFocusLimit};
     else say(type == kRelease ? kLoss : kLossTransient, false);
     emit_(AudioFocusRequested{{}, {}, {}, session_, live() ? flow_->grant : 0, id, type});
 }

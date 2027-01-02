@@ -38,6 +38,10 @@ public:
     static constexpr Micros kPhoneBuffer{341'000};
     // It sends the next delivery without a credit this long after the last one.
     static constexpr Micros kImpatience{400'000};
+    // It repeats a gain that got no answer this often, and then gives up as after
+    // `loss`. Whether it repeats the other types too is not known.
+    static constexpr Micros kAskAgain{500'000};
+    static constexpr int kRepeats = 10;
 
     // `channels`: media, guidance, system.
     Voices(std::array<std::uint8_t, 3> channels, Say say) : say_(std::move(say)) {
@@ -67,18 +71,29 @@ public:
         // up, and no gain brings it back until someone presses play.
         focused_ = state == 1 || state == 2 || state == 4 || state == 6;
         if (state == 3) pressed_ = false;
+        unanswered_ = 0;
     }
-    void step(const Receive& receive) {
-        const auto now = std::chrono::duration_cast<Micros>(std::chrono::steady_clock::now() - start_);
+    void step(const Receive& receive, Time at = std::chrono::steady_clock::now()) {
+        const auto now = std::chrono::duration_cast<Micros>(at - start_);
+        if (unanswered_ && now - asked_ >= kAskAgain) {
+            if (unanswered_ <= kRepeats) {
+                request(1, receive);
+                asked_ = now;
+                ++unanswered_;
+            } else {
+                unanswered_ = 0;
+                pressed_ = false;
+            }
+        }
         for (auto& voice : voices_) speak(voice, now, receive);
     }
 
     // One command per line (docs/scripted-phone.md).
-    void command(std::string_view line, const Receive& receive) {
+    void command(std::string_view line, const Receive& receive, Time at = std::chrono::steady_clock::now()) {
         const auto split = line.find(' ');
         const auto name = line.substr(0, split);
         const auto rest = split == std::string_view::npos ? std::string_view{} : line.substr(split + 1);
-        const auto now = std::chrono::duration_cast<Micros>(std::chrono::steady_clock::now() - start_);
+        const auto now = std::chrono::duration_cast<Micros>(at - start_);
         const auto value = number(rest);
         bool ok = true;
         if (name == "stall" && value && *value > 0) {
@@ -89,10 +104,10 @@ public:
             constexpr std::array<std::string_view, 4> types{"gain", "transient", "duck", "release"};
             const auto type = std::find(types.begin(), types.end(), rest);
             ok = type != types.end();
-            if (ok) ask(static_cast<int>(type - types.begin()) + 1, receive);
+            if (ok) ask(static_cast<int>(type - types.begin()) + 1, now, receive);
         } else if (name == "play" && rest.empty()) {
             pressed_ = true;
-            if (!focused_) ask(1, receive);
+            if (!focused_) ask(1, now, receive);
         } else if (name == "prompt" && (rest == "guidance" || rest == "system")) {
             auto& voice = voices_[rest == "guidance" ? 1 : 2];
             if (!voice.open) voice.next = now;
@@ -134,7 +149,12 @@ private:
         return value;
     }
 
-    static void ask(int focus, const Receive& receive) {
+    void ask(int focus, Micros now, const Receive& receive) {
+        request(focus, receive);
+        asked_ = now;
+        unanswered_ = focus == 1 ? 1 : 0;
+    }
+    static void request(int focus, const Receive& receive) {
         receive(0, {std::byte{0}, std::byte{18}, std::byte{8}, static_cast<std::byte>(focus)});
     }
 
@@ -204,7 +224,8 @@ private:
     Say say_;
     bool focused_{true}, pressed_{true};
     Time start_{};
-    Micros stalled_{}, jump_{};
+    int unanswered_{}; // times that it asked for the gain
+    Micros asked_{}, stalled_{}, jump_{};
     std::array<Voice, 3> voices_{{
         {"media", 48000, 2, 2048, 500, {}, {}},
         {"guidance", 16000, 1, 1024, 1000, Ms{1920}, Ms{5000}, Ms{1000}},
