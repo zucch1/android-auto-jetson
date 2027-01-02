@@ -97,6 +97,8 @@ public:
     [[nodiscard]] bool active() const noexcept { return link_.has_value(); }
     // The phone waits for a credit.
     [[nodiscard]] bool owes() const noexcept { return !unpaid_.empty() || !credits_.empty(); }
+    // poll() is due soon: a link is up, or an old endpoint is still retiring.
+    [[nodiscard]] bool pending() const noexcept { return active() || control_.has_endpoint(); }
 
 private:
     using Focus = std::pair<std::uint32_t, bool>;
