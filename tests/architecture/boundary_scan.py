@@ -44,7 +44,7 @@ FAMILIES: dict[str, re.Pattern[str]] = {
     "bluez": re.compile(r"^bluetooth/"),
     "networkmanager": re.compile(r"^(?:NetworkManager\.h$|libnm/|nm-\w)"),
     "aasdk": re.compile(r"^aasdk/"),
-    "protobuf": re.compile(r"^google/protobuf/"),
+    "protobuf": re.compile(r"^(?:google/protobuf/|aap_protobuf/|.*\.pb\.h$)"),
     "openssl": re.compile(r"^openssl/"),
 }
 
