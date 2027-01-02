@@ -1,6 +1,6 @@
 # Audio handoff: Android Auto's separate streams to infotainment's `audiod` (#235, #269)
 
-> **Status: draft. Nothing here is implemented or frozen.** The transport, our registration-bound `AF_UNIX`
+> **Status: draft. The §11 PR 1 library and silent consumer exist. No receiver offers this yet.** The transport, our registration-bound `AF_UNIX`
 > `SOCK_SEQPACKET` socket, is **provisional until the loopback bench verdict**
 > ([#557](https://github.com/zucch1/android-auto-jetson/pull/557)). The contract is **frozen only after one external
 > line capture** passes on it (§12). Until then a receiver offers it only under a draft key (§2).
@@ -135,7 +135,10 @@ live grant (RH §4.3 point 6), and withholding credits here would stall the sess
 ## 3. Records
 
 One `SOCK_SEQPACKET` packet is one record. **All integers are little-endian and unsigned.** Reserved fields are zero.
-The sizes are exact.
+The sizes are exact. Counters, ids and time ranges never wrap. The three ATTACH ids are nonzero.
+On the wire a delivery id rises on its first appearance (START or the first PCM of a later delivery).
+All its blocks repeat the same id and phone stamp. START and its first PCM agree on time and stamp.
+Within a stream the epoch stays fixed, including epoch 0, and known content ranges touch.
 
 **EOF.** Nobody may send an empty record. Any read of 0 bytes ends the endpoint, as EOF does. Linux can deliver an
 empty record that looks the same, but nothing is freed wrongly by it: release still needs infotainment's proof.
@@ -220,6 +223,8 @@ or refuses.
   observed.
 - `cancelled` above 0 is legal only after END with reason 2 or 3, after EOF, or once AA has started to retire the
   endpoint. Otherwise it is a fault.
+- Clear both observation times when bit 0 is clear. Observing requires at least one presented frame.
+  Once cancellation begins, presented and unknown cannot advance past the cancelled suffix.
 - Send one per playing role at least every 50 ms.
 - **The final bit settles the stream.** It is legal once END or EOF was read and the three counts add up to every
   frame received, which after END is END's `first`. Nothing may follow for that stream.
@@ -247,7 +252,8 @@ or refuses.
 | 0, 8 | 8 each | `content_from`, `content_to` (ns, half-open) |
 | 16, 24 | 8 each | `speaker_from`, `speaker_to` (ns, device delay included) |
 
-Segments are in order and don't overlap, each at most 5 s long, with a slope (speaker ÷ content) of 0.9–1.1.
+For both POSITION and SCHEDULE, a valid interval has positive length. With no segments, clear *more*.
+Segments are in order and don't overlap on either axis, each at most 5 s long on both axes, with a slope (speaker ÷ content) of 0.9–1.1.
 
 ### 3.3 Limits
 
@@ -305,25 +311,38 @@ Clock drift shows up only in the slope of SCHEDULE. Never compare content time w
 | Picture | Its stamp plus the constant |
 | First delivery of a stream | Begins at its stamp plus the constant |
 | Every later delivery | Begins exactly where the one before ended |
-| End of a delivery | Begin + `frames ÷ rate` + correction. The correction pulls the next begin toward the next stamp, by at most 0.5 % of this delivery's length |
+| End of a delivery | Begin + `frames ÷ rate` + correction. Use this delivery's mapped stamp minus its begin, clamped to ±0.5 % of its nominal length |
 | Records of one delivery | Split its span in proportion to frames, rounded down. `content_ns` and `content_span_ns` say where each begins and ends |
 | A frame inside a record | Linear between the two |
+
+In integer ns, floor the nominal duration and the magnitude limit (nominal divided by 200).
+For offset `i` in a delivery of `n` frames and corrected duration `d`, the boundary is
+`begin + floor(i × d / n)`. Subtract adjacent boundaries for record spans. Rounding each span
+independently loses time. A decoder can reject a timed record outside its nominal duration
+by more than 0.5 % plus 2 ns for rounding.
 
 So the map has no overlaps and no holes within a stream, and `audiod` uses the written boundaries for SCHEDULE instead
 of the nominal length. AA knows the error of a delivery's own stamp when it writes its end, and that is the correction
 it uses. The pull is needed because the sound's sample clock may drift from the phone's stamps over hours. It is small
 because the A26's audio stamps jitter by up to 19 ms (`AudioRenderWorker.hpp`).
 
-**Jumps.** The limit is 40 ms between a stamp and the count, or the picture before. Two stamps with opposite jitter
+**Jumps.** For running audio, compare each mapped stamp with the counted begin. A difference
+strictly above 40 ms is a jump. For video only a backward step over 40 ms from the previous stamped
+picture counts. Forward spacing can simply mean a low frame rate. Two stamps with opposite jitter
 differ by up to 38 ms. The limit is a diagnosis, not a proof that nothing is missing: jitter can hide one lost
-delivery of 42.7 ms. The code has the same number (`kMappedPhoneJumpNs`), but only for telemetry.
+delivery of 42.7 ms. Standalone uses the same number (`kMappedPhoneJumpNs`) for telemetry.
+The r1, r4 and r6 fixtures record arrival intervals only. With synthetic 2048-frame stamps the 40 ms
+test gives zero jumps over 42,666, 42,578 and 42,580 deliveries respectively. Arrival intervals reach
+244, 239 and 267 ms. They cannot stand in for phone stamps or validate real stamp jitter.
 
 - **Forward:** END 5 and a new stream at the new stamp, same epoch.
 - **Backward**, in audio or video: END 4 on all roles. The stamp and arrival of the channel that stepped fix the new
   constant and a new epoch. Every other channel has unknown time until one of its stamps plus the new constant lies
   within 250 ms of that message's arrival, however long that takes.
 - **The constant is fixed anew** if the channel that stepped later arrives over 250 ms ahead of it (its first message
-  was late), or if another channel steps back and still doesn't fit.
+  was late), or if another channel steps back over 40 ms from
+  its last accepted phone stamp and still doesn't fit. This arrival check applies after a backward step.
+  Ordinary jitter in the initial epoch never moves the anchor.
 - **A new stream** in the same role and epoch never begins before the content end of the one before. Its begin is
   moved up to there.
 - **No stamp** (`phone_us` 0) in a running stream: the count goes on without correction.
@@ -429,8 +448,13 @@ so everything the phone may still send already has room. The rest stays owed unt
 returns it (§7.1). Neither budget depends on the real `max_payload`, so AA reserves both at `GrantResource`. It
 creates a START only together with the first delivery.
 
-**Small deliveries can't deadlock this.** Even with one frame each they reach the record limit at 339 ms of media or 1
-s of voice, above the largest start depth. And `audiod` must start a stream as soon as it holds its depth, **or**
+Charge each delivery in consecutive 1024-byte chunks with a possible shorter tail. Release each
+charge once its last frame settles, and both START/END charges at final settlement of the stream.
+The 64-stream limit counts STARTs sent and still unsettled. A queued start consumes memory and
+record budget while waiting for a slot.
+
+**Small deliveries can't deadlock this.** Even with one frame each they reach the record limit at about 339 ms of media or 1
+s of voice in a continuous stream, above the largest start depth. And `audiod` must start a stream as soon as it holds its depth, **or**
 nothing has arrived for the length of the depth, or END was read.
 
 | | USB | Wi-Fi |
@@ -450,7 +474,8 @@ nothing has arrived for the length of the depth, or END was read.
   bytes. If `audiod` doesn't read, all of it is in AA. If it reads at once, all of it is in `audiod`. AA reserves it
   at `GrantResource`, `audiod` before ATTACH, and `audiod` must always accept that much.
 - **No discard.** While the grant lives, neither side throws sound away, whatever the stall.
-- **`pressure` comes before credits stop:** when either budget has used three quarters of what it can use.
+- **`pressure` comes before credits stop:** at three quarters of either budget after subtracting its window
+  reservation. At 2000 ms with four voice credits that means 900 ms, before the 1200 ms threshold.
   If the stall goes on, the controller should retire the grant now, while every lost frame can still be counted.
 - **Once a credit was withheld, sound may be lost in the phone.** From then on `GetGrant` shows `phone_loss=possible`
   for the role, size unknown, and `withheld_ms`, even if no later stamp shows a gap (§6.3).
@@ -466,6 +491,7 @@ AA counts a frame as `submitted` before it returns any credit for it. For every 
 
 ```text
 live:     submitted = presented + unknown + held
+retiring: submitted = presented + unknown + discarded + held
 retired:  submitted = presented + unknown + discarded
 ```
 
@@ -698,6 +724,9 @@ Each PR that touches D-Bus updates the XML, the integration contract and its che
 stay until PR 4 removes the prototype.
 
 ### PR 1. Wire format, counting and clock
+
+See the [silent consumer and independent socket example](../tools/audio-consumer/README.md).
+The tests read the two hex vectors directly from §3.4.
 
 - **Code:** `include/aa/ipc/AudioChannel.hpp` and `src/ipc/audio/` with the records, the credit rule, the ledger with
   folding, and the content clock. No D-Bus and no process uses it yet. Also `tools/audio-consumer/`, a small reference
