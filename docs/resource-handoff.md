@@ -483,6 +483,8 @@ sample count separately. A lost channel, an unexplained sample or a hole in a pr
   within 100 ms of starting sound, then require continuous validity. Errors are weighted by channel samples.
 - Measure steady delay against phone time independently for each role. More than 5 ms of change or a silent
   interruption outside a declared fault fails the drift check. A new anchor does not restart the measurement.
+  Each steady segment starts a new measurement, because its starting delay depends on its first arrivals. So in a
+  long run also compare the steady values in `latency.segments`: a delay that grows from one to the next is a finding.
 - Suspend schedule and position checks only from the declared fault to the first resumed sample. Both states must
   previously be known, become unknown within 100 ms (from running dry for a producer stall), and stay unknown
   until fresh evidence exists. A new forward schedule may precede sound. A position requires captured sound.
@@ -495,6 +497,9 @@ sample count separately. A lost channel, an unexplained sample or a hole in a pr
 - The `beyond_cap` challenge must exceed 700 ms and resume. Record that hold as `counted_failure` without
   failing the carrier verdict. Every other hold above 700 ms fails. This does not approve a recovery envelope
   under #247.
+- After an output stall the mixer waits 20 ms more before sound resumes, so that AA has the new schedule first.
+- `not_run` with a missing `segment_end` counts against the carrier until explained. A carrier that loses records
+  stops playback that way.
 
 With the bench built, recheck a directory saved by `--keep` without starting a sound server or changing the files:
 
