@@ -57,7 +57,10 @@ class Audiod:
         self.thread.start()
 
     def write(self, layout, *fields):
-        self.socket.sendall(layout.pack(*fields))
+        try:
+            self.socket.sendall(layout.pack(*fields))
+        except (BrokenPipeError, ConnectionResetError):
+            return  # AA is gone. What it sent before is still to be read.
         self.sent += 1
 
     def run(self):
@@ -73,7 +76,10 @@ class Audiod:
         self.socket.close()
 
     def take(self):
-        data = self.socket.recv(8273)
+        try:
+            data = self.socket.recv(8273)
+        except ConnectionResetError:
+            return True  # once, if AA closed with our reports unread (§3): read on
         if not data:
             return False
         (version, kind, role, flags, rate, channels, bits, frames, sequence, stream, delivery, first,
@@ -255,6 +261,20 @@ def refused(call, error):
         assert problem.get_dbus_name() == f'{RECEIVER}.Error.{error}', problem
     else:
         raise AssertionError(f'expected {error}')
+
+
+def receiver_dies():
+    """AA's process ends with ATTACH and reports unread. Its last records still count."""
+    aa, ours = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+    span = 480 * 10**9 // 48000
+    aa.send(HEADER.pack(3, 1, 1, 1, 48000, 2, 16, 0, 1, 1, 1, 0, 1, span, 1, 0, 0))
+    for index in range(8):
+        aa.send(HEADER.pack(3, 2, 1, 3, 48000, 2, 16, 480, index + 2, 1, index + 1, 480 * index, 1,
+                            span * (index + 1), 1, 0, span) + bytes(1920))
+    audiod = Audiod(ours.detach(), (1, 1, 1), 4096)
+    aa.close()
+    audiod.finish()
+    assert audiod.streams[1]['frames'] == 8 * 480
 
 
 def whole_life():
@@ -502,5 +522,5 @@ def test_grantor():
         assert '"event":"drained"' in grantor.stderr.read().replace(' ', '')
 
 
-{'life': whole_life, 'frames': every_frame, 'screen': screen_across_sessions,
+{'reset': receiver_dies, 'life': whole_life, 'frames': every_frame, 'screen': screen_across_sessions,
  'grantor': test_grantor}[sys.argv[5]]()

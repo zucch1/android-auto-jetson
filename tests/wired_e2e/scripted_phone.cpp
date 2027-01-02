@@ -403,6 +403,7 @@ int main(int argc, char **argv) try {
         const bool active = control.state().projection == ipc::ProjectionState::projecting;
         if (projection && (!active || selected != control.selected_session())) {
             projection.reset();
+            sound = nullptr;
             check(broker.release_connection(&video.value()));
             margins.end();
             policy.active_transport.reset();
@@ -427,6 +428,7 @@ int main(int argc, char **argv) try {
                 if (up && line == "reconnect") {
                     // The link drops. The next turn brings the same phone back.
                     projection.reset();
+                    sound = nullptr;
                     check(broker.release_connection(&video.value()));
                     margins.end();
                     policy.active_transport.reset();

@@ -99,7 +99,7 @@ if(NOT CMAKE_CROSSCOMPILING)
         "${Python3_EXECUTABLE}" "$<TARGET_FILE:aa-scripted-phone>"
         "${CMAKE_SOURCE_DIR}/tests/fixtures/media/h264_720p30_baseline_90f.h264")
     set_tests_properties(scripted_phone PROPERTIES TIMEOUT 45 SKIP_RETURN_CODE 77)
-    foreach(part life frames screen grantor)
+    foreach(part reset life frames screen grantor)
         add_test(NAME scripted_audio_${part} COMMAND dbus-run-session --
             "${Python3_EXECUTABLE}" -B "${CMAKE_SOURCE_DIR}/tests/wired_e2e/scripted_audio.py"
             "$<TARGET_FILE:aa-scripted-phone>"
