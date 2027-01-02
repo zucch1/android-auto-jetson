@@ -53,5 +53,5 @@ if(AA_XVFB_RUN AND AA_XAUTH)
         "$<TARGET_FILE:aa_quick_video_prototype_test>" --gtest_filter=UploadPixels.*)
     set_tests_properties(display_quick_video_upload_pixels PROPERTIES
         ENVIRONMENT "QT_QPA_PLATFORM=xcb;QT_QUICK_BACKEND=rhi;QSG_RHI_BACKEND=opengl;QSG_RENDER_LOOP=basic;LIBGL_ALWAYS_SOFTWARE=1;PULSE_SERVER=/nonexistent;PIPEWIRE_REMOTE=/nonexistent"
-        TIMEOUT 30)
+        TIMEOUT 60)
 endif()

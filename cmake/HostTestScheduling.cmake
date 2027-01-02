@@ -9,6 +9,8 @@ endif()
 # Real elapsed-time bounds, unlike deterministic timestamps in protocol fixtures.
 set(idle_host_tests
     input_sensors_memory
+    # Software OpenGL under Xvfb (#312) and receiver startup with private PipeWire.
+    display_quick_video_upload_pixels scripted_phone
     video_socket_bench video_socket_backpressure video_socket_stream video_socket_ownership
     audio_pipeline_route audio_pipeline_decode audio_pipeline_sink
     wired_receiver wired_receiver_stall wired_receiver_real_clock wired_deadline wired_recovery wired_e2e_idr_io
@@ -20,7 +22,8 @@ set(idle_host_tests
     dbus_contract_boundary system_helper_unit dummy_display_contract_render
     dummy_display_startup_readiness wireless_e2e_production wireless_e2e_composed_coordinator
     target_safety_acquire_blockers target_safety_acquire_integrity
-    target_safety_ceiling_budget target_safety_ceiling_guard target_safety_ceiling_stdin target_safety_ceiling_window
+    target_safety_ceiling_budget target_safety_ceiling_guard target_safety_ceiling_production
+    target_safety_ceiling_stdin target_safety_ceiling_window
     target_safety_diag_frames target_safety_diag_heartbeat target_safety_diag_writer
     target_safety_namespace
     target_safety_sizing_collector target_safety_sizing_rss_lifecycle
