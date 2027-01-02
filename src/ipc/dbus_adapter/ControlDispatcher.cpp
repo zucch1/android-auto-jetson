@@ -531,6 +531,57 @@ constexpr std::string_view kPropertiesInterface = "org.freedesktop.DBus.Properti
         return from_void(service.confirm_screen_retired(sender, incarnation.value(), number.value(),
                                                         attachment.value()));
     }
+    case dbus_contract::kOpenAudioIndex: {
+        const auto incarnation = cursor.read_u64();
+        const auto grant = cursor.read_u64();
+        const auto session = cursor.read_u64();
+        const auto version = cursor.read_u32();
+        const auto max_payload = cursor.read_u32();
+        if (!incarnation || !grant || !session || !version || !max_payload || !body_consumed(cursor)) {
+            return error_reply("org.freedesktop.DBus.Error.InvalidArgs", "malformed arguments");
+        }
+        auto opened = service.open_audio(sender, incarnation.value(), grant.value(), session.value(),
+                                         version.value(), max_payload.value());
+        return opened ? ok(std::move(opened.value()))
+                      : error_reply(error_name_for(opened.error().code()), opened.error().message());
+    }
+    case dbus_contract::kConfirmAudioRetiredIndex: {
+        const auto incarnation = cursor.read_u64();
+        const auto grant = cursor.read_u64();
+        const auto session = cursor.read_u64();
+        const auto proof = cursor.read_string();
+        if (!incarnation || !grant || !session || !proof || !body_consumed(cursor)) {
+            return error_reply("org.freedesktop.DBus.Error.InvalidArgs", "malformed arguments");
+        }
+        return from_void(service.confirm_audio_retired(sender, incarnation.value(), grant.value(),
+                                                       session.value(), proof.value()));
+    }
+    case dbus_contract::kReplyAudioFocusIndex: {
+        const auto incarnation = cursor.read_u64();
+        const auto registration = cursor.read_u64();
+        const auto session = cursor.read_u64();
+        const auto grant = cursor.read_u64();
+        const auto request = cursor.read_u64();
+        const auto state = cursor.read_u32();
+        if (!incarnation || !registration || !session || !grant || !request || !state ||
+            !body_consumed(cursor)) {
+            return error_reply("org.freedesktop.DBus.Error.InvalidArgs", "malformed arguments");
+        }
+        return from_void(service.reply_audio_focus(sender, incarnation.value(), registration.value(),
+                                                   session.value(), grant.value(), request.value(),
+                                                   state.value()));
+    }
+    case dbus_contract::kSetAudioFocusIndex: {
+        const auto incarnation = cursor.read_u64();
+        const auto grant = cursor.read_u64();
+        const auto session = cursor.read_u64();
+        const auto state = cursor.read_u32();
+        if (!incarnation || !grant || !session || !state || !body_consumed(cursor)) {
+            return error_reply("org.freedesktop.DBus.Error.InvalidArgs", "malformed arguments");
+        }
+        return from_void(service.set_audio_focus(sender, incarnation.value(), grant.value(),
+                                                 session.value(), state.value()));
+    }
     case dbus_contract::kAdoptBondedPhoneIndex: {
         const auto address = cursor.read_string();
         const auto adapter = cursor.read_string();

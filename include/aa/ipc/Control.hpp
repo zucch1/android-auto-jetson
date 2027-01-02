@@ -77,6 +77,10 @@ enum class ControlMethod {
     adopt_bonded_phone,
     lookup_phone,
     report_video_support,
+    open_audio,
+    confirm_audio_retired,
+    reply_audio_focus,
+    set_audio_focus,
 };
 
 // Stable wire names (the D-Bus introspection contract).
@@ -137,6 +141,10 @@ enum class ControlMethod {
     case ControlMethod::adopt_bonded_phone: return "AdoptBondedPhone";
     case ControlMethod::lookup_phone: return "LookupPhone";
     case ControlMethod::report_video_support: return "ReportVideoSupport";
+    case ControlMethod::open_audio: return "OpenAudio";
+    case ControlMethod::confirm_audio_retired: return "ConfirmAudioRetired";
+    case ControlMethod::reply_audio_focus: return "ReplyAudioFocus";
+    case ControlMethod::set_audio_focus: return "SetAudioFocus";
     }
     return {};
 }

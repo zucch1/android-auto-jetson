@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "../../tools/wired-receiver/VideoOutlet.hpp"
+#include "../../tools/wireless-receiver/AudioBaseline.hpp"
 #include "../../tools/wireless-receiver/ManagedVideo.hpp"
 #include "../../tools/wireless-receiver/ScreenBaseline.hpp"
 #include "../../tools/wireless-receiver/WiredWorker.hpp"
@@ -339,7 +340,7 @@ TEST(ManagedWiredWorker, ClearAndWithdrawalWaitForWorkerAndDiscardPeriodLimitedF
     }
 }
 
-TEST(ManagedWiredWorker, OrphanKeepsScreenUnprovenAfterSupervisorIsKilled) {
+TEST(ManagedWiredWorker, OrphanKeepsScreenAndAudioUnprovenAfterSupervisorIsKilled) {
     Scratch scratch;
     ASSERT_FALSE(scratch.path.empty());
     const auto script = scratch.path / "worker";
@@ -380,12 +381,20 @@ TEST(ManagedWiredWorker, OrphanKeepsScreenUnprovenAfterSupervisorIsKilled) {
     constexpr auto screen = aa::ipc::ResourceKind::screen;
     EXPECT_FALSE(baseline.poll(fresh, video, false));
     EXPECT_EQ(fresh.state_of(screen), aa::ipc::ResourceState::unproven);
+    EXPECT_FALSE(wr::AudioBaseline::poll(fresh, baseline.descriptor(), false));
+    EXPECT_EQ(fresh.state_of(aa::ipc::ResourceKind::audio), aa::ipc::ResourceState::unproven);
     EXPECT_EQ(::kill(-supervisor, SIGKILL), 0);
     EXPECT_GT(::waitpid(-supervisor, nullptr, 0), 0);
     EXPECT_EQ(::prctl(PR_SET_CHILD_SUBREAPER, previous), 0);
     EXPECT_FALSE(baseline.poll(fresh, video, true));
     EXPECT_TRUE(baseline.poll(fresh, video, false));
     EXPECT_EQ(fresh.state_of(screen), aa::ipc::ResourceState::idle);
+    // The same lease proves audio, once this process uses none itself.
+    EXPECT_FALSE(wr::AudioBaseline::poll(fresh, baseline.descriptor(), true));
+    EXPECT_EQ(fresh.state_of(aa::ipc::ResourceKind::audio), aa::ipc::ResourceState::unproven);
+    EXPECT_TRUE(wr::AudioBaseline::poll(fresh, baseline.descriptor(), false));
+    EXPECT_EQ(fresh.state_of(aa::ipc::ResourceKind::audio), aa::ipc::ResourceState::idle);
+    EXPECT_TRUE(wr::AudioBaseline::poll(fresh, -1, true)); // proven stays proven
 }
 
 TEST(ManagedWiredWorker, UnacknowledgedWithdrawalReapsTheWorker) {

@@ -162,8 +162,10 @@ void ResourceGrantCore::record_retired(core::ConsumerId registration, ResourceKi
             return;
         }
     }
-    if (it->entries.size() >= kMaxHistoryPerRegistration) {
-        it->entries.pop_front();
+    const auto same = [&](const RetiredGrant& entry) { return entry.resource == kind; };
+    if (std::count_if(it->entries.begin(), it->entries.end(), same) >=
+        static_cast<std::ptrdiff_t>(kMaxHistoryPerRegistration)) {
+        it->entries.erase(std::find_if(it->entries.begin(), it->entries.end(), same));
     }
     it->entries.push_back(
         RetiredGrant{registration, kind, grant, final_state, std::string{reason}});
@@ -759,6 +761,8 @@ void ResourceGrantCore::on_registration_ended(core::ConsumerId registration,
         } else if (s.state == ResourceState::granted || s.state == ResourceState::acquiring ||
                    s.state == ResourceState::active) {
             start_revoke(s, deadline, "registration_ended", "registration_ended", now);
+        } else if (s.state == ResourceState::revoking && deadline < s.deadline) {
+            s.deadline = deadline; // the earliest one counts, as in ReleaseAll
         }
     }
 }
@@ -856,7 +860,8 @@ bool ResourceGrantCore::confirm_acquired(const OperationFence& fence, Clock::tim
 }
 
 core::Result<OperationFence> ResourceGrantCore::end_use(const OperationFence& fence,
-                                                        Clock::time_point now) {
+                                                        Clock::time_point now,
+                                                        std::string_view reason) {
     poll_deadlines(now);
     auto& s = slot(fence.grant.resource);
     if (fence.grant.incarnation != incarnation_ ||
@@ -873,7 +878,7 @@ core::Result<OperationFence> ResourceGrantCore::end_use(const OperationFence& fe
     // Fail-closed: an absent proof hook never counts as proven cleanup.
     RetireOutcome outcome = RetireOutcome::pending;
     if (hooks_ != nullptr && hooks_->handles(s.kind)) {
-        outcome = hooks_->begin_retire(retire_fence, "session_ended");
+        outcome = hooks_->begin_retire(retire_fence, reason);
     }
     if (s.kind == ResourceKind::screen && screen_.retiring_attachment != 0 &&
         outcome != RetireOutcome::unproven) {
@@ -889,7 +894,7 @@ core::Result<OperationFence> ResourceGrantCore::end_use(const OperationFence& fe
         s.held_hardware = false;
         s.use_cleanup_pending = false;
         s.pending_retire_operation = 0;
-        emit(s.owner, s.kind, s.grant, ResourceState::granted, "session_ended");
+        emit(s.owner, s.kind, s.grant, ResourceState::granted, reason);
         return retire_fence;
     }
     if (outcome == RetireOutcome::unproven) {

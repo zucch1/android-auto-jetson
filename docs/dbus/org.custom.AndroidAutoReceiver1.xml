@@ -21,7 +21,7 @@
 -->
 <node name="/org/custom/AndroidAutoReceiver">
   <interface name="org.custom.AndroidAutoReceiver1">
-    <annotation name="org.custom.AndroidAutoReceiver1.ContractSemVer" value="1.31.0"/>
+    <annotation name="org.custom.AndroidAutoReceiver1.ContractSemVer" value="1.32.0"/>
 
     <!-- Registers caller as THE session consumer. Caller must own
          consumer_name and match the active session user; only one consumer
@@ -475,6 +475,58 @@
       <arg name="path" type="s" direction="in"/>
       <arg name="cause" type="s" direction="in"/>
     </method>
+
+    <!-- 1.32.0 (#235, docs/audio-handoff.md). Managed, active consumer only,
+         and only where GetExtendedCapabilities has audio.handoff.draft.
+         OpenAudio hands out one connected SOCK_SEQPACKET endpoint for this
+         grant and phone session. Both signals go to the active consumer only. -->
+    <method name="OpenAudio">
+      <arg name="incarnation" type="t" direction="in"/>
+      <arg name="grant" type="t" direction="in"/>
+      <arg name="session" type="t" direction="in"/>
+      <arg name="version" type="u" direction="in"/>
+      <arg name="max_payload" type="u" direction="in"/>
+      <arg name="endpoint" type="h" direction="out"/>
+      <arg name="version" type="u" direction="out"/>
+      <arg name="max_payload" type="u" direction="out"/>
+    </method>
+    <method name="ConfirmAudioRetired">
+      <arg name="incarnation" type="t" direction="in"/>
+      <arg name="grant" type="t" direction="in"/>
+      <arg name="session" type="t" direction="in"/>
+      <arg name="proof" type="s" direction="in"/>
+    </method>
+    <method name="ReplyAudioFocus">
+      <arg name="incarnation" type="t" direction="in"/>
+      <arg name="registration" type="t" direction="in"/>
+      <arg name="session" type="t" direction="in"/>
+      <arg name="grant" type="t" direction="in"/>
+      <arg name="request" type="t" direction="in"/>
+      <arg name="state" type="u" direction="in"/>
+    </method>
+    <method name="SetAudioFocus">
+      <arg name="incarnation" type="t" direction="in"/>
+      <arg name="grant" type="t" direction="in"/>
+      <arg name="session" type="t" direction="in"/>
+      <arg name="state" type="u" direction="in"/>
+    </method>
+    <signal name="AudioFocusRequested">
+      <arg name="incarnation" type="t"/>
+      <arg name="registration" type="t"/>
+      <arg name="session" type="t"/>
+      <arg name="grant" type="t"/>
+      <arg name="request" type="t"/>
+      <arg name="type" type="u"/>
+      <arg name="stream" type="s"/>
+    </signal>
+    <signal name="AudioStateChanged">
+      <arg name="incarnation" type="t"/>
+      <arg name="registration" type="t"/>
+      <arg name="session" type="t"/>
+      <arg name="grant" type="t"/>
+      <arg name="state" type="s"/>
+      <arg name="cause" type="s"/>
+    </signal>
 
     <!-- SemVer contract metadata; major must equal the interface-name major. -->
     <property name="ContractSemVer" type="s" access="read"/>

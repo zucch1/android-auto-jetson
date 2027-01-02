@@ -19,7 +19,7 @@ from typing import Final
 
 INTERFACE: Final[str] = "org.custom.AndroidAutoReceiver1"
 OBJECT_PATH: Final[str] = "/org/custom/AndroidAutoReceiver"
-SEMVER: Final[str] = "1.31.0"
+SEMVER: Final[str] = "1.32.0"
 SEMVER_ANNOTATION: Final[str] = "org.custom.AndroidAutoReceiver1.ContractSemVer"
 INTERFACE_PREFIX: Final[str] = "org.custom.AndroidAutoReceiver"
 
@@ -80,6 +80,10 @@ METHODS: Final[dict[str, tuple[str, str]]] = {
     "AdoptBondedPhone": ("ss", "t"),
     "LookupPhone": ("ss", "t"),
     "ReportVideoSupport": ("ss", ""),
+    "OpenAudio": ("tttuu", "huu"),
+    "ConfirmAudioRetired": ("ttts", ""),
+    "ReplyAudioFocus": ("tttttu", ""),
+    "SetAudioFocus": ("tttu", ""),
 }
 # name -> full signal argument signature
 SIGNALS: Final[dict[str, str]] = {
@@ -91,9 +95,13 @@ SIGNALS: Final[dict[str, str]] = {
     "PairingCompleted": "ts",
     "ResourceChanged": "ttstss",
     "PhonesChanged": "",
+    "AudioFocusRequested": "tttttus",
+    "AudioStateChanged": "ttttss",
 }
 PROPERTIES: Final[dict[str, str]] = {"ContractSemVer": "s"}
 ALLOWED_SCALAR_TYPES: Final[frozenset[str]] = frozenset({"s", "b", "u", "t"})
+# The only descriptor on this surface. The sound itself stays on that socket.
+DESCRIPTOR_ARGUMENT: Final[tuple[str, str, str]] = ("OpenAudio", "out", "h")
 ALLOWED_MAP_TYPE: Final[str] = "a{ss}"
 ALLOWED_MAP_ARRAY_TYPE: Final[str] = "aa{ss}"
 MAJOR: Final[re.Pattern[str]] = re.compile(

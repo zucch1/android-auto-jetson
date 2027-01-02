@@ -99,6 +99,37 @@ public:
             writer.put_string(resource->reason);
             static_cast<void>(connection_->send_message(MessageType::signal, writer));
             return;
+        } else if (const auto* focus = std::get_if<AudioFocusRequested>(&event)) {
+            MessageWriter writer;
+            writer.path(kContractObjectPath)
+                .interface_name(kContractInterface)
+                .member("AudioFocusRequested")
+                .destination(focus->to.value)
+                .body_signature("tttttus");
+            writer.put_u64(focus->incarnation)
+                .put_u64(focus->registration.value)
+                .put_u64(focus->session)
+                .put_u64(focus->grant)
+                .put_u64(focus->request)
+                .put_u32(focus->type)
+                .put_string("unknown"); // the phone names no stream
+            static_cast<void>(connection_->send_message(MessageType::signal, writer));
+            return;
+        } else if (const auto* audio = std::get_if<AudioStateChanged>(&event)) {
+            MessageWriter writer;
+            writer.path(kContractObjectPath)
+                .interface_name(kContractInterface)
+                .member("AudioStateChanged")
+                .destination(audio->to.value)
+                .body_signature("ttttss");
+            writer.put_u64(audio->incarnation)
+                .put_u64(audio->registration.value)
+                .put_u64(audio->session)
+                .put_u64(audio->grant)
+                .put_string(audio->state)
+                .put_string(audio->cause);
+            static_cast<void>(connection_->send_message(MessageType::signal, writer));
+            return;
         } else {
             return;
         }
@@ -136,12 +167,12 @@ struct ControlBusService::Impl final {
                                              std::move(deps.clock), std::move(deps.session_active), deps.projection_policy,
                                              std::move(deps.stop_legacy_projection), deps.content_margins,
                                              deps.wired_margins_next_session, deps.day_night,
-                                             deps.resource_proof_hooks}),
+                                             deps.resource_proof_hooks, deps.audio}),
           dispatcher(service) {}
 };
 
 core::Result<ControlBusService> ControlBusService::start(Config config, Deps deps) {
-    auto connection = dbus_adapter::BusConnection::connect_session();
+    auto connection = dbus_adapter::BusConnection::connect_session(deps.audio != nullptr);
     if (!connection.has_value()) {
         return connection.error();
     }

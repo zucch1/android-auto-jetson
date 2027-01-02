@@ -1,6 +1,7 @@
 # Audio handoff: Android Auto's separate streams to infotainment's `audiod` (#235, #269)
 
-> **Status: draft. The §11 PR 1 library and silent consumer exist. No receiver offers this yet.** The transport, our registration-bound `AF_UNIX`
+> **Status: draft. The §11 PR 1 library and silent consumer exist, and the control part of PR 2. No receiver offers
+> this yet.** The transport, our registration-bound `AF_UNIX`
 > `SOCK_SEQPACKET` socket, is **provisional until the loopback bench verdict**
 > ([#557](https://github.com/zucch1/android-auto-jetson/pull/557)). The contract is **frozen only after one external
 > line capture** passes on it (§12). Until then a receiver offers it only under a draft key (§2).
@@ -48,8 +49,9 @@ windows, flags and defaults. The managed path is a separate class, chosen only w
 
 ### 2.1 D-Bus
 
-Additions to `org.custom.AndroidAutoReceiver1`, in the next free minor. Only the active registration may call them
-(the existing `admit()` rule). Standalone refuses all of them with `Error.IllegalTransition`.
+Additions to `org.custom.AndroidAutoReceiver1` in `1.32.0`. Only the active registration may call them
+(the existing `admit()` rule). Standalone refuses all of them with `Error.IllegalTransition`, and so does a managed
+receiver without the draft key. Such a receiver still takes any terms for an `audio` grant.
 
 | Member | In → Out | Use |
 |---|---|---|
@@ -71,13 +73,28 @@ Additions to `org.custom.AndroidAutoReceiver1`, in the next free minor. Only the
 The existing `resources.audio=true` says only that grants exist. It does not mean this protocol is there. Wire
 versions 1 and 2 are the prototypes' layouts, so a prototype tool can't be mistaken for version 3.
 
+The caller must connect with D-Bus file descriptor passing (`NEGOTIATE_UNIX_FD`), which the usual client libraries do by
+themselves. Without it the bus daemon drops the answer: **the call gets no reply**, not even an error, until the
+client's own timeout. The attempt ends as `attach_eof` and the grant is `granted` again.
+
 `GetResources` gains `audio.session` (0 without one), `audio.stream_state` (the signal's state),
-`audio.retiring_grant` and `audio.retiring_session`.
+`audio.retiring_grant` and `audio.retiring_session` (0 when nothing retires), and `audio.ungranted.media`, `.guidance`
+and `.system` (§2.5).
+
+**Causes of `AudioStateChanged`.** `grant` is 0 when none is live.
+
+| `state` | `cause` |
+|---|---|
+| `unattached` | `session_started`, `session_ended`, `revoked`, or a failed attempt: `attach_timeout`, `attach_eof`, `attach_protocol`, `attach_io`, `attach_fenced` |
+| `flowing` | `attached`, or `relieved`: no role was under pressure for 500 ms |
+| `pressure` | The role that got there first: `media`, `guidance` or `system`. Only once attached |
+| `eof` | `eof` |
+| `fault` | `protocol` (a broken record) or `io` |
 
 ### 2.2 Grant terms
 
 `GrantResource(..., "audio", ...)` takes exactly these decimal keys. A missing, unknown or out-of-range one fails
-`Error.MalformedRequest`.
+`Error.MalformedRequest`. If AA can't reserve the memory, the grant fails `Error.QueueFull`.
 
 | Term | Range | Recommended | Meaning |
 |---|---|---|---|
@@ -104,6 +121,8 @@ that ends the grant, not a term.
 
 **ATTACH missed.** AA reads the socket once more, and a valid ATTACH found there wins. Otherwise only this attempt is
 retired: AA closes the endpoint, the grant is `granted` again (cause `attach_timeout`), and the session's queue stays.
+An EOF or a bad first record ends the attempt the same way at once (`attach_eof`, `attach_protocol`), without waiting
+for the 2 s. `ResourceChanged(granted)` carries the same word as its reason.
 `OpenAudio` may be called again for the same grant and session. Each attempt has its own operation number, so a late
 answer from the worker can't touch the next one.
 
@@ -123,12 +142,13 @@ There is no path to connect to, no second registration and no same-UID attach. H
   `Error.StaleState`. A bad version or size is `Error.MalformedRequest`.
 - An endpoint never outlives its (grant, session). Nothing read from an old one can change a newer one.
 - A live endpoint is never replaced in place. Revoke, prove (§7), then grant again. `GrantResource` with `replaces`
-  does the same through the grant core's pending replacement.
+  does the same through the grant core's pending replacement. The old grant then has the default deadline of 5000 ms.
 
 ### 2.5 Sound without a grant
 
 A phone can send sound while no grant is live, for example a system sound after a revoke: AA can ask it to stop only
-through focus. AA then acknowledges it, throws it away and counts it per role as `ungranted`. The no-loss rule binds a
+through focus. AA then acknowledges it, throws it away and counts its frames per role as `ungranted`, since the
+receiver started (`GetResources`). The no-loss rule binds a
 live grant (RH §4.3 point 6), and withholding credits here would stall the session that a revoke must keep.
 *Prototype:* its fake phone stops on command (`Replay::stop()`), which a real one doesn't.
 
@@ -145,6 +165,8 @@ Within a stream the epoch stays fixed, including epoch 0, and known content rang
 
 **EOF.** Nobody may send an empty record. Any read of 0 bytes ends the endpoint, as EOF does. Linux can deliver an
 empty record that looks the same, but nothing is freed wrongly by it: release still needs infotainment's proof.
+When a peer closes with records unread, Linux reports `ECONNRESET` **once**, ahead of the records that peer sent last.
+Both sides must read on after it until the 0 bytes, or they lose the final reports.
 
 `sequence` starts at 1 per direction and endpoint. A record gets the next number when its send succeeds, so a refused
 or replaced one leaves no hole. A wrong version, type, size, value or sequence, a truncated packet or a broken limit
@@ -475,6 +497,10 @@ nothing has arrived for the length of the depth, or END was read.
   bytes. If `audiod` doesn't read, all of it is in AA. If it reads at once, all of it is in `audiod`. AA reserves it
   at `GrantResource`, `audiod` before ATTACH, and `audiod` must always accept that much.
 - **No discard.** While the grant lives, neither side throws sound away, whatever the stall.
+- **Sound that the budget has no room for** can still arrive when a channel restarts or a session begins while the old
+  endpoint retires. It waits in order in AA with its credit unpaid, outside the grant's counts until it is taken in. At
+  most 64 deliveries per role wait so. Only a phone that ignores its credit window sends more, and that ends its session.
+  What still waits at a revoke or session end is `ungranted`, not lost from the counts.
 - **`pressure` comes before credits stop:** at three quarters of either budget after subtracting its window
   reservation. At 2000 ms with four voice credits that means 900 ms, before the 1200 ms threshold.
   If the stall goes on, the controller should retire the grant now, while every lost frame can still be counted.
@@ -509,9 +535,18 @@ afterwards: a `cancelled` proof shows the output is quiet, not what was heard.
 
 ### 6.2 What survives what
 
-`GetGrant(incarnation, "audio", grant)` has the totals per role, `withheld_ms`, `phone_loss`, `latency_max_ms`, the
-focus counts, each open or unsettled stream and the last 32 settled ones. It answers during and after the grant, for
-the last 64 grants.
+`GetGrant(incarnation, "audio", grant)` has the totals per role, the focus counts, each open or unsettled stream and the
+last 32 settled ones. It answers during and after the grant, for the last 64 grants. Besides the usual grant fields:
+
+| Key | Value |
+|---|---|
+| `<role>.submitted`, `.presented`, `.output_lost`, `.unreported`, `.aa_cancel`, `.output_cancel`, `.held` | Frames (§6.1). `<role>` is `media`, `guidance` or `system`. `held` is 0 once retired |
+| `<role>.withheld_ms`, `.phone_loss` | How long credits were held back, and `none` or `possible` (§5) |
+| `<role>.latency_max_ms` | The largest latency (§9) of a delivery that an observed POSITION covered |
+| `<role>.suspected`, `.suspected_ms` | Count and length of the forward jumps (§6.3) |
+| `focus.requests`, `.replies`, `.set`, `.timeouts` | Requests from the phone, accepted `ReplyAudioFocus` and `SetAudioFocus`, and requests AA answered after 2 s |
+| `stream.<id>` | One line: role, `queued`, `open`, `unsettled` or `settled`, then `name=value` pairs: `epoch`, `end` (the END reason, 0 before it), `submitted`, `sent`, `received`, `presented`, `output_lost`, `unreported`, `aa_cancel`, `output_cancel`, and `lost=first+frames,…` when there are loss ranges |
+| `streams.omitted` | Streams left out because the answer would pass 48 KiB. The oldest settled ones go first. The totals always count them |
 
 | Event | Effect on the count |
 |---|---|
@@ -552,7 +587,8 @@ length as `suspected` and never adds them to the equation. It can't tell them ap
 4. `audiod` reads to EOF, plays out or cancels what it holds, sends a final POSITION for each stream and **closes the
    fd**.
 5. The controller calls `ConfirmAudioRetired` once `audiod` has closed and its output is quiet. `drained` or
-   `cancelled` is its statement. AA stores it and doesn't compare it with the counts.
+   `cancelled` is its statement. AA accepts only these two words and treats them alike: it neither keeps the word nor
+   compares it with the counts. What happened to the sound is in the counts.
 6. With both proofs the grant is `released`. After the deadline it is `unproven`, and late proofs still release it.
 
 Schedules and focus are fenced from step 1 on. Reports read after it change only the counts.
@@ -570,7 +606,16 @@ Schedules and focus are fenced from step 1 on. Reports read after it change only
 | Opened, ATTACH not accepted | AA closed its end | Not needed: no sound was sent |
 | Attached | AA read EOF and closed its end, or closed it itself after a fault, or its worker was reaped | Needed |
 
-Confirming where no confirmation is needed, or twice, succeeds and does nothing.
+Confirming where no confirmation is needed, or twice, succeeds and does nothing. What `ConfirmAudioRetired` refuses:
+
+| Case | Error |
+|---|---|
+| Unknown grant, a session that never was, another word than `drained` or `cancelled` | `Error.MalformedRequest` |
+| The grant of another registration, except as in §7.2 | `Error.PeerUnauthorized` |
+| AA can still write to the endpoint: nothing ends it yet, so no statement about its output could last | `Error.StaleState` |
+
+An endpoint that already ended by EOF or a fault may be confirmed before the revoke, also before AA's `eof` signal came:
+AA first reads what `audiod` sent. The proof is kept for it.
 
 **An endpoint is retired once, whatever ends it.** Proofs belong to the endpoint, and a second cause only changes
 where the grant goes afterwards:
@@ -596,9 +641,11 @@ starts meanwhile, its sound waits in AA's queue while the grant is live, and is 
 | USB worker dies | The session ends. EOF without END. Reaping it is AA's proof | As for a session end |
 | Receiver dies | EOF without END | Retire the old endpoint before granting `audio` in the new incarnation |
 
-**One exception to the ownership rule.** When registration A ends and its attached endpoint is not confirmed yet, the
+**One exception to the ownership rule.** When registration A ends while its attached endpoint still has to be retired, the
 registration B that is active now **may call `ConfirmAudioRetired` and `GetGrant` for A's grant**, if it is the one in
-`audio.retiring_grant` and `audio.retiring_session`. B can do nothing else with it. This is safe because in managed
+`audio.retiring_grant` and `audio.retiring_session`. B can do nothing else with it. Both
+calls also answer after the release, as long as B is registered, so B can read the final totals and repeat its
+confirmation. What A had already retired itself stays A's: B gets `Error.PeerUnauthorized` for it. This is safe because in managed
 mode only the provisioned bus name can register (RH §2.4), and the call only ends authority. *Prototype:* it stays
 blocked. `ConfirmScreenRetired` has the same hole today: `ResourceGrantCore::confirm_screen_retired` refuses any other
 registration.
@@ -606,11 +653,9 @@ registration.
 ### 7.3 After a receiver restart: the startup proof
 
 Every resource starts `unproven`. For `screen`, `tools/wireless-receiver/ScreenBaseline.hpp` (#558) proves that no
-older media process lives: each one holds the same bound abstract socket. For `audio` no such report exists.
-`main.cpp` reports it clean without looking, and only in the `AA_MANAGED_QA` build, so in any other managed build
-`audio` could never be granted.
+older media process lives: each one holds the same bound abstract socket.
 
-**Use the same lease.** The processes that can hold an audio endpoint are exactly those that hold this socket, the
+**`audio` uses the same lease** (`AudioBaseline.hpp`). The processes that can hold an audio endpoint are exactly those that hold this socket, the
 supervisor and its worker, so a second socket would prove nothing more. `AudioBaseline::poll()` reports clean when all
 of this holds:
 
@@ -619,7 +664,7 @@ of this holds:
 - this process has no audio endpoint and no `AudioRenderWorker`, abandoned ones included;
 - no wired worker or probe is running or exiting.
 
-It runs in the main loop right after the screen proof, and the assumption in `main.cpp` goes. An orphan worker then
+It runs in the main loop right after the screen proof. An orphan worker then
 blocks both, and `screen_baseline_blocked` already says so. This proves AA's side. `audiod`'s old endpoint is the
 controller's to retire, as with the decoder.
 
@@ -637,7 +682,8 @@ controller's to retire, as with the decoder.
 - `SetAudioFocus` is for infotainment's own reasons: a call, its own music, or a grant that came after the phone had
   asked. It closes an open request, and a later reply to that one is `Error.StaleState`. *Prototype:* it has no such
   call, so infotainment could not pause the phone's music.
-- Without a live grant AA answers every gain with `loss`.
+- Without a live grant AA answers every gain with `loss`. The signal still goes out, with `grant` 0, so infotainment can
+  grant and then use `SetAudioFocus`.
 - Focus doesn't touch streams, credits or counts, and is separate from navigation focus.
 
 ## 9. Latency
@@ -744,6 +790,9 @@ The tests read the two hex vectors directly from §3.4.
 - **Infotainment can start:** its codec and mixer input, against the vectors and `audio-consumer`.
 
 ### PR 2. Control, proof and the scripted phone
+
+In two parts. The first is done: `include/aa/ipc/AudioControl.hpp` with the D-Bus members, both proofs, `AudioBaseline`
+and the focus relay. The second brings the scripted phone and the grantor's commands, and is the first to offer the key.
 
 - **Code:** the D-Bus members, the audio hooks in the grant core (`begin_acquire` at `OpenAudio`, `confirm_acquired`
   at ATTACH, `end_use` at session end), `AudioBaseline`, focus relay. `aa-scripted-phone` in managed mode sends three

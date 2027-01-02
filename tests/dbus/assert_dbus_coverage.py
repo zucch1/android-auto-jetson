@@ -36,6 +36,7 @@ EXPECTED = frozenset({
     'dbus_contract_introspection',
     'dbus_contract_dispatch',
     'dbus_contract_bus',
+    'dbus_contract_audio',
     'dbus_contract_boundary',
     'dbus_contract_spoof',
     'dbus_contract_schema_real_check',

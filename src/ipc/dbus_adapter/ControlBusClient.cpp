@@ -186,6 +186,7 @@ core::Result<std::map<std::string, std::string>> margins_status_reply(const Pars
 
 struct ControlBusClient::Impl final {
     std::optional<BusConnection> connection{};
+    bool descriptors{};
     std::deque<ContractSignal> pending{};
     std::optional<BusName> owner_cache{};
     std::optional<BusName> consumer_name{};
@@ -280,6 +281,30 @@ struct ControlBusClient::Impl final {
             signal.grant_number = number.value();
             signal.resource_state = std::move(state.value());
             signal.reason = std::move(reason.value());
+        } else if (message.member == "AudioFocusRequested" || message.member == "AudioStateChanged") {
+            auto incarnation = cursor.read_u64();
+            auto registration = cursor.read_u64();
+            auto session = cursor.read_u64();
+            auto grant = cursor.read_u64();
+            if (!incarnation || !registration || !session || !grant) return;
+            signal.incarnation = incarnation.value();
+            signal.registration = core::ConsumerId{registration.value()};
+            signal.session = session.value();
+            signal.grant_number = grant.value();
+            if (message.member == "AudioFocusRequested") {
+                auto request = cursor.read_u64();
+                auto type = cursor.read_u32();
+                auto stream = cursor.read_string();
+                if (!request || !type || !stream || !cursor.done()) return;
+                signal.focus_request = request.value();
+                signal.focus_type = type.value();
+            } else {
+                auto state = cursor.read_string();
+                auto cause = cursor.read_string();
+                if (!state || !cause || !cursor.done()) return;
+                signal.resource_state = std::move(state.value());
+                signal.reason = std::move(cause.value());
+            }
         } else {
             return;
         }
@@ -407,13 +432,14 @@ struct ControlBusClient::Impl final {
     }
 };
 
-core::Result<ControlBusClient> ControlBusClient::connect(Signals signals) {
-    auto connection = BusConnection::connect_session();
+core::Result<ControlBusClient> ControlBusClient::connect(Signals signals, bool descriptors) {
+    auto connection = BusConnection::connect_session(descriptors);
     if (!connection.has_value()) {
         return connection.error();
     }
     auto impl = std::make_unique<Impl>();
     impl->connection = std::move(connection.value());
+    impl->descriptors = descriptors;
     if (signals == Signals::subscribe) {
         const auto matched = impl->connection->add_match(
             std::string_view{"type='signal',interface='org.custom.AndroidAutoReceiver1'"});
@@ -1131,7 +1157,7 @@ core::Result<std::map<std::string, std::string>> ControlBusClient::get_grant(
     if (reply.value().type == MessageType::error_reply) {
         return Error{error_code_for(reply.value().error_name)};
     }
-    return parse_map_reply(reply.value().body, 32, 8192);
+    return parse_map_reply(reply.value().body, 512, dbus_adapter::kMaxMessageBytes);
 }
 
 core::Result<std::map<std::string, std::string>> ControlBusClient::release_all(
@@ -1162,6 +1188,56 @@ core::Result<void> ControlBusClient::confirm_screen_retired(std::uint64_t incarn
     MessageWriter body;
     body.put_u64(incarnation).put_u64(number).put_u64(attachment);
     return impl_->exchange_void("ConfirmScreenRetired", "ttt", body);
+}
+
+core::Result<AudioEndpoint> ControlBusClient::open_audio(
+    std::uint64_t incarnation, std::uint64_t grant, std::uint64_t session, std::uint32_t version,
+    std::uint32_t max_payload) {
+    if (!impl_) return Error{ErrorCode::transport_closed};
+    // The daemon would drop the answer, and the call would only time out.
+    if (!impl_->descriptors) return Error{ErrorCode::channel_unsupported_capability};
+    MessageWriter body;
+    body.put_u64(incarnation).put_u64(grant).put_u64(session).put_u32(version).put_u32(max_payload);
+    const auto reply = impl_->exchange("OpenAudio", "tttuu", body);
+    if (!reply) return reply.error();
+    if (reply.value().type == MessageType::error_reply) {
+        return Error{error_code_for(reply.value().error_name)};
+    }
+    Cursor cursor(reply.value().body);
+    const auto index = cursor.read_u32();
+    const auto got_version = cursor.read_u32();
+    const auto got_payload = cursor.read_u32();
+    if (reply.value().signature != "huu" || !index || index.value() != 0 || !got_version ||
+        !got_payload || !cursor.done() || reply.value().descriptor.get() < 0) {
+        return Error{ErrorCode::ipc_malformed_request};
+    }
+    return AudioEndpoint{reply.value().descriptor, got_version.value(), got_payload.value()};
+}
+
+core::Result<void> ControlBusClient::confirm_audio_retired(
+    std::uint64_t incarnation, std::uint64_t grant, std::uint64_t session, std::string_view proof) {
+    if (!impl_) return Error{ErrorCode::transport_closed};
+    MessageWriter body;
+    body.put_u64(incarnation).put_u64(grant).put_u64(session).put_string(proof);
+    return impl_->exchange_void("ConfirmAudioRetired", "ttts", body);
+}
+
+core::Result<void> ControlBusClient::reply_audio_focus(
+    std::uint64_t incarnation, std::uint64_t registration, std::uint64_t session,
+    std::uint64_t grant, std::uint64_t request, std::uint32_t state) {
+    if (!impl_) return Error{ErrorCode::transport_closed};
+    MessageWriter body;
+    body.put_u64(incarnation).put_u64(registration).put_u64(session).put_u64(grant).put_u64(request)
+        .put_u32(state);
+    return impl_->exchange_void("ReplyAudioFocus", "tttttu", body);
+}
+
+core::Result<void> ControlBusClient::set_audio_focus(
+    std::uint64_t incarnation, std::uint64_t grant, std::uint64_t session, std::uint32_t state) {
+    if (!impl_) return Error{ErrorCode::transport_closed};
+    MessageWriter body;
+    body.put_u64(incarnation).put_u64(grant).put_u64(session).put_u32(state);
+    return impl_->exchange_void("SetAudioFocus", "tttu", body);
 }
 
 core::Result<core::PhoneId> ControlBusClient::adopt_bonded_phone(std::string_view address,

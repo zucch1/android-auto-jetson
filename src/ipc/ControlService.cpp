@@ -59,6 +59,7 @@ void ControlService::teardown(std::string_view reason, DiagnosticSeverity severi
     verified_paused_generation_ = 0;
     screen_generation_.store(grants_ ? 1 : 0);
     clear_location(true);
+    if (audio_) audio_->registration_ended(now());
     if (grants_) {
         grants_->on_registration_ended(consumer, now());
         sync_managed_screen_generation();
@@ -317,6 +318,7 @@ void ControlService::end_session(SessionSelection completed) {
 }
 
 void ControlService::resource_changed(const ResourceChangedEvent& event) {
+    if (audio_) audio_->resource_changed(event);
     if (selection_ && selection_->transport == ProjectionTransport::wireless &&
         (event.resource == ResourceKind::wifi || event.resource == ResourceKind::bluetooth) &&
         (event.state == ResourceState::revoking || event.state == ResourceState::released ||
@@ -464,6 +466,7 @@ core::Result<void> ControlService::stop_projection(const BusName& caller) {
 
 void ControlService::publish_projection_stop(core::ConsumerId consumer) {
     selection_.reset();
+    if (audio_) audio_->end_session(0, now());
     if (grants_) {
         grants_->end_screen_session(now());
         sync_managed_screen_generation();
@@ -896,6 +899,11 @@ std::map<std::string, std::string> ControlService::capabilities() const {
         result.emplace("resources.wifi", "true");
         result.emplace("resources.bluetooth", "true");
         result.emplace("resources.audio", "true");
+        // 1.32.0: extended only. Matched exactly until the freeze.
+        if (audio_) {
+            result.emplace("audio.handoff.draft", "1");
+            result.emplace("audio.handoff.video", "idle");
+        }
         result.emplace("resources.screen", "true");
     }
     if (content_margins_) {
@@ -1022,6 +1030,7 @@ core::Result<std::map<std::string, std::string>> ControlService::get_resources(
     auto resources = grants_->get_resources(active.value().consumer, now(),
                                             transport_active());
     resources.insert_or_assign("screen.open_token", std::to_string(screen_open_token()));
+    if (audio_) audio_->describe_resources(resources);
     return resources;
 }
 
@@ -1033,6 +1042,8 @@ core::Result<std::uint64_t> ControlService::grant_resource(
     if (!active) return active.error();
     if (auto admitted = admit(caller, active.value()); !admitted) return admitted.error();
     if (!grants_) return Error{ErrorCode::session_illegal_transition};
+    if (audio_ && resource == "audio")
+        return audio_->grant(active.value().consumer, incarnation, want_id, replaces, terms, now());
     return grants_->grant_resource(active.value().consumer, incarnation, resource, want_id,
                                    replaces, terms, now());
 }
@@ -1066,7 +1077,65 @@ core::Result<std::map<std::string, std::string>> ControlService::get_grant(
     if (!active) return active.error();
     if (auto admitted = admit(caller, active.value()); !admitted) return admitted.error();
     if (!grants_) return Error{ErrorCode::session_illegal_transition};
-    return grants_->get_grant(active.value().consumer, incarnation, resource, number, now());
+    if (!audio_ || resource != "audio")
+        return grants_->get_grant(active.value().consumer, incarnation, resource, number, now());
+    const auto owner = grants_->owner_of(ResourceKind::audio, number);
+    auto status = grants_->get_grant(audio_->left_behind(number) && owner ? *owner : active.value().consumer,
+                                     incarnation, resource, number, now());
+    if (status) audio_->describe_grant(number, status.value(), now());
+    return status;
+}
+
+void ControlService::bind_audio() {
+    audio_->bind(*grants_, [this](AudioEvent event) {
+        if (!registered_) return;
+        std::visit([&](auto& signal) {
+            signal.to = registered_->connection;
+            signal.incarnation = grants_->incarnation();
+            signal.registration = registered_->consumer;
+            events_.emit(signal);
+        }, event);
+    }, [this] { return now(); });
+}
+
+core::Result<core::ConsumerId> ControlService::audio_caller(const BusName& caller) {
+    const auto active = require_consumer();
+    if (!active) return active.error();
+    if (auto admitted = admit(caller, active.value()); !admitted) return admitted.error();
+    if (!audio_) return Error{ErrorCode::session_illegal_transition};
+    return active.value().consumer;
+}
+
+core::Result<AudioEndpoint> ControlService::open_audio(
+    const BusName& caller, std::uint64_t incarnation, std::uint64_t grant, std::uint64_t session,
+    std::uint32_t version, std::uint32_t max_payload) {
+    const auto active = audio_caller(caller);
+    if (!active) return active.error();
+    return audio_->open(active.value(), incarnation, grant, session, version, max_payload, now());
+}
+
+core::Result<void> ControlService::confirm_audio_retired(
+    const BusName& caller, std::uint64_t incarnation, std::uint64_t grant, std::uint64_t session,
+    std::string_view proof) {
+    const auto active = audio_caller(caller);
+    if (!active) return active.error();
+    return audio_->confirm_retired(active.value(), incarnation, grant, session, proof, now());
+}
+
+core::Result<void> ControlService::reply_audio_focus(
+    const BusName& caller, std::uint64_t incarnation, std::uint64_t registration,
+    std::uint64_t session, std::uint64_t grant, std::uint64_t request, std::uint32_t state) {
+    const auto active = audio_caller(caller);
+    if (!active) return active.error();
+    return audio_->reply_focus(active.value(), incarnation, registration, session, grant, request, state);
+}
+
+core::Result<void> ControlService::set_audio_focus(
+    const BusName& caller, std::uint64_t incarnation, std::uint64_t grant, std::uint64_t session,
+    std::uint32_t state) {
+    const auto active = audio_caller(caller);
+    if (!active) return active.error();
+    return audio_->set_focus(incarnation, grant, session, state);
 }
 
 core::Result<std::map<std::string, std::string>> ControlService::release_all(

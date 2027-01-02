@@ -639,7 +639,7 @@ receiver methods takes the next receiver minor when it lands. Rows marked "helpe
 They have no install rule, a package build refuses the option, and the shipped programs keep refusing managed mode.
 They run only while their launcher holds the exclusive lock on `/etc/android-auto-receiver`. Every installed program
 holds that lock shared, so the two never run together, and `mode.conf` is not changed. The bench uses the shared `StartSession` listener path (§4.4).
-It uses the shared screen proof and still assumes a clean audio baseline pending row 8. In a USB run it also reports both radio baselines
+It uses the shared screen and audio startup proofs. In a USB run it reports both radio baselines
 clean because there is no radio backend. There a `wifi` or `bluetooth` grant touches nothing and its release
 needs no proof. A radio run gets those proofs from the helper.
 

@@ -52,6 +52,11 @@ public:
         std::uint64_t grant_number{};
         std::string resource_state{};
         std::string reason{};
+        // AudioFocusRequested and AudioStateChanged (1.32.0, #235). The state
+        // and cause of the latter are in resource_state and reason.
+        std::uint64_t session{};
+        std::uint64_t focus_request{};
+        std::uint32_t focus_type{};
     };
 
     // subscribe: every contract signal. pairing_results: only PairingClosed and
@@ -62,7 +67,8 @@ public:
 
     // Connects to the session bus (DBUS_SESSION_BUS_ADDRESS). Clients that
     // only make method calls can skip the contract signal subscription.
-    [[nodiscard]] static core::Result<ControlBusClient> connect(Signals signals = Signals::subscribe);
+    [[nodiscard]] static core::Result<ControlBusClient> connect(Signals signals = Signals::subscribe,
+                                                                bool descriptors = false);
 
     ~ControlBusClient();
     ControlBusClient(const ControlBusClient&) = delete;
@@ -118,6 +124,19 @@ public:
         std::uint64_t incarnation, std::uint64_t barrier);
     [[nodiscard]] core::Result<void> confirm_screen_retired(
         std::uint64_t incarnation, std::uint64_t number, std::uint64_t attachment);
+    // 1.32.0 (#235): the audio handoff, docs/audio-handoff.md §2.1.
+    // open_audio() needs a connection made with `descriptors`, and fails
+    // channel_unsupported_capability at once without it.
+    [[nodiscard]] core::Result<AudioEndpoint> open_audio(
+        std::uint64_t incarnation, std::uint64_t grant, std::uint64_t session,
+        std::uint32_t version, std::uint32_t max_payload);
+    [[nodiscard]] core::Result<void> confirm_audio_retired(
+        std::uint64_t incarnation, std::uint64_t grant, std::uint64_t session, std::string_view proof);
+    [[nodiscard]] core::Result<void> reply_audio_focus(
+        std::uint64_t incarnation, std::uint64_t registration, std::uint64_t session,
+        std::uint64_t grant, std::uint64_t request, std::uint32_t state);
+    [[nodiscard]] core::Result<void> set_audio_focus(
+        std::uint64_t incarnation, std::uint64_t grant, std::uint64_t session, std::uint32_t state);
     [[nodiscard]] core::Result<core::PhoneId> adopt_bonded_phone(
         std::string_view address, std::string_view adapter);
     [[nodiscard]] core::Result<core::PhoneId> lookup_phone(

@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Independent v3 peer. No sound server or bus."""
 import contextlib
+import os
+import signal
 import socket
 import struct
 import subprocess
@@ -179,3 +181,18 @@ with peer(0) as (aa, proc):
     assert proc.poll() is None
     aa.send(block(2, 703, frames=3, first=2100))
     assert proc.wait(2) == 1
+
+# AA's process died with reports unread. Linux reports ECONNRESET once, and the
+# records behind it still have to be read and played out.
+with peer(0) as (aa, proc):
+    aa.send(block(1, 1))
+    aa.send(block(2, 2, frames=2048))
+    assert aa.recv(321)  # it is playing, and more reports follow unread
+    os.kill(proc.pid, signal.SIGSTOP)
+    for index in range(10):  # about what its socket holds
+        aa.send(block(2, index + 3, frames=480, first=2048 + 480 * index, delivery=index + 2))
+    aa.close()
+    os.kill(proc.pid, signal.SIGCONT)
+    began = time.monotonic()
+    assert proc.wait(4) == 0
+    assert time.monotonic() - began > .09  # 100 ms of sound were behind the reset
