@@ -12,14 +12,20 @@ position = struct.Struct("<BBBBI9Q")
 schedule = struct.Struct("<BBBBI5QIIQ")
 
 
-def block(kind, seq, role=1, frames=0, first=0, reason=0):
+def block(kind, seq, role=1, frames=0, first=0, reason=0, stream=None, delivery=None, content=None):
     channels = 2 if role == 1 else 1
     rate = 48000 if role == 1 else 16000
+    if stream is None:
+        stream = role
+    if delivery is None:
+        delivery = 0 if kind == 3 else (seq if first else stream)
+    if content is None:
+        content = 0 if kind == 3 else 5000000000000 + first * 10**9 // rate
     return header.pack(
         3, kind, role, (1, 3, 0)[kind - 1], rate, channels, 16, frames,
-        seq, role, 0 if kind == 3 else seq if first else role, first,
+        seq, stream, delivery, first,
         0 if kind == 3 else 4,
-        0 if kind == 3 else 5000000000000 + first * 10**9 // rate,
+        content,
         0 if kind == 3 else 123456789, reason, frames * 10**9 // rate,
     ) + bytes(frames * channels * 2)
 
@@ -52,13 +58,13 @@ def reports(aa):
             assert route == generation == 1 and more <= 1 and delay == 0
             if n:
                 assert epoch == 4 and reason == 0
-                yield role, "schedule", struct.unpack_from("<4Q", data, 64)
+                yield role, "schedule", (struct.unpack_from("<4Q", data, 64), more, at)
             else:
                 assert epoch == 0 and reason in (1, 2)
         else:
             assert data[1] == 17
             _, _, role, flags, _, _, stream, received, played, cancelled, _, _, _, lost = position.unpack(data)
-            assert role == stream and not cancelled and not lost and played <= received
+            assert not cancelled and not lost and played <= received
             yield role, "final" if flags & 2 else "position", (received, played)
 
 
@@ -70,8 +76,8 @@ with peer() as (aa, proc):
     saw_schedule = False
     for role, kind, data in events:
         if kind == "schedule":
-            start, end, when, finish = data
-            assert start == 5000000000000 and end - start == finish - when == 20833
+            (start, end, when, finish), more, _ = data
+            assert start == 5000000000000 and end - start == finish - when == 20833 and more == 0
             assert began + 60000000 <= when < began + 500000000
             saw_schedule = True
         elif data == (1, 1):
@@ -95,6 +101,66 @@ with peer(300) as (aa, proc):
             break
     aa.shutdown(socket.SHUT_WR)
     assert (1, "final", (2048, 2048)) in list(events)
+    assert proc.wait(2) == 0
+
+# Bug 6: a second stream of the same epoch waiting for its depth must set more=1.
+with peer(300) as (aa, proc):
+    aa.send(block(1, 1, stream=1, delivery=1))
+    aa.send(block(2, 2, frames=2048, stream=1, delivery=1))
+    aa.send(block(3, 3, first=2048, reason=1, stream=1))
+    next_content = 5000000000000 + 2048 * 10**9 // 48000
+    aa.send(block(1, 4, stream=2, delivery=2, content=next_content))
+    aa.send(block(2, 5, frames=512, stream=2, delivery=2, content=next_content))
+    events = reports(aa)
+    saw_more = False
+    for role, kind, data in events:
+        if kind == "schedule":
+            _, more, _ = data
+            if more == 1:
+                saw_more = True
+                break
+        elif kind == "final":
+            break
+    assert saw_more
+    aa.shutdown(socket.SHUT_WR)
+    list(events)
+    assert proc.wait(2) == 0
+
+# Cross-role reuse of an unsettled stream id after the first role moved on must fault.
+with peer(300) as (aa, proc):
+    aa.send(block(1, 1, role=1, stream=1, delivery=1))
+    aa.send(block(2, 2, role=1, frames=2048, stream=1, delivery=1))
+    aa.send(block(3, 3, role=1, first=2048, reason=1, stream=1))
+    next_content = 5000000000000 + 2048 * 10**9 // 48000
+    aa.send(block(1, 4, role=1, stream=2, delivery=2, content=next_content))
+    aa.send(block(1, 5, role=2, stream=1, delivery=3))
+    assert proc.wait(2) == 1
+
+# Consumer 30 ms SCHEDULE refresh during steady playback with no new blocks.
+with peer(0) as (aa, proc):
+    aa.send(block(1, 1, stream=1, delivery=1))
+    aa.send(block(2, 2, frames=2048, stream=1, delivery=1))
+    c2 = 5000000000000 + 2048 * 10**9 // 48000
+    aa.send(block(2, 3, frames=2048, first=2048, stream=1, delivery=2, content=c2))
+    c3 = c2 + 2048 * 10**9 // 48000
+    aa.send(block(2, 4, frames=2048, first=4096, stream=1, delivery=3, content=c3))
+    c4 = c3 + 2048 * 10**9 // 48000
+    aa.send(block(2, 5, frames=2048, first=6144, stream=1, delivery=4, content=c4))
+    samples = []
+    events = reports(aa)
+    for role, kind, data in events:
+        if kind == "schedule":
+            _, _, at = data
+            samples.append(at)
+            if len(samples) >= 6:
+                break
+    assert len(samples) >= 6
+    gaps = [b - a for a, b in zip(samples, samples[1:])]
+    # At least one steady refresh (not just initial dirty sends), all within 30 ms.
+    assert max(gaps) <= 30_000_000, f"SCHEDULE refresh gaps exceeded 30 ms: {gaps}"
+    assert any(gap >= 20_000_000 for gap in gaps), f"expected ~25 ms refresh gap, got: {gaps}"
+    aa.shutdown(socket.SHUT_WR)
+    list(events)
     assert proc.wait(2) == 0
 
 for bad in [block(1, 2), block(2, 1, frames=1), block(1, 1)[:-1], block(2, 1, frames=2048) + b"!"]:

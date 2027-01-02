@@ -523,9 +523,10 @@ TEST(Content, JumpsLateAnchorAndUnstamped) {
     EXPECT_EQ(jumpback->epoch, 2U);
     EXPECT_EQ(c.stamp(0, 1400000, origin + 1010 * ms)->epoch, 0U);
     auto fixed = c.stamp(1, 500000, origin + 1020 * ms, 4800);
-    EXPECT_TRUE(fixed->reset);
-    EXPECT_EQ(fixed->epoch, 3U);
-    EXPECT_EQ(c.stamp(0, 510000, origin + 1030 * ms)->epoch, 3U);
+    EXPECT_FALSE(fixed->reset);
+    EXPECT_EQ(fixed->epoch, 2U);
+    EXPECT_EQ(fixed->reason, 5U);
+    EXPECT_EQ(c.stamp(0, 510000, origin + 1030 * ms)->epoch, 2U);
     EXPECT_TRUE(c.stamp(0, 10000, origin + 1040 * ms)->reset);
     EXPECT_FALSE(c.stamp(1, UINT64_MAX, origin, 1));
     EXPECT_FALSE(c.stamp(4, 1, 1, 1));
@@ -573,6 +574,338 @@ TEST(Content, OneMissingDeliveryCanHide) {
     ASSERT_TRUE(hidden);
     EXPECT_EQ(hidden->reason, 0U);
     EXPECT_EQ(hidden->gap, 0U);
+}
+TEST(Ledger, QueuedStartSurvivesOtherRole) {
+    Ledger l(4000, 4);
+    U64 seq = 0;
+    for (U64 id = 1; id <= 64; ++id) {
+        ASSERT_TRUE(l.submit(2, id, 1, id));
+        ASSERT_TRUE(l.credit(2, id));
+        auto b = begin(++seq, id, 2);
+        b.delivery = id;
+        b.content += id * 62500;
+        ASSERT_TRUE(l.sent(b, 8192));
+        auto x = data(++seq, id, 2, 1);
+        x.delivery = id;
+        x.content = b.content;
+        ASSERT_TRUE(l.sent(x, 8192));
+        ASSERT_TRUE(l.sent(finish(++seq, id, 2, 1), 8192));
+    }
+    ASSERT_TRUE(l.submit(2, 65, 1, 65));
+    ASSERT_TRUE(l.credit(2, 65));
+    EXPECT_FALSE(l.can_start(2));
+    // Media sends stream 66 while guidance stream 65 waits in AA's queue.
+    ASSERT_TRUE(l.submit(1, 66, 2048, 66));
+    ASSERT_TRUE(l.credit(1, 66));
+    auto mstart = begin(++seq, 66, 1);
+    mstart.delivery = 66;
+    ASSERT_TRUE(l.sent(mstart, 8192));
+    auto mpcm = data(++seq, 66, 1, 2048);
+    mpcm.delivery = 66;
+    ASSERT_TRUE(l.sent(mpcm, 8192));
+    ASSERT_TRUE(l.sent(finish(++seq, 66, 1, 2048), 8192));
+    // Settle one guidance stream; stream 65 must now start cleanly.
+    ASSERT_TRUE(l.report({2, 2, 0, 1, 1, 1, 1}));
+    ASSERT_TRUE(l.can_start(2));
+    auto gstart = begin(++seq, 65, 2);
+    gstart.delivery = 65;
+    gstart.content += 65 * 62500;
+    EXPECT_TRUE(l.sent(gstart, 8192));
+}
+TEST(Wire, CrossRoleIdOrderingAndReuse) {
+    Input in;
+    auto m1 = begin(1, 10, 1);
+    m1.delivery = 10;
+    ASSERT_TRUE(in.accept(m1, 8192));
+    // Reusing another role's current stream or delivery id is rejected.
+    auto gbad = begin(2, 10, 2);
+    gbad.delivery = 5;
+    EXPECT_FALSE(in.accept(gbad, 8192));
+    gbad = begin(2, 5, 2);
+    gbad.delivery = 10;
+    EXPECT_FALSE(in.accept(gbad, 8192));
+    // A lower id on another role is legal when unique.
+    auto g1 = begin(2, 5, 2);
+    g1.delivery = 5;
+    EXPECT_TRUE(in.accept(g1, 8192));
+    // Same-role delivery must still rise; reusing another role's current delivery is rejected.
+    auto gpcm = data(3, 5, 2, 1);
+    gpcm.delivery = 5;
+    ASSERT_TRUE(in.accept(gpcm, 8192));
+    auto gpcm2 = data(4, 5, 2, 1);
+    gpcm2.first = 1;
+    gpcm2.content += gpcm.span;
+    gpcm2.delivery = 10;
+    EXPECT_FALSE(in.accept(gpcm2, 8192));
+    gpcm2.delivery = 6;
+    EXPECT_TRUE(in.accept(gpcm2, 8192));
+}
+TEST(Ledger, ScheduleAfterEpochStreamsSettle) {
+    Ledger l(4000, 1);
+    Reports r(attach);
+    ASSERT_TRUE(l.submit(1, 7, 2048, 1));
+    ASSERT_TRUE(l.sent(begin(), 8192));
+    ASSERT_TRUE(l.sent(data(), 8192));
+    ASSERT_TRUE(l.sent(finish(), 8192));
+    ASSERT_TRUE(r.accept(attach, l));
+    ASSERT_TRUE(r.accept(pos(), l));
+    EXPECT_EQ(l.find(7), nullptr);
+    EXPECT_TRUE(l.knows(1, 4));
+    EXPECT_TRUE(l.knows(1, 1));
+    EXPECT_FALSE(l.knows(1, 0));
+    EXPECT_FALSE(l.knows(1, 5));
+    EXPECT_FALSE(l.knows(2, 4));
+    EXPECT_TRUE(r.accept(plan(), l));
+    l.retire();
+    ASSERT_TRUE(l.credit(1, 2));
+    ASSERT_TRUE(l.next_session());
+    EXPECT_FALSE(l.knows(1, 4));
+}
+TEST(Content, FourHoursAfterBackwardStep) {
+    for (int ppm : {-100, 100}) {
+        Clock c;
+        ASSERT_TRUE(c.stamp(1, 2'000'000, origin, 2048));
+        ASSERT_TRUE(c.stamp(0, 2'000'000, origin));
+        const U64 step_arrival = origin + 100 * ms;
+        auto stepped = c.stamp(1, 1'000'000, step_arrival, 2048);
+        ASSERT_TRUE(stepped);
+        ASSERT_TRUE(stepped->reset);
+        ASSERT_EQ(stepped->epoch, 2U);
+        U64 next = stepped->content + stepped->span;
+        for (U64 i = 1; i < 337500; ++i) {
+            const auto us = 1'000'000 + i * 2048 * static_cast<U64>(1'000'000 + ppm) / 48000;
+            const auto jittered = i % 2 ? us + 19000 : us - 19000;
+            const auto arrival = step_arrival + i * 2048 * 1000 * ms / 48000;
+            auto picture = c.stamp(0, us, arrival);
+            auto t = c.stamp(1, jittered, arrival, 2048);
+            ASSERT_TRUE(picture && t);
+            ASSERT_EQ(picture->epoch, 2U);
+            ASSERT_EQ(t->epoch, 2U);
+            ASSERT_EQ(t->reason, 0U);
+            ASSERT_FALSE(t->reset);
+            ASSERT_LE(std::max(t->content, picture->content) -
+                          std::min(t->content, picture->content),
+                      20 * ms);
+            ASSERT_EQ(t->content, next);
+            next = t->content + t->span;
+        }
+        // After 4 h of +-100 ppm drift (~1.44 s), a new guidance prompt must still join epoch 2.
+        const U64 end_us = 1'000'000 + U64(337500) * 2048 * static_cast<U64>(1'000'000 + ppm) / 48000;
+        const U64 end_arrival = step_arrival + U64(337500) * 2048 * 1000 * ms / 48000;
+        auto prompt = c.stamp(2, end_us, end_arrival, 160);
+        ASSERT_TRUE(prompt);
+        EXPECT_EQ(prompt->epoch, 2U);
+        EXPECT_FALSE(prompt->reset);
+    }
+}
+TEST(Content, LateFirstMessageAndAbsurdStamps) {
+    // Late first message after a backward step: no reset on the on-time follow-up,
+    // and another channel joins against the updated offset.
+    Clock c;
+    ASSERT_TRUE(c.stamp(1, 1'000'000, origin, 4800));
+    ASSERT_TRUE(c.stamp(0, 1'350'000, origin + 350 * ms));
+    auto step = c.stamp(1, 100'000, origin + 1000 * ms, 4800);
+    ASSERT_TRUE(step && step->reset);
+    EXPECT_EQ(step->epoch, 2U);
+    auto on_time = c.stamp(1, 500'000, origin + 1020 * ms, 4800);
+    ASSERT_TRUE(on_time);
+    EXPECT_FALSE(on_time->reset);
+    EXPECT_EQ(on_time->epoch, 2U);
+    EXPECT_EQ(on_time->reason, 5U);
+    auto joined = c.stamp(0, 510'000, origin + 1030 * ms);
+    ASSERT_TRUE(joined);
+    EXPECT_EQ(joined->epoch, 2U);
+    EXPECT_FALSE(joined->reset);
+    // Absurd arrivals/stamps must not trigger signed overflow.
+    Clock extreme;
+    ASSERT_TRUE(extreme.stamp(0, 1'000'000, UINT64_MAX - 10 * ms));
+    auto reset = extreme.stamp(0, 100'000, 0);
+    ASSERT_TRUE(reset && reset->reset);
+    EXPECT_EQ(reset->epoch, 2U);
+    auto join_far = extreme.stamp(1, 100'000, UINT64_MAX - 1000 * ms, 160);
+    ASSERT_TRUE(join_far);
+    EXPECT_EQ(join_far->epoch, 0U);
+    EXPECT_FALSE(extreme.stamp(1, UINT64_MAX, 1000 * ms, 160));
+}
+TEST(Ledger, AdvancePresentedAndUnknownAfterCancel) {
+    Ledger l(4000, 1);
+    ASSERT_TRUE(l.submit(1, 7, 2048, 1));
+    ASSERT_TRUE(l.sent(begin(), 8192));
+    ASSERT_TRUE(l.sent(data(), 8192));
+    l.retire();
+    auto b = finish();
+    b.reason = 2;
+    ASSERT_TRUE(l.sent(b, 8192));
+    // audiod cancels its software queue (1000 frames) while 548 frames stay in hardware.
+    ASSERT_TRUE(l.report({1, 0, 0, 2, 7, 2048, 500, 1000, 1, 0, 0, 0}));
+    check(l, 1, 548);
+    EXPECT_TRUE(l.report({1, 0, 0, 3, 7, 2048, 900, 1000, 1, 0, 0, 0}));
+    check(l, 1, 148);
+    // Sum check must still reject presented + unknown + cancelled > received.
+    EXPECT_FALSE(l.report({1, 0, 0, 4, 7, 2048, 901, 1000, 1, 0, 0, 148}));
+    EXPECT_TRUE(l.report({1, 2, 0, 4, 7, 2048, 900, 1000, 1, 0, 0, 148}));
+    check(l, 1, 0);
+}
+TEST(Content, BackwardStepBeforeZeroOnStoppedStream) {
+    Clock c;
+    ASSERT_TRUE(c.stamp(1, 100'000'000, 20'000 * ms, 4800));
+    c.stop(1);
+    // 60 s backward step 20 s after boot maps before time 0; must reset, not return nullopt.
+    auto t = c.stamp(1, 40'000'000, 20'500 * ms, 4800);
+    ASSERT_TRUE(t);
+    EXPECT_TRUE(t->reset);
+    EXPECT_EQ(t->epoch, 2U);
+    EXPECT_EQ(t->content, 20'500 * ms);
+    auto next = c.stamp(1, 40'100'000, 20'600 * ms, 4800);
+    ASSERT_TRUE(next);
+    EXPECT_EQ(next->epoch, 2U);
+    EXPECT_FALSE(next->reset);
+}
+TEST(Ledger, LossRangesCappedAt64) {
+    Ledger l(4000, 1);
+    ASSERT_TRUE(l.submit(1, 7, 2048, 1));
+    ASSERT_TRUE(l.sent(begin(), 8192));
+    ASSERT_TRUE(l.sent(data(), 8192));
+    for (U64 i = 1; i <= 70; ++i)
+        ASSERT_TRUE(l.report({1, 0, 0, i + 1, 7, 2048, i, 0, 1, 0, 0, i}));
+    const auto *s = l.find(7);
+    ASSERT_NE(s, nullptr);
+    EXPECT_EQ(s->losses.size(), 64U);
+    EXPECT_EQ(s->losses.front().first, 1U);
+    EXPECT_EQ(s->losses.back().first, 127U);
+    EXPECT_EQ(s->counts.output_lost, 70U);
+    EXPECT_EQ(l.budget(1).totals.output_lost, 70U);
+}
+TEST(Wire, ScheduleOverlapSpeakerLimitAndSpanTolerance) {
+    // Segment overlap on each axis separately.
+    auto s = plan();
+    s.count = 2;
+    s.segments[0] = {100, 200, 1000, 1100};
+    s.segments[1] = {199, 300, 1100, 1200}; // content overlap only
+    EXPECT_TRUE(encode(s, 8192).empty());
+    s.segments[1] = {200, 300, 1099, 1200}; // speaker overlap only
+    EXPECT_TRUE(encode(s, 8192).empty());
+    s.segments[1] = {200, 300, 1100, 1200}; // touching on both axes
+    EXPECT_FALSE(encode(s, 8192).empty());
+
+    // 5 s limit on speaker time even when content duration <= 5 s and slope is within 0.9-1.1.
+    s = plan();
+    s.count = 1;
+    s.segments[0] = {0, 4900 * ms, 0, 5000 * ms};
+    EXPECT_FALSE(encode(s, 8192).empty());
+    s.segments[0] = {0, 4900 * ms, 0, 5000 * ms + 1};
+    EXPECT_TRUE(encode(s, 8192).empty());
+
+    // Record span tolerance: nominal +- (nominal / 200 + 2).
+    auto b = data();
+    const U64 nominal = b.frames * 1000 * ms / rate(b.role);
+    const U64 tol = nominal / 200 + 2;
+    b.span = static_cast<U32>(nominal - tol);
+    EXPECT_FALSE(encode(b, 8192).empty());
+    b.span = static_cast<U32>(nominal + tol);
+    EXPECT_FALSE(encode(b, 8192).empty());
+    b.span = static_cast<U32>(nominal - tol - 1);
+    EXPECT_TRUE(encode(b, 8192).empty());
+    b.span = static_cast<U32>(nominal + tol + 1);
+    EXPECT_TRUE(encode(b, 8192).empty());
+}
+TEST(Ledger, UnprotectedReverseAndCancelRules) {
+    // Reuse of a stream id (same role and across roles).
+    {
+        Ledger l(4000, 1);
+        ASSERT_TRUE(l.submit(1, 7, 2048, 1));
+        ASSERT_TRUE(l.sent(begin(1, 7, 1), 8192));
+        ASSERT_TRUE(l.sent(data(2, 7, 1, 2048), 8192));
+        ASSERT_TRUE(l.sent(finish(3, 7, 1, 2048), 8192));
+        EXPECT_FALSE(l.submit(1, 7, 2048, 2));
+        EXPECT_FALSE(l.submit(2, 7, 160, 2));
+    }
+
+    // Route change without a new generation in POSITION and in SCHEDULE.
+    {
+        Ledger l(4000, 1);
+        Reports r(attach);
+        ASSERT_TRUE(l.submit(1, 7, 2048, 1));
+        ASSERT_TRUE(l.sent(begin(), 8192));
+        ASSERT_TRUE(l.sent(data(), 8192));
+        ASSERT_TRUE(r.accept(attach, l));
+        auto p = pos();
+        p.flags = 1;
+        p.presented = 512;
+        p.route = 1;
+        p.generation = 2;
+        ASSERT_TRUE(r.accept(p, l));
+        // POSITION route change without generation bump.
+        auto p2 = p;
+        p2.sequence = 3;
+        p2.route = 2;
+        EXPECT_FALSE(r.accept(p2, l));
+        // SCHEDULE route change without generation bump.
+        auto s = plan();
+        s.sequence = 3;
+        s.generation = 2;
+        s.route = 2;
+        EXPECT_FALSE(r.accept(s, l));
+        // SCHEDULE on same route succeeds; then another SCHEDULE with new route & same gen fails.
+        s.route = 1;
+        ASSERT_TRUE(r.accept(s, l));
+        s.sequence = 4;
+        s.route = 2;
+        EXPECT_FALSE(r.accept(s, l));
+        // Bumping generation allows the new route in both SCHEDULE and POSITION.
+        s.generation = 3;
+        ASSERT_TRUE(r.accept(s, l));
+        p2.sequence = 5;
+        p2.generation = 3;
+        p2.route = 1; // old route on new gen after SCHEDULE set route=2
+        EXPECT_FALSE(r.accept(p2, l));
+        p2.route = 2;
+        EXPECT_TRUE(r.accept(p2, l));
+    }
+
+    // POSITION that raises unknown with bit 0 (observed) set is rejected.
+    {
+        Ledger l(4000, 1);
+        ASSERT_TRUE(l.submit(1, 7, 2048, 1));
+        ASSERT_TRUE(l.sent(begin(), 8192));
+        ASSERT_TRUE(l.sent(data(), 8192));
+        Position p{1, 1, 1, 2, 7, 2048, 512, 0, 1, origin, origin + 100 * ms, 16};
+        EXPECT_FALSE(l.report(p));
+        p.flags = 0;
+        p.at = p.until = 0;
+        EXPECT_TRUE(l.report(p));
+    }
+
+    // Final POSITION with received below what was sent is rejected.
+    {
+        Ledger l(4000, 1);
+        ASSERT_TRUE(l.submit(1, 7, 2048, 1));
+        ASSERT_TRUE(l.sent(begin(), 8192));
+        ASSERT_TRUE(l.sent(data(), 8192));
+        ASSERT_TRUE(l.sent(finish(), 8192));
+        EXPECT_FALSE(l.report({1, 2, 0, 2, 7, 1024, 1024, 0, 1, 0, 0, 0}));
+        EXPECT_TRUE(l.report({1, 2, 0, 2, 7, 2048, 2048, 0, 1, 0, 0, 0}));
+    }
+
+    // aa_cancel totals when a final POSITION follows END 2 with unsent frames.
+    {
+        Ledger l(4000, 1);
+        ASSERT_TRUE(l.submit(1, 7, 4096, 1));
+        ASSERT_TRUE(l.sent(begin(), 8192));
+        auto first = data();
+        first.flags = 1; // not last block of the 4096-frame delivery
+        ASSERT_TRUE(l.sent(first, 8192));
+        l.retire();
+        auto e = finish(3, 7, 1, 2048);
+        e.reason = 2;
+        ASSERT_TRUE(l.sent(e, 8192));
+        ASSERT_TRUE(l.report({1, 2, 0, 2, 7, 2048, 2048, 0, 1, 0, 0, 0}));
+        check(l, 1, 0);
+        EXPECT_EQ(l.budget(1).records, 0U);
+        EXPECT_EQ(l.budget(1).totals.aa_cancel, 2048U);
+        ASSERT_FALSE(l.recent().empty());
+        EXPECT_EQ(l.recent().back().counts.aa_cancel, 2048U);
+    }
 }
 } // namespace
 } // namespace aa::ipc::audio

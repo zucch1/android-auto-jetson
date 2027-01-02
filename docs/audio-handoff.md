@@ -136,7 +136,10 @@ live grant (RH §4.3 point 6), and withholding credits here would stall the sess
 
 One `SOCK_SEQPACKET` packet is one record. **All integers are little-endian and unsigned.** Reserved fields are zero.
 The sizes are exact. Counters, ids and time ranges never wrap. The three ATTACH ids are nonzero.
-On the wire a delivery id rises on its first appearance (START or the first PCM of a later delivery).
+On the wire stream and delivery ids rise within each role (a delivery id on its first appearance: START or
+the first PCM of a later delivery) and are unique across roles. A peer rejects a stream or delivery id that
+matches another role's latest id (and, in `audiod`, any unsettled stream of another role); with bounded state
+it cannot detect reuse of an older id from another role after that role has moved past it and settled it.
 All its blocks repeat the same id and phone stamp. START and its first PCM agree on time and stamp.
 Within a stream the epoch stays fixed, including epoch 0, and known content ranges touch.
 
@@ -164,8 +167,8 @@ or refuses.
 | 10 | 2 | `bits` | 16 |
 | 12 | 4 | `frames` | In this record. Above 0 only for PCM |
 | 16 | 8 | `sequence` | |
-| 24 | 8 | `stream` | Never 0, rises across all roles, never reused within a grant |
-| 32 | 8 | `delivery` | The phone's message. Never 0, rises across all roles |
+| 24 | 8 | `stream` | Never 0, rises within each role, unique across roles, never reused within a grant |
+| 32 | 8 | `delivery` | The phone's message. Never 0, rises within each role, unique across roles |
 | 40 | 8 | `first` | Stream frame number of the first frame. For END: the number of frames sent |
 | 48 | 8 | `content_epoch` | 0 when unknown |
 | 56 | 8 | `content_ns` | Content time of `first`, 0 when unknown |
@@ -224,7 +227,6 @@ or refuses.
 - `cancelled` above 0 is legal only after END with reason 2 or 3, after EOF, or once AA has started to retire the
   endpoint. Otherwise it is a fault.
 - Clear both observation times when bit 0 is clear. Observing requires at least one presented frame.
-  Once cancellation begins, presented and unknown cannot advance past the cancelled suffix.
 - Send one per playing role at least every 50 ms.
 - **The final bit settles the stream.** It is legal once END or EOF was read and the three counts add up to every
   frame received, which after END is END's `first`. Nothing may follow for that stream.
@@ -336,13 +338,12 @@ test gives zero jumps over 42,666, 42,578 and 42,580 deliveries respectively. Ar
 244, 239 and 267 ms. They cannot stand in for phone stamps or validate real stamp jitter.
 
 - **Forward:** END 5 and a new stream at the new stamp, same epoch.
-- **Backward**, in audio or video: END 4 on all roles. The stamp and arrival of the channel that stepped fix the new
-  constant and a new epoch. Every other channel has unknown time until one of its stamps plus the new constant lies
-  within 250 ms of that message's arrival, however long that takes.
-- **The constant is fixed anew** if the channel that stepped later arrives over 250 ms ahead of it (its first message
-  was late), or if another channel steps back over 40 ms from
-  its last accepted phone stamp and still doesn't fit. This arrival check applies after a backward step.
-  Ordinary jitter in the initial epoch never moves the anchor.
+- **Backward**, in audio or video (or a stamp that maps below 0): END 4 on all roles. The stamp and arrival of the
+  channel that stepped fix the new constant and a new epoch. Every other channel has unknown time until the offset
+  (`mapped - arrival`) of one of its stamps lies within 250 ms of the last accepted offset in this epoch, however long
+  that takes.
+- **The constant is fixed anew** if another channel steps back over 40 ms from its last accepted phone stamp and still
+  doesn't fit.
 - **A new stream** in the same role and epoch never begins before the content end of the one before. Its begin is
   moved up to there.
 - **No stamp** (`phone_us` 0) in a running stream: the count goes on without correction.
@@ -502,7 +503,8 @@ retired:  submitted = presented + unknown + discarded
 | `output_lost` (unknown) | `unknown` in POSITION: a route went away with sound in it and the device can't say how far it got. `audiod` must never count such frames as presented |
 | `unreported` (unknown) | Sent or perhaps sent, and neither `presented`, `unknown` nor `cancelled` in the last accepted POSITION. Frames only `received` are here too |
 
-Each is one range per stream, except that `output_lost` has one per loss. `unknown` is never turned into `discarded`
+Each is one range per stream, except that `output_lost` keeps up to the first 64 loss ranges per stream (the total
+stays in the counts). `unknown` is never turned into `discarded`
 afterwards: a `cancelled` proof shows the output is quiet, not what was heard.
 
 ### 6.2 What survives what

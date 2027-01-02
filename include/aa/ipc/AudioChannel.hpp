@@ -22,6 +22,7 @@ constexpr bool valid_role(Byte role) { return role >= 1 && role <= 3; }
 constexpr bool payload_ok(U32 n) { return n >= 1024 && n <= 8192 && n % 4 == 0; }
 constexpr U32 record_limit = 16384;
 constexpr U32 stream_limit = 64;
+constexpr U32 loss_limit = 64;
 
 enum Kind : Byte { start = 1, pcm = 2, end = 3 };
 struct Block {
@@ -73,10 +74,10 @@ class Input {
     };
     std::array<Cursor, 4> roles_{};
     struct Floor {
-        U64 epoch{}, content{};
+        U64 epoch{}, content{}, stream{}, delivery{};
     };
     std::array<Floor, 4> floors_{};
-    U64 sequence_{}, stream_{}, delivery_{};
+    U64 sequence_{};
 };
 
 struct Counts {
@@ -127,7 +128,7 @@ class Ledger {
         std::deque<U64> deliveries;
     };
     struct Role : Budget {
-        U64 latest{};
+        U64 latest{}, epoch{};
         std::optional<U64> since;
     };
     bool room(Byte role) const;
@@ -173,8 +174,7 @@ class Clock {
         bool running{}, known{}, joining{};
     };
     std::array<Lane, 4> lanes_{};
-    U64 epoch_{}, anchor_us_{}, anchor_ns_{};
-    Byte anchor_role_{};
+    U64 epoch_{}, anchor_us_{}, anchor_ns_{}, ref_mapped_{}, ref_arrival_{};
     std::optional<Timing> map(Byte, U64, U64, U32);
 };
 } // namespace aa::ipc::audio

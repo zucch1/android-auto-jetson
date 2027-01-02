@@ -5,6 +5,12 @@
 namespace aa::ipc::audio {
 namespace {
 U64 distance(U64 a, U64 b) { return a > b ? a - b : b - a; }
+bool offset_within(U64 mapped, U64 arrival, U64 ref_mapped, U64 ref_arrival, U64 limit) {
+    const bool neg = mapped < arrival, ref_neg = ref_mapped < ref_arrival;
+    const U64 mag = distance(mapped, arrival), ref_mag = distance(ref_mapped, ref_arrival);
+    return neg == ref_neg ? distance(mag, ref_mag) <= limit
+                          : mag <= limit && ref_mag <= limit - mag;
+}
 constexpr U64 jump = 40 * ms;
 constexpr U64 fit = 250 * ms;
 } // namespace
@@ -40,19 +46,15 @@ std::optional<Timing> Clock::map(Byte role, U64 us, U64 arrival, U32 frames) {
             if (us > anchor_us_ && delta > UINT64_MAX - anchor_ns_)
                 return {};
             mapped = us >= anchor_us_ ? anchor_ns_ + delta : negative ? 0 : anchor_ns_ - delta;
-            if (lane.joining && (negative || distance(mapped, arrival) > fit)) {
+            if (lane.joining &&
+                (negative || !offset_within(mapped, arrival, ref_mapped_, ref_arrival_, fit))) {
                 // A straggler from the old clock cannot become the anchor.
                 reset = lane.last_us > us && lane.last_us - us > jump / 1000;
                 usable = reset;
-            } else if (lane.known && lane.running && mapped < lane.next &&
-                       lane.next - mapped > jump) {
-                reset = true;
-            } else if (epoch_ > 1 && role == anchor_role_ && mapped > arrival &&
-                       mapped - arrival > fit) {
+            } else if (negative || (lane.known && lane.running && mapped < lane.next &&
+                                    lane.next - mapped > jump)) {
                 reset = true;
             }
-            if (negative && usable && !reset)
-                return {};
         }
         if (!epoch_ || reset) {
             if (epoch_ == UINT64_MAX)
@@ -60,7 +62,6 @@ std::optional<Timing> Clock::map(Byte role, U64 us, U64 arrival, U32 frames) {
             ++epoch_;
             anchor_us_ = us;
             anchor_ns_ = arrival;
-            anchor_role_ = role;
             mapped = arrival;
             if (reset) {
                 t.reset = true;
@@ -73,6 +74,8 @@ std::optional<Timing> Clock::map(Byte role, U64 us, U64 arrival, U32 frames) {
             }
         }
         if (usable) {
+            ref_mapped_ = mapped;
+            ref_arrival_ = arrival;
             lane.joining = false;
             lane.last_us = us;
         }

@@ -92,6 +92,7 @@ bool Ledger::sent(const Block &b, U32 payload) {
     if (b.kind == start) {
         s.started = true;
         s.epoch = b.epoch;
+        roles_[b.role].epoch = std::max(roles_[b.role].epoch, b.epoch);
         ++roles_[b.role].active;
     }
     if (b.kind == pcm) {
@@ -106,10 +107,7 @@ bool Ledger::sent(const Block &b, U32 payload) {
     return true;
 }
 bool Ledger::knows(Byte role, U64 epoch) const {
-    return std::any_of(entries_.begin(), entries_.end(), [&](const auto &pair) {
-        const auto &s = pair.second;
-        return s.role == role && s.epoch == epoch && s.sent;
-    });
+    return valid_role(role) && epoch && epoch <= roles_[role].epoch;
 }
 void Ledger::fold(U64 id) {
     auto &s = entries_.at(id);
@@ -131,13 +129,11 @@ bool Ledger::report(const Position &p) {
     const bool final = p.flags & 2;
     if (!s.started || p.role != s.role || p.received < s.received || p.received > s.sent ||
         p.presented < c.presented || p.unknown < c.output_lost || p.cancelled < c.output_cancel ||
-        (p.cancelled && !retiring_) ||
-        (c.output_cancel && (p.presented != c.presented || p.unknown != c.output_lost)) ||
-        (p.unknown > c.output_lost && (p.flags & 1)) || (final && !s.ended && !shutdown_) ||
-        (final && p.received != s.sent))
+        (p.cancelled && !retiring_) || (p.unknown > c.output_lost && (p.flags & 1)) ||
+        (final && !s.ended && !shutdown_) || (final && p.received != s.sent))
         return false;
     auto &r = roles_[s.role];
-    if (p.unknown > c.output_lost)
+    if (p.unknown > c.output_lost && s.losses.size() < loss_limit)
         s.losses.push_back({p.presented + c.output_lost, p.unknown - c.output_lost});
     r.totals.presented += p.presented - c.presented;
     r.totals.output_lost += p.unknown - c.output_lost;
@@ -163,6 +159,8 @@ bool Ledger::next_session() {
         std::any_of(roles_.begin(), roles_.end(), [](const Role &r) { return r.owed != 0; }))
         return false;
     input_ = {};
+    for (auto &r : roles_)
+        r.epoch = 0;
     retiring_ = shutdown_ = false;
     return true;
 }

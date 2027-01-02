@@ -178,27 +178,38 @@ bool Input::accept(const Block &b, U32 payload) {
     if (!payload_ok(payload) || !valid(b, payload) || b.sequence != sequence_ + 1)
         return false;
     auto c = roles_[b.role];
-    auto &floor = floors_[b.role];
+    auto floor = floors_[b.role];
+    auto used_elsewhere = [&](U64 Floor::*field, U64 id) {
+        for (Byte other = 1; other <= 3; ++other)
+            if (other != b.role && floors_[other].*field == id)
+                return true;
+        return false;
+    };
     if (b.kind == start) {
         if (b.epoch &&
             (b.epoch < floor.epoch || (b.epoch == floor.epoch && b.content < floor.content)))
             return false;
-        if (c.stream || b.stream <= stream_ || b.delivery <= delivery_)
+        if (c.stream || b.stream <= floor.stream || b.delivery <= floor.delivery ||
+            used_elsewhere(&Floor::stream, b.stream) ||
+            used_elsewhere(&Floor::delivery, b.delivery))
             return false;
         c = {b.stream, 0, b.delivery, b.epoch, b.content, b.phone_us};
-        stream_ = b.stream;
+        floor.stream = b.stream;
+        floor.delivery = b.delivery;
     } else {
         if (c.stream != b.stream || c.first != b.first)
             return false;
         if (b.kind == end) {
             if (!c.last && b.reason != 2 && b.reason != 3)
                 return false;
-            if (c.epoch)
-                floor = {c.epoch, c.content};
+            if (c.epoch) {
+                floor.epoch = c.epoch;
+                floor.content = c.content;
+            }
             c = {};
         } else {
             if (c.last) {
-                if (b.delivery <= delivery_)
+                if (b.delivery <= floor.delivery || used_elsewhere(&Floor::delivery, b.delivery))
                     return false;
                 c.delivery = b.delivery;
                 c.phone_us = b.phone_us;
@@ -214,9 +225,10 @@ bool Input::accept(const Block &b, U32 payload) {
             c.last = b.flags & 2;
             if (!c.last && c.frames == largest(b.role))
                 return false;
+            floor.delivery = c.delivery;
         }
     }
-    delivery_ = std::max(delivery_, b.delivery);
+    floors_[b.role] = floor;
     roles_[b.role] = c;
     sequence_ = b.sequence;
     return true;

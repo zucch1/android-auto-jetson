@@ -100,10 +100,10 @@ struct Output {
         Schedule s{role, 0, 1, 0, 1, 0, time, time + 100 * ms, 1};
         for (const auto &t : tracks) {
             for (const auto &x : t.pieces) {
-                if (!x.begin || !t.epoch || (s.count && t.epoch != s.epoch))
+                if (!t.epoch || (s.count && t.epoch != s.epoch))
                     return s;
-                if (s.count == 8) {
-                    s.more = 1;
+                if (!x.begin || s.count == 8) {
+                    s.more = s.count != 0;
                     return s;
                 }
                 s.epoch = t.epoch;
@@ -155,7 +155,15 @@ struct Consumer {
                 return false;
             auto r = decode(Bytes(bytes).first(static_cast<size_t>(n)), attach.payload);
             auto b = r ? std::get_if<Block>(&*r) : nullptr;
-            if (!b || !input.accept(*b, attach.payload) || !outputs[b->role].read(*b, now()))
+            if (!b || !input.accept(*b, attach.payload))
+                return false;
+            if (b->kind == start)
+                for (Byte other = 1; other <= 3; ++other)
+                    if (other != b->role &&
+                        std::any_of(outputs[other].tracks.begin(), outputs[other].tracks.end(),
+                                    [&](const Track &t) { return t.pos.stream == b->stream; }))
+                        return false;
+            if (!outputs[b->role].read(*b, now()))
                 return false;
         }
         return true;
