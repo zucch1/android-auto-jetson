@@ -149,8 +149,7 @@ int run_wireless_projection(const Options& options, app::WirelessReceiver& recei
     // until the first playout write when video_hold is "match".
     log_line(aa::tools::media_policy_json("wireless_media_policy", playout_options,
                                           managed_audio ? audio::kWirelessCreditWindow : options.audio_max_unacked,
-                                          follow, video_hold,
-                                          video_max_unacked));
+                                          follow, video_hold, video_max_unacked));
     // Receiver precedes ControlService so its confirmation observer is valid
     // throughout bus dispatch and the bus's final owner teardown.
     auto link_config = media.config(options.video_profiles);
@@ -751,8 +750,8 @@ int run_managed(const Options& options, trust::ApprovedPhoneStore& store, helper
                 continue;
             }
             (void)AudioBaseline::poll(*grants, screen_baseline.descriptor(),
-                                      audio_control.has_endpoint() || wireless_audio.has_retiring() || WirelessAudioLifecycle::has_abandoned() ||
-                                          wired.running() || wired.exiting() || probe.running() || probe.exiting());
+                                      audio_control.has_endpoint() || wireless_audio.has_retiring() ||
+                                          WirelessAudioLifecycle::has_abandoned() || wired.running() || wired.exiting() || probe.running() || probe.exiting());
         }
         if (const auto exit = supervisor.step(wait)) {
             supervisor.stop_approval();

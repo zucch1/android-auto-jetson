@@ -18,8 +18,8 @@ namespace aa::tools {
 // Managed mode: joins one phone link to AudioControl, which hands its sound to
 // infotainment (docs/audio-handoff.md §§3, 6, 8). No sound output is opened.
 // AudioControl's callbacks only queue here. service() writes to the phone.
-// Thread: the one that runs the session and AudioControl. None of this blocks,
-// except that a write to the phone may re-enter the transport's checkpoint.
+// Thread: the one that runs the session and AudioControl. Only service() can
+// take time: a write to a slow phone re-enters the transport's checkpoint.
 class ManagedAudio final {
 public:
     using Clock = std::chrono::steady_clock;
