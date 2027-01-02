@@ -3,13 +3,14 @@
 
     timeline.csv  what took effect in the source's timeline, when, and until when
     states.csv    whether the source knew the schedule and the observed position
-    packets.csv   every delivery; slices.csv every 10 ms of them, as found in the capture
+    packets.csv   every delivery; slices.csv its continuous pieces on the monitor
     run           the plan, the source's ledgers, when each fault came, CPU
     located       silences in each segment's sound, and what no delivery explains
 
 All files are read as streams, so a long run needs little memory.
 """
-from collections import Counter, deque
+from collections import Counter, deque, namedtuple
+import heapq
 import math
 
 MS = 1_000_000
@@ -18,15 +19,6 @@ PERIOD = {1: 2048 / 48000, 2: 768 / 16000, 3: 768 / 16000}
 FRAMES = {1: 2048, 2: 768, 3: 768}
 # docs/resource-handoff.md section 4.3, and docs/capability-gate.md for the CPU.
 P99_MS, WORST_MS, UNKNOWN_MS, LATENCY_MS, CAP_MS, CPU_PERCENT = 5, 10, 100, 200, 700, 50
-ROUTE_MS = 150  # the bench's mixer opens a new output for this long
-# Steady state begins again this long after a fault's silence: the prototype's stall term. Until the
-# deliveries from before a long stall have been played, its timeline drops every schedule.
-SETTLE_MS = 500
-SLICE_NS = 18_100_000  # locate's longest slice, the last one of a 16 kHz delivery
-# A new generation withdraws the schedule and gives it again in the messages right after. The source
-# reads them every 2 ms, so for two readings the old one still counts, if it had not run out.
-HANDOVER_NS = 4 * MS
-EDGE_NS = 2 * MS  # a cycle's nominal start may lie just before the fault that kept it empty
 # Section 4.3 names these conditions. A plan without one of them is not a pass.
 CONDITIONS = ("steady", "guidance", "source_stall", "consumer_stall", "route", "beyond_cap", "disconnect", "after")
 NOT_JUDGED = [
@@ -50,13 +42,13 @@ class Errors:
     def __init__(self, sounds):
         self.counts, self.missing, self.where, self.sounds = Counter(), 0, [], sounds
 
-    def add(self, error, segment, at):
+    def add(self, error, segment, at, weight=1):
         if error is None:
-            self.missing += 1
+            self.missing += weight
             if len(self.where) < 5:
                 self.where.append([segment, round((at - self.sounds[segment]["from"]) / MS, 1)])
         else:
-            self.counts[math.ceil(abs(error) / 1000)] += 1
+            self.counts[math.ceil(abs(error) / 1000)] += weight
 
     def values(self):
         total, seen = self.counts.total() + self.missing, 0
@@ -75,218 +67,249 @@ class Errors:
 
 
 class Timeline:
-    """The source's own view, replayed: only what it had accepted, for as long as that was valid."""
+    """Replay accepted changes in order. A refresh replaces its slot, a fence clears both routes."""
 
-    def __init__(self, path):
-        self.rows, self.next = rows(path), None
-        self.ranges, self.observed, self.barriers = {}, None, []
-        self.before = (-math.inf, {}, None)  # when a generation took over, and what it replaced
-        self.step()
+    def __init__(self, path, states):
+        self.states = []
+        changes = ((at, 4, scheduled, observed) for at, scheduled, observed in states)
+        reports = (tuple(map(int, r)) for r in rows(path))
+        self.events = heapq.merge(reports, changes, key=lambda r: r[0])
+        self.next = next(self.events, None)
+        self.selected = self.holds = 0
+        self.ranges, self.position = {}, None
 
-    def step(self):
-        row = next(self.rows, None)
-        self.next = row and tuple(map(int, row))
-
-    def advance(self, until, seen):
+    def advance(self, until, observe):
         while self.next and self.next[0] <= until:
-            at, kind, route, valid, first, end, start, stop = self.next
-            if kind == 1:
-                self.ranges[first, end] = (valid, start, stop)
-                for key in [k for k, v in self.ranges.items() if v[0] <= at]:
-                    del self.ranges[key]
-            elif kind == 2:
-                self.observed = (at, valid)
-                seen(at, first, end, start, stop)
-            else:
-                if kind == 3 and route and self.barriers and self.barriers[-1][1] == route:
-                    self.before = (at, self.ranges, self.observed)
-                else:
-                    self.before = (-math.inf, {}, None)
-                self.ranges, self.observed = {}, None
+            event = self.next
+            self.next = next(self.events, None)
+            if event[1] == 4:
+                # A forward schedule may be revised before the first sound.
+                last = next(reversed(self.ranges.values()), None)
+                future = last[2:] if last and event[0] < last[0] else (0, 0)
+                self.states.append((event[0], *event[2:], self.selected, future))
+                continue
+            at, kind, route, valid, first, end, start, stop = event
+            if kind in (0, 3):
+                self.ranges.clear()
+                self.position = None
                 if kind == 3:
-                    self.barriers.append((at, route))
-            self.step()
+                    self.selected = route
+                    self.holds += not route
+            elif route == self.selected:
+                if kind == 1:
+                    self.ranges[first, end] = valid, start, stop, at
+                    if len(self.ranges) > 64:
+                        del self.ranges[next(iter(self.ranges))]
+                else:
+                    self.position = event
+                    observe(*event)
 
-    def error(self, content, heard):
-        """Signed error of the schedule in force at `heard`, or None without one."""
-        for ranges in self.ranges, self.before[1] if heard - self.before[0] <= HANDOVER_NS else {}:
-            for (first, end), (valid, start, stop) in ranges.items():
-                # 48 kHz positions round to within half a frame of the content time.
-                if first <= content + 11_000 < end and heard < valid:
-                    return heard - (start + (content - first) * (stop - start) / (end - first))
+    def schedule(self, sink, content, at):
+        if sink == self.selected:
+            for first, end in reversed(self.ranges):
+                if first <= content < end:
+                    valid, start, stop, _ = self.ranges[first, end]
+                    if at < valid:
+                        return first, end, start, stop
+                    break
         return None
-
-    def position_known(self, heard):
-        old = self.before[2] if heard - self.before[0] <= HANDOVER_NS else None
-        return any(o and heard < o[1] for o in (self.observed, old))
 
 
 def silence_of(fault, sound):
-    """The silence this fault caused, or None: [from, to]. A killed consumer never comes back."""
-    kind, value, at = fault["kind"], fault["ms"] * MS, fault["at"] - EDGE_NS
+    """Only the interruption at the injection, ending with the first resumed sample."""
+    kind, at = fault["kind"], fault["at"]
     if kind == "kill":
-        return [sound["to"], None] if at <= sound["to"] <= at + 100 * MS else None
-    for begin, end, before, after, _ in sound["silences"]:
-        if kind == "stall" and at <= begin <= at + value <= end:
+        return [sound["to"], None] if at <= sound["to"] <= at + UNKNOWN_MS * MS else None
+    for begin, end, before, after, *_ in sound["silences"]:
+        if kind == "stall" and at <= begin <= at + fault["ms"] * MS <= end:
             return [begin, end]
-        if at <= begin <= at + 100 * MS:
-            if kind == "stop" and end - begin >= value - 50 * MS:
-                return [begin, end]
-            if kind == "route" and before != after:
+        if at <= begin <= at + UNKNOWN_MS * MS:
+            if (kind == "route" and before != after) or (kind == "stop" and end >= at + fault["ms"] * MS):
                 return [begin, end]
     return None
 
 
-def explained_ms(fault, silence):
-    """How much of its silence a fault explains. The rest counts as latency."""
-    begin, end = silence
-    longest = {"stall": fault["at"] + fault["ms"] * MS - begin, "stop": fault["ms"] * MS, "route": ROUTE_MS * MS}
-    return min(end - begin, longest[fault["kind"]] + 100 * MS)
-
-
-def unknown_after(states, bit, fault, onset, resumed):
-    """Milliseconds until the source reported unknown, or why that is not shown."""
-    known = None
-    began = None
-    for at, *flags in states:
+def unknown_after(states, bit, fault, onset, resume, sink, observed_at, deadline):
+    """Every state transition counts. A forward schedule can precede the first resumed sample."""
+    known = began = None
+    for at, scheduled, observed, route, future in states:
+        flag = observed if bit else scheduled
         if at <= fault["at"]:
-            known = flags[bit]
+            known = flag
         elif known != 1:
             return "not known before the fault"
-        elif began is None:
-            if at > onset + UNKNOWN_MS * MS:
-                break
-            if not flags[bit]:
+        elif at > deadline:
+            break
+        elif not flag:
+            if began is None:
                 began = at
-        elif flags[bit]:
-            # A loss that ended before the output fell silent belongs to something else.
-            if at <= onset:
-                began = None
-                continue
-            return max(0, began - onset) / MS if at <= resumed else "not known again"
-    return "not known again" if began else "never unknown" if known == 1 else "not known before the fault"
+        elif began is not None:
+            stop, accepted = future
+            fresh = (observed_at and at >= observed_at) if bit else accepted >= began and stop > resume
+            if at <= onset or route != sink or not fresh:
+                return "stale known"
+            return max(0, began - onset) / MS
+    return "never unknown" if began is None else "not known again"
+
+
+def difference(at, content, first, end, start, stop):
+    return at - (start + (content - first) * (stop - start) / (end - first))
+
+
+def span(n):
+    return n * 10**9 // 48000
+
+
+Row = namedtuple("Row", "at name role epoch first frames left right content phone arrival sink quiet_until", defaults=[0] * 11)
+
+
+def stretches(root):
+    """Merge overlapping roles. Split at most every millisecond, retaining both channels.
+
+    first and count are in monitor frames, including all three repeats of each mono sample.
+    The original packet arrival is constant. An unheard tail still occupies source positions.
+    """
+    pending = []
+    for row in rows(root / "slices.csv"):
+        role, epoch, first, frames, left, right, content, phone, arrival, sink, at = map(int, row[1:])
+        while pending and pending[0][0] <= at:
+            yield heapq.heappop(pending)
+        for i in range(0, frames, 48):
+            n = min(48, frames - i)
+            offset = span(i)
+            yield_at = at + offset if at else 0
+            heapq.heappush(pending, Row(yield_at, row[0], role, epoch, first + i, n, min(n, max(0, left - i)),
+                                     min(n, max(0, right - i)), content + offset, phone + offset, arrival, sink))
+    while pending:
+        yield heapq.heappop(pending)
+
+
+def table(root, sounds, timeline, observe):
+    """Join the captured rows and interruptions to AA's state at output time.
+
+    Role zero represents silence across the mix. Keep identical consecutive
+    silent milliseconds as a single interval. Time zero means never heard.
+    """
+    quiet = (Row(begin, s["name"], sink=sink, quiet_until=end)
+             for s in sounds.values() for begin, end, sink, *_ in s["silences"])
+    for row in heapq.merge(stretches(root), quiet):
+        if row.at:
+            timeline.advance(row.at, observe)
+        # The mixer places content on the nearest output frame.
+        content = span((row.content * 48000 + 500_000_000) // 10**9)
+        schedule = timeline.schedule(row.sink, content, row.at) if row.role and row.at else None
+        pos = timeline.position
+        yield row, content, schedule, pos if pos and pos[2] == row.sink and row.at < pos[3] else None
+    timeline.advance(math.inf, observe)
 
 
 def score(root, run, located):
     plan = {s["name"]: s for s in run["plan"]}
     sounds = {s["name"]: s for s in located["segments"]}
-    states = [tuple(map(int, row)) for row in rows(root / "states.csv")]
+    states = (tuple(map(int, row)) for row in rows(root / "states.csv"))
     inject = run.get("inject")
     limits = {}
 
     def limit(name, passed, **values):
         limits[name] = {"verdict": "pass" if passed else "fail", **values}
 
-    silences = {}
+    silences, gaps = {}, Counter()
     for name, segment in plan.items():
-        if segment["fault"]:
-            sound = sounds.get(name)
-            silences[name] = silence_of(segment["fault"], sound) if sound and segment["fault"].get("at") else None
+        fault, sound = segment["fault"], sounds.get(name)
+        if fault:
+            silences[name] = silence_of(fault, sound) if sound and fault.get("at") else None
 
-    # One pass over the sound in time order, with the source's timeline beside it.
-    timeline = Timeline(root / "timeline.csv")
+    timeline = Timeline(root / "timeline.csv", states)
     schedule, observed = Errors(sounds), Errors(sounds)
     latency, hold, late = {}, {}, 0
     recent, epochs, drift = deque(), {}, {}
-    passed = {}  # per segment: silences so far, how much of them was a wait, and when the last one ended
-    last_heard = disorder = 0
-    short = [0]
+    comparable, started, fresh, routes = set(), {}, {}, {}
+    recovery, interrupted = Counter(), Counter()
+    last_heard = disorder = impossible = 0
 
-    def judged(name, at):
-        """In steady state: not from a fault until the sound is back and has settled."""
-        segment = plan.get(name)
-        if not segment:
-            return False
-        if not segment["fault"]:
-            return True
-        begin, silence = segment["fault"].get("at"), silences[name]
-        return begin is not None and (at < begin or bool(silence and silence[1]) and at >= silence[1] + SETTLE_MS * MS)
+    def seen(at, kind, route, valid, first, end, start, stop):
+        # An observation is retrospective. Compare only to captured rows it actually describes.
+        matched = False
+        for heard, content, sink, key, count in reversed(recent):
+            if at - heard > UNKNOWN_MS * MS:
+                break
+            if route != sink or not first <= content < end:
+                continue
+            name, role, phase = key
+            observed.add(difference(heard, content, first, end, start, stop), name, heard, count)
+            comparable.add(key)
+            fresh.setdefault((name, phase), at)
+            matched = True
+        if not matched and recent and recent[-1][0] >= at - UNKNOWN_MS * MS:
+            name = recent[-1][3][0]
+            fault = plan.get(name, {}).get("fault")
+            if not fault or at < fault["at"] or recent[-1][3][2]:
+                observed.add(None, name, at)
 
-    def seen(at, first, end, start, stop):
-        """An observed position, against what was captured of that content."""
-        near = [s for s in recent if first <= s[1] + 11_000 < end and at - s[0] < 500 * MS]
-        if near:
-            for heard, content, name in near:
-                if judged(name, heard):
-                    observed.add(heard - (start + (content - first) * (stop - start) / (end - first)), name, heard)
-        elif recent and judged(recent[-1][2], at) and at - recent[-1][0] < 100 * MS:
-            if end - first >= SLICE_NS:
-                observed.add(None, recent[-1][2], at)
-            else:
-                short[0] += 1  # next to a silence: no slice begins in so little sound
-
-    for row in rows(root / "slices.csv"):
-        name = row[0]
-        role, epoch, first, frames, left, right, content, phone, arrival, at = map(int, row[1:])
-        entry = epochs.setdefault(epoch, {"segment": name, "role": role, "delivered": 0, "heard": [0, 0], "missing": [None, None]})
+    for row, content, report, position in table(root, sounds, timeline, seen):
+        at, name, role, epoch, first, frames, left, right, _, phone, arrival, sink, quiet_until = row
+        if not role:
+            bucket = interrupted if [at, quiet_until] == silences.get(name) else gaps
+            bucket[name] += math.ceil((quiet_until - at) / MS)
+            continue
+        entry = epochs.setdefault(epoch, {"segment": name, "role": role, "delivered": 0, "heard": [0, 0]})
         entry["delivered"] = max(entry["delivered"], first + frames)
         for channel, heard in enumerate((left, right)):
+            if heard and first != entry["heard"][channel]:
+                entry["disordered"] = True
             entry["heard"][channel] += heard
-            if heard < frames:
-                old = entry["missing"][channel]
-                entry["missing"][channel] = first + heard if old is None else min(old, first + heard)
         if not left and not right:
             continue
         disorder += at < last_heard
         last_heard = max(last_heard, at)
-        timeline.advance(at, seen)
-        recent.append((at, content, name))
-        while at - recent[0][0] > 500 * MS:
-            recent.popleft()
-        sound = sounds[name]
-        quiet = passed.setdefault(name, [0, 0, sound["from"]])
-        while quiet[0] < len(sound["silences"]) and sound["silences"][quiet[0]][1] <= at + 50_000:
-            ended = sound["silences"][quiet[0]]
-            quiet[:] = quiet[0] + 1, quiet[1] + (ended[1] - ended[0]) * waited(ended, run), ended[1]
         silence, fault = silences.get(name), plan.get(name, {}).get("fault")
+        resumed = bool(silence and silence[1] and at >= silence[1])
+        key = name, role, resumed
+        count = left + right
+        # The last repeat is the worst latency. Phone time advances with the samples.
+        impossible += arrival > at
         hold[name] = max(hold.get(name, 0), at - phone)
-        extra = explained_ms(fault, silence) if silence and silence[1] and at >= silence[1] else 0
-        latency[name] = max(latency.get(name, 0), at - arrival - extra)
-        if judged(name, at):
-            schedule.add(timeline.error(content, at), name, at)
-            # The first position of a sound can only be reported once it has left the output.
-            if at - quiet[2] > 100 * MS and not timeline.position_known(at):
-                observed.add(None, name, at)
+        latency[name] = max(latency.get(name, 0), at + span(max(left, right) - 1) - arrival)
+        if resumed and arrival < silence[1]:
+            recovery[name] += 1
         if name.startswith("steady"):
             late = max(late, arrival - phone)
-            d = drift.setdefault(name, {"role": role, "low": math.inf, "high": -math.inf, "n": 0, "sums": [0.0] * 4})
-            if role == d["role"]:
-                # A slice with a silence inside it belongs to neither side.
-                if quiet[0] == len(sound["silences"]) or sound["silences"][quiet[0]][0] >= at + frames * 10**9 // RATE[role]:
-                    delay = (at - phone - quiet[1]) / MS
-                    d["low"], d["high"], d["n"] = min(d["low"], delay), max(d["high"], delay), d["n"] + 1
-                    d.setdefault("from", at)
-                    d["to"] = at
-                    t = (at - d["from"]) / MS
-                    for i, x in enumerate((t, delay, t * t, t * delay)):
-                        d["sums"][i] += x
-    timeline.advance(math.inf, seen)
+            d = drift.setdefault((name, role), [math.inf, -math.inf, 0])
+            d[0], d[1], d[2] = min(d[0], at - phone), max(d[1], at - phone), d[2] + 1
+        # Only output timing is suspended during a declared interruption.
+        if fault and silence and at >= fault["at"] and not resumed:
+            interrupted[name] += 1
+            continue
+        started.setdefault(key, at)
+        recent.append((at, content, sink, key, count))
+        while at - recent[0][0] > UNKNOWN_MS * MS:
+            recent.popleft()
+        routes.setdefault((name, resumed), sink)
+        schedule.add(difference(at, content, *report) if report else None, name, at, count)
+        if not position and (key in comparable or at - started[key] >= UNKNOWN_MS * MS):
+            observed.add(None, name, at, count)
+    for key in started.keys() - comparable:
+        observed.add(None, key[0], started[key])
 
     steady = [n for n in plan if n.startswith("steady")]
-    sounding = set(latency)
-    silent = [n for n in plan if n not in sounding]
+    silent = [n for n in plan if n not in latency]
     limit("schedule_error", schedule.passed() and not silent and not disorder,
           max_p99_ms=P99_MS, max_worst_ms=WORST_MS, **schedule.values())
     limit("observed_position", observed.passed() and not silent,
-          max_p99_ms=P99_MS, max_worst_ms=WORST_MS, **observed.values(), too_short_to_check=short[0])
+          max_p99_ms=P99_MS, max_worst_ms=WORST_MS, **observed.values())
 
-    # Against the phone's content clock. Only a wait for a late delivery may add delay.
-    changes, slopes, reanchors, unexplained = {}, {}, 0, 0
+    changes = {}
     for name in steady:
-        d = drift.get(name)
-        changes[name] = round(d["high"] - d["low"], 3) if d and d["n"] > 1 else None
-        if d and d["n"] > 1:
-            t, y, tt, ty = d["sums"]
-            slopes[name] = round(1e6 * (d["n"] * ty - t * y) / (d["n"] * tt - t * t), 3)
-        unexplained += sum(not waited(s, run) for s in sounds.get(name, {}).get("silences", []))
-        end = sounds.get(name, {}).get("to", 0)
-        reanchors += sum(route != 0 and d is not None and d.get("from", math.inf) < at < end for at, route in timeline.barriers)
-    limit("drift", bool(steady) and all(c is not None and c <= P99_MS for c in changes.values()),
-          max_change_ms=P99_MS, change_ms=changes, ppm=slopes, reanchors=reanchors, unexplained_silences=unexplained)
+        for role in RATE:
+            if plan[name]["roles"] >> (role - 1) & 1:
+                d = drift.get((name, role))
+                changes[f"{name}/{role}"] = (d[1] - d[0]) / MS if d and d[2] > 1 else None
+    limit("drift", bool(changes) and all(c is not None and c <= P99_MS for c in changes.values()) and not gaps,
+          max_change_ms=P99_MS, change_ms=changes, unexpected_silence_rows=gaps)
 
-    limit("latency", bool(plan) and not silent and all(0 < x <= LATENCY_MS * MS for x in latency.values()), max_ms=LATENCY_MS,
+    limit("latency", bool(plan) and not silent and not impossible and all(0 < x <= LATENCY_MS * MS for x in latency.values()), max_ms=LATENCY_MS,
           worst_ms=round(max(latency.values(), default=0) / MS, 1),
-          segments={n: round(x / MS, 1) for n, x in latency.items()}, without_sound=silent)
+          segments={n: round(x / MS, 1) for n, x in latency.items()}, without_sound=silent, before_arrival=impossible)
 
     if inject:
         limits["unknown_after_fault"] = {"verdict": "not_judged"}
@@ -304,8 +327,11 @@ def score(root, run, located):
             # AA's own stall starts, for the listener, when the output runs dry.
             onset = silence[0] if fault["kind"] == "stall" else fault["at"]
             following = list(plan)[list(plan).index(name) + 1:]
-            resumed = sounds[name]["to"] if silence[1] else sounds.get(following[0], {}).get("to", 0) if following else 0
-            found = [unknown_after(states, bit, fault, onset, resumed) for bit in (0, 1)]
+            target = name if silence[1] else following[0] if following else None
+            key = target, bool(silence[1])
+            resume = silence[1] or sounds.get(target, {}).get("from", math.inf)
+            found = [unknown_after(timeline.states, bit, fault, onset, resume, routes.get(key), fresh.get(key), sounds.get(target, {}).get("to", 0))
+                     for bit in (0, 1)]
             waits[name] = [round(x, 1) if isinstance(x, float | int) else x for x in found]
             fine &= all(isinstance(x, float | int) and x <= UNKNOWN_MS for x in found)
         kinds = {segment["fault"]["kind"] for segment in plan.values() if segment["fault"]}
@@ -316,9 +342,8 @@ def score(root, run, located):
 
     beyond = {name: round(ns / MS, 1) for name, ns in hold.items() if ns > CAP_MS * MS}
     planned = [n for n in plan if n.startswith("beyond_cap")]
-    usual = {n: x for n, x in hold.items() if n not in planned}
-    limit("hold_cap", bool(usual) and not silent and all(x <= CAP_MS * MS for x in usual.values()), max_ms=CAP_MS,
-          worst_ms=round(max(usual.values(), default=0) / MS, 1))
+    limit("hold_cap", bool(hold) and not silent and not beyond, max_ms=CAP_MS,
+          worst_ms=round(max(hold.values(), default=0) / MS, 1))
     if inject:
         limits["recovery_beyond_cap"] = {"verdict": "not_judged"}
     else:
@@ -339,20 +364,14 @@ def score(root, run, located):
         "beyond_cap": {"verdict": "counted_failure" if beyond else "not_reached", "hold_ms": beyond},
         # The recording alone gives up to about 0.2 s. More means that this machine stalled the source.
         "worst_steady_arrival_ms": round(late / MS, 1),
-        "holds": sum(route == 0 for _, route in timeline.barriers),
+        "holds": timeline.holds, "interrupted_rows": interrupted,
+        "recovery": {"verdict": "not_judged", "rows": {n: recovery[n] for n in silences},
+                     "reason": "No separate §4.3 limit for queued rows played after resume"},
         # The daemon's own cycles stopped. That is the machine or PipeWire, not the transport.
         "graph_standstills_ms": [e["ms"] for e in run["events"] if e["event"] == "standstill"],
         "worst_capture_lag_ms": located["worst_callback_lag_ms"],
         "not_judged": NOT_JUDGED,
     }
-
-
-def waited(silence, run):
-    """Whether the mixer had to wait here: the delivery it went on with came after the sound had
-    run out, or within two graph cycles of that, and it went on as soon as it could."""
-    begin, end, _, _, awaited = silence
-    allow = 20 * MS + 2 * (run.get("quantum") or 1024) * 10**9 // 48000
-    return awaited >= begin - allow and awaited < end <= awaited + allow
 
 
 def accounting(run, plan, epochs, located):
@@ -386,18 +405,18 @@ def accounting(run, plan, epochs, located):
             ledger = {k: int(streams[number].get(k, -1)) for k in ("submitted", "presented", "discarded", "unknown")}
             submitted, presented, discarded, unknown = ledger.values()
             planned = math.ceil(segment["ms"] / 1000 / PERIOD[role] - 1e-9) * FRAMES[role]
-            if min(ledger.values()) < 0 or submitted != presented + discarded + unknown or submitted != entry["delivered"]:
+            if entry.get("disordered"):
+                faults.append(f"{where}: out of order or duplicate samples")
+            if min(ledger.values()) < 0 or submitted != presented + discarded + unknown or submitted * (48000 // RATE[role]) != entry["delivered"]:
                 faults.append(f"{where}: the ledger does not match the deliveries")
             if not killed and (discarded or unknown or submitted != planned):
                 faults.append(f"{where}: not everything planned was presented")
-            for side, heard, missing in zip(("left", "right"), entry["heard"], entry["missing"]):
-                missing = entry["delivered"] if missing is None else missing
-                # What was heard must be one piece from the start, and hold all that was presented.
-                if heard != missing or heard < presented:
-                    faults.append(f"{where}, {side}: lost at frame {missing} of {presented} presented")
-                if heard > submitted - discarded:
+            for side, heard in zip(("left", "right"), entry["heard"]):
+                if heard < presented * (48000 // RATE[role]):
+                    faults.append(f"{where}, {side}: heard only {heard} output frames")
+                if heard > (submitted - discarded) * (48000 // RATE[role]):
                     faults.append(f"{where}, {side}: discarded frames were heard")
-    if set(streams) - set(epochs) or set(epochs) - set(streams) or not ledgers:
+    if streams.keys() != epochs.keys() or not ledgers:
         faults.append("ledgers and deliveries name different streams")
     if located["unexplained_samples"]:
         faults.append("the capture holds sound that no delivery explains")

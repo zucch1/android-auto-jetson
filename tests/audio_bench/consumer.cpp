@@ -301,7 +301,7 @@ class Consumer {
 
     void send_range(Id kind, const Range& r, Id now, Id lifetime) {
         const Id off = kind == 1 && inject_ == "schedule" ? 12 * ms : 0;
-        report({kind, route().number, generation_, content_epoch_, now - base_, now - base_ + lifetime, span(r.first),
+        report({kind, inject_ == "route" ? 3 - route().number : route().number, generation_, content_epoch_, now - base_, now - base_ + lifetime, span(r.first),
                 span(r.end), r.output, r.output + r.end - r.first, r.start + off - base_, r.stop + off - base_, route().delay});
     }
 

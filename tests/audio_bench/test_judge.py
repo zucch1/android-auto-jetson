@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Each case is a bad run that judge.py must not pass. The good run is synthetic.
+"""Each case is a bad run that judge.py must not pass. The synthetic control only fails the intentional hold challenge.
 
     test_judge.py                            the cases, without PipeWire or a build
     test_judge.py PROGRAM                    also those that need aa-audio-bench
@@ -32,7 +32,7 @@ def silence_ms(fault):
 
 
 def synthesize(root, seconds=0):
-    """The files of a run in which everything is right. Returns its plan and what `locate` would print."""
+    """A lossless control, including the required over-cap hold. Returns its plan and what `locate` would print."""
     segments = [("steady", 7, 20000, None), *bench.FAULTS]
     if seconds:
         size = max(600, -(-seconds // 10))
@@ -73,6 +73,8 @@ def synthesize(root, seconds=0):
                 offset = count * frames * 10**9 // rate
                 after = bool(fault) and offset >= AT * MS
                 arrival = start + offset + EARLY * MS
+                if after and quiet:
+                    arrival += quiet * MS
                 if kind == "stall" and arrival > came:
                     arrival = max(arrival, came + fault[1] * MS + MS)
                 if kind == "kill" and after and offset >= AT * MS + 2 * frames * 10**9 // rate:
@@ -82,13 +84,16 @@ def synthesize(root, seconds=0):
                 packets.append((arrival, role, frames, positions[role], epoch, first, 1 + start - ORIGIN + offset, start + offset))
                 if at:
                     write_sink = 2 if kind == "route" and after else sink
-                    slices.extend((at + n * 10**9 // rate, role, epoch, first + n, size, size, size, 1 + start - ORIGIN + offset + n * 10**9 // rate,
-                                   start + offset + n * 10**9 // rate, arrival + n * 10**9 // rate) for n, size in cut(frames, rate // 100))
+                    for n, size in cut(frames, rate // 100):
+                        time = n * 10**9 // rate
+                        samples = size * (48000 // rate)
+                        slices.append((at + time, role, epoch, (first + n) * (48000 // rate), samples, samples, samples,
+                                       1 + start - ORIGIN + offset + time, start + offset + time, arrival, write_sink))
                     packets[-1] += (at, write_sink)
                     heard += frames
                     end = max(end, at + frames * 10**9 // rate)
                 else:
-                    slices.extend((0, role, epoch, first + n, size, 0, 0, 1, 1, 1) for n, size in cut(frames, rate // 100))
+                    slices.extend((0, role, epoch, (first + n) * (48000 // rate), size * (48000 // rate), 0, 0, 1, 1, 1, 0) for n, size in cut(frames, rate // 100))
                 positions[role] += frames
                 count += 1
             ledger[epoch] = {"role": role, "submitted": count * frames, "presented": heard, "discarded": 0, "unknown": count * frames - heard}
@@ -100,9 +105,9 @@ def synthesize(root, seconds=0):
             write("slices", name, role, *rest, at)
         sound = {"name": name, "from": begin, "to": end, "silences": []}
         if back:
-            sound["silences"].append([dry, back, sink, 2 if kind == "route" else sink, came + fault[1] * MS + MS if kind == "stall" else 0])
+            sound["silences"].append([dry, back, sink, 2 if kind == "route" else sink])
         located["segments"].append(sound)
-        schedule(write, begin, end, dry if fault else None, back, start - ORIGIN + 1)
+        schedule(write, begin, end, dry if fault else None, back, start - ORIGIN, sink, kind == "route")
         if kind == "route":
             sink = 2
         if kind == "kill":
@@ -123,19 +128,20 @@ def cut(frames, step):
         at += size
 
 
-def schedule(write, begin, end, dry, back, content):
+def schedule(write, begin, end, dry, back, content, sink, switch):
     """Barriers, 384 ms of schedule at a time every 30 ms, and the position each 32 ms."""
     out = []
     for first, last, shift in ([(begin, end, 0)] if not dry else [(begin, dry, 0)] + ([(back, end, back - dry)] if back else [])):
-        out.append((first - 25 * MS, "timeline", 3, 1, 0, 0, 0, 0, 0))
+        route = 2 if switch and shift else sink
+        out.append((first - 25 * MS, "timeline", 3, route, 0, 0, 0, 0, 0))
         out.append((first - 20 * MS, "states", 1, 0))
         for at in range(first - 20 * MS, last, 30 * MS):
             for start in {first + (max(at, first) - first) // (384 * MS) * 384 * MS, first + (at + 90 * MS - first) // (384 * MS) * 384 * MS}:
                 here = content + start - shift - begin
-                out.append((at, "timeline", 1, 1, at + 80 * MS, here, here + 384 * MS, start, start + 384 * MS))
+                out.append((at, "timeline", 1, route, at + 80 * MS, here, here + 384 * MS, start, start + 384 * MS))
         for at in range(first + 32 * MS, last, 32 * MS):
             here = content + at - 24 * MS - shift - begin
-            out.append((at, "timeline", 2, 1, at + 80 * MS, here, here + 21 * MS, at - 24 * MS, at - 3 * MS))
+            out.append((at, "timeline", 2, route, at + 80 * MS, here, here + 21 * MS, at - 24 * MS, at - 3 * MS))
         out.append((first + 33 * MS, "states", 1, 1))
         out.append((last + 5 * MS, "timeline", 3, 0, 0, 0, 0, 0, 0))
         out.append((last + 6 * MS, "states", 0, 0))
@@ -176,23 +182,22 @@ class Case(unittest.TestCase):
     def judge(self):
         return judge.score(self.root, self.run_, self.located)
 
-    def rejects(self, *limits):
+    def rejects(self, *limits, over_cap=True):
         result = self.judge()
         bad = {n for n, x in result["limits"].items() if x["verdict"] != "pass"}
-        self.assertEqual(bad, set(limits), json.dumps(result["limits"], indent=1))
+        self.assertEqual(bad, set(limits) | ({"hold_cap"} if over_cap else set()), json.dumps(result["limits"], indent=1))
         self.assertNotEqual(result["verdict"], "pass")
         return result
 
 
 class Judge(Case):
     def test_a_good_run(self):
-        result = self.judge()
-        self.assertEqual(result["verdict"], "pass", json.dumps(result, indent=1))
+        self.rejects()  # Only the required beyond-cap hold fails.
 
     # 1. The schedule
     def test_schedules_that_were_never_valid(self):
         self.edit("timeline", lambda r: None if r[1] == 1 else r)
-        self.rejects("schedule_error")
+        self.rejects("schedule_error", "unknown_after_fault")
 
     def test_a_schedule_that_ran_out_before_the_sound(self):
         self.edit("timeline", lambda r: [*r[:3], r[0] + 1, *r[4:]] if r[1] == 1 else r)
@@ -221,12 +226,55 @@ class Judge(Case):
         rows.sort(key=lambda r: r[0])
         (self.root / "timeline.csv").write_text("".join(",".join(map(str, r)) + "\n" for r in rows))
 
-    def test_a_schedule_that_is_replaced_in_time(self):
-        self.handover(3)
-        self.assertEqual(self.judge()["verdict"], "pass")
+    def test_cleared_schedule_cannot_bridge_four_ms(self):
+        self.handover(4)
+        self.rejects("schedule_error", "observed_position")
 
     def test_a_schedule_that_is_replaced_late(self):
         self.handover(25)
+        self.rejects("schedule_error", "observed_position")
+
+    def test_inactive_route(self):
+        self.edit("timeline", lambda r: [*r[:2], 3 - r[2], *r[3:]] if r[1] in (1, 2) else r)
+        self.rejects("schedule_error", "observed_position", "unknown_after_fault")
+
+    def test_last_sample_is_238_ms_after_delivery(self):
+        self.edit("slices", lambda r: [*r[:9], r[9] - 80 * MS, *r[10:]] if r[0] == "guidance" and r[3] < 2304 else r)
+        result = self.rejects("latency")
+        self.assertEqual(result["limits"]["latency"]["worst_ms"], 238)
+
+    def test_permanent_latency_after_route_change(self):
+        back = self.sound("route")["silences"][0][1]
+        self.edit("slices", lambda r: [*r[:9], r[9] - 82 * MS, *r[10:]] if r[0] == "route" and r[-1] >= back else r)
+        self.assertEqual(self.rejects("latency")["limits"]["latency"]["segments"]["route"], 240)
+
+    def test_unknown_for_only_four_ms(self):
+        dry = self.sound("consumer_stall")["silences"][0][0]
+        path = self.root / "states.csv"
+        lines = path.read_text().splitlines()
+        path.write_text("\n".join(sorted(lines + [f"{dry + 10 * MS},1,1"])) + "\n")
+        self.rejects("unknown_after_fault")
+
+    def test_missing_first_460_ms_of_resumed_schedule(self):
+        back = self.sound("route")["silences"][0][1]
+        self.edit("timeline", lambda r: None if r[1] == 1 and back - 25 * MS <= r[0] < back + 460 * MS else r)
+        self.rejects("schedule_error", "unknown_after_fault")
+
+    def test_guidance_with_only_unrelated_positions(self):
+        sound = self.sound("guidance")
+        self.edit("timeline", lambda r: [*r[:4], 0, MS, *r[6:]] if r[1] == 2 and sound["from"] < r[0] < sound["to"] else r)
+        self.rejects("observed_position")
+
+    def test_only_role_three_drifts(self):
+        begin = self.sound("steady")["from"]
+        self.edit("slices", lambda r: [*r[:-1], r[-1] + (r[-1] - begin) // 2500] if r[:2] == ["steady", 3] else r)
+        changes = self.judge()["limits"]["drift"]
+        self.assertEqual(changes["verdict"], "fail")
+        self.assertAlmostEqual(changes["change_ms"]["steady/3"], 8, delta=0.1)
+        self.assertEqual(changes["change_ms"]["steady/1"], 0)
+
+    def test_twenty_ms_reanchor_during_sound(self):
+        self.handover(20)
         self.rejects("schedule_error", "observed_position")
 
     # 2. Accounting
@@ -303,8 +351,8 @@ class Judge(Case):
         self.assertIn("unknown_after_fault", {n for n, x in self.judge()["limits"].items() if x["verdict"] == "fail"})
 
     def test_a_cap_that_was_never_passed(self):
-        self.edit("slices", lambda r: [*r[:8], r[10] - 130 * MS, r[9], r[10]] if r[0] == "beyond_cap" and r[10] else r)
-        self.rejects("recovery_beyond_cap")
+        self.edit("slices", lambda r: [*r[:8], r[-1] - 130 * MS, r[9], r[10], r[-1]] if r[0] == "beyond_cap" and r[-1] else r)
+        self.rejects("recovery_beyond_cap", over_cap=False)
 
     def test_a_condition_that_was_left_out(self):
         self.run_["plan"] = [s for s in self.run_["plan"] if s["name"] != "guidance"]
@@ -315,7 +363,7 @@ class Judge(Case):
     # The observed position
     def test_no_observed_position(self):
         self.edit("timeline", lambda r: None if r[1] == 2 else r)
-        self.rejects("observed_position")
+        self.rejects("observed_position", "unknown_after_fault")
 
     def test_a_wrong_observed_position(self):
         self.edit("timeline", lambda r: [*r[:6], r[6] - 12 * MS, r[7] - 12 * MS] if r[1] == 2 else r)
@@ -328,29 +376,28 @@ class Judge(Case):
         extra = lambda at: delay(at - begin) if begin <= at < end else 0
         self.edit("slices", lambda r: [*r[:-1], r[-1] + extra(r[-1])])
         self.edit("timeline", lambda r: [r[0] + extra(r[0]), r[1], r[2], r[3] and r[3] + extra(r[0]) + 60 * MS, *r[4:6],
-                                         r[6] + extra(r[6]), r[7] + extra(r[7] - 1)] if r[1] in (1, 2) else r)
+                                         r[6] + extra(r[6]), r[7] + extra(r[7] - 1)] if r[1] in (1, 2) else [r[0] + extra(end - 1), *r[1:]] if r[0] == end + 5 * MS else r)
         self.sound("steady")["to"] += extra(end - 1)
 
     def test_delay_that_a_moving_schedule_hides(self):
         self.slow(lambda t: t // 400)  # 2500 ppm: 50 ms in 20 s
-        result = self.judge()
-        self.assertEqual({n for n, x in result["limits"].items() if x["verdict"] != "pass"}, {"drift"}, json.dumps(result["limits"], indent=1))
-        self.assertAlmostEqual(result["limits"]["drift"]["change_ms"]["steady"], 50, delta=1)
+        result = self.rejects("drift", "latency")
+        self.assertAlmostEqual(result["limits"]["drift"]["change_ms"]["steady/1"], 50, delta=1)
 
     def test_a_silence_that_no_late_delivery_explains(self):
         sound = self.sound("steady")
         middle = sound["from"] + 384 * 20 * MS
         self.slow(lambda t: 21 * MS if t >= 384 * 20 * MS else 0)
-        sound["silences"].append([middle, middle + 21 * MS, 1, 1, middle - 110 * MS])
+        sound["silences"].append([middle, middle + 21 * MS, 1, 1])
         self.rejects("drift")
 
     def test_latency_outside_steady_playback(self):
-        self.edit("slices", lambda r: [*r[:9], r[9] - 95 * MS, r[10]] if r[0] == "guidance" and r[10] else r)
+        self.edit("slices", lambda r: [*r[:9], r[9] - 95 * MS, r[10], r[-1]] if r[0] == "guidance" and r[-1] else r)
         self.rejects("latency")
 
     def test_latency_that_a_fault_does_not_explain(self):
         back = self.sound("consumer_stall")["silences"][0][1]
-        self.edit("slices", lambda r: [*r[:9], r[9] - 95 * MS, r[10]] if r[0] == "consumer_stall" and r[10] >= back else r)
+        self.edit("slices", lambda r: [*r[:9], r[9] - 95 * MS, r[10], r[-1]] if r[0] == "consumer_stall" and r[-1] >= back else r)
         self.rejects("latency")
 
     def test_no_cpu_figure(self):
@@ -381,10 +428,36 @@ class Capture(Case):
         done = subprocess.run([PROGRAM, "locate", self.root], check=True, capture_output=True, text=True)
         self.located = json.loads(done.stdout)
 
+    def test_fourteen_ms_interruption_inside_last_slice(self):
+        # Split the final guidance delivery five ms from its end. No later marker can expose this gap.
+        end = self.sound("guidance")["to"]
+        path = self.root / "played.csv"
+        played = [list(map(int, row)) for row in judge.rows(path)]
+        i = next(i for i, r in enumerate(played) if r[0] == 2 and r[3] == end - 48 * MS)
+        role, frames, position, at, sink = played[i]
+        played[i:i + 1] = [[role, frames - 80, position, at, sink], [role, 80, position + frames - 80, end + 9 * MS, sink]]
+        path.write_text("".join(",".join(map(str, row)) + "\n" for row in played))
+        self.locate()
+        result = self.judge()["limits"]
+        self.assertEqual(result["schedule_error"]["verdict"], "fail")
+        self.assertEqual(result["drift"]["unexpected_silence_rows"]["guidance"], 14)
+        self.assertEqual(result["accounting"]["verdict"], "pass")
+
+    def test_offline_rebuild_leaves_saved_files_alone(self):
+        self.locate()
+        (self.root / "run.json").write_text(json.dumps({"run": self.run_}))
+        path = self.root / "slices.csv"
+        expected = self.judge()["limits"]
+        path.write_text("obsolete")
+        result = subprocess.run([sys.executable, "-B", bench.__file__, PROGRAM, "--judge", self.root],
+                                capture_output=True, text=True, check=False)
+        self.assertEqual(result.returncode, 1)  # Intentional hold challenge.
+        self.assertEqual(json.loads(result.stdout)["limits"], expected)
+        self.assertEqual(path.read_text(), "obsolete")
+
     def test_a_good_capture(self):
         self.locate()
-        result = self.judge()
-        self.assertEqual(result["verdict"], "pass", json.dumps(result, indent=1))
+        self.rejects()  # Only the required beyond-cap hold fails.
 
     def test_a_silent_right_channel(self):
         self.locate("mute")
@@ -406,12 +479,12 @@ class Capture(Case):
             self.locate()
             with self.subTest(frames=more):
                 self.assertEqual(self.located["unexplained_samples"], 0)
-                self.assertEqual(self.judge()["verdict"], "pass")
+                self.rejects()
 
     def unheard(self, role):
         for row in judge.rows(self.good / "slices.csv"):
             if row[0] == "disconnect" and int(row[1]) == role and row[-1] == "0":
-                yield int(row[3])
+                yield int(row[3]) // (48000 // judge.RATE[role])
 
     def test_a_lost_delivery_before_a_disconnect(self):
         sound = self.sound("disconnect")
@@ -472,7 +545,7 @@ def memory(seconds):
         # A new process, so that making the input does not count.
         code = ("import json,pathlib,resource,sys; sys.path.insert(0, sys.argv[2]); import judge; r=pathlib.Path(sys.argv[1]);"
                 "v=judge.score(r, *json.loads((r/'run.json').read_text()));"
-                "print(json.dumps({'verdict': v['verdict'], 'slices': v['limits']['schedule_error']['checked'],"
+                "print(json.dumps({'verdict': v['verdict'], 'channel_samples': v['limits']['schedule_error']['checked'],"
                 "'judge_peak_mb': resource.getrusage(resource.RUSAGE_SELF).ru_maxrss//1024}))")
         judged = json.loads(subprocess.run([sys.executable, "-B", "-c", code, root, Path(__file__).parent], check=True,
                                            capture_output=True, text=True).stdout)

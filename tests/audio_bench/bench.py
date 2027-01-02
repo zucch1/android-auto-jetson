@@ -3,6 +3,7 @@
 """Loopback bench for the managed audio transport (docs/resource-handoff.md section 4.3).
 
     bench.py build/host-dev/aa-audio-bench --transport socket|pipewire [--seconds N]
+    bench.py build/host-dev/aa-audio-bench --judge DIR
 
 A recorded arrival pattern drives the slice 1-3 prototype over one transport into
 a native mixer that plays to a private null sink. The sink's monitor is captured
@@ -37,18 +38,9 @@ import judge
 
 ROOT = Path(__file__).resolve().parents[2]
 SINKS = ("aab-sink-1", "aab-sink-2")
-# docs/resource-handoff.md section 4.3, and docs/capability-gate.md for the CPU.
-P99_MS, WORST_MS, UNKNOWN_MS, LATENCY_MS, CAP_MS, CPU_PERCENT = 5, 10, 100, 200, 700, 50
-NOT_JUDGED = [
-    "what the HDMI output, the screen or an amplifier adds after the sink (needs the external line capture)",
-    "video paint, lighting and the A/V clauses",
-    "drift against a real output clock: a null sink runs on the system clock",
-    "phone clock drift: the recorded rate and slow wander are removed",
-    "a real phone's credits and Wi-Fi, and the real receiver's CPU: only the bench source is measured",
-]
 # What each fault of the judge must make fail, live.
 INJECT = {"schedule": "schedule_error", "lifetime": "schedule_error", "loss": "accounting", "mute": "accounting",
-          "delay": "drift"}
+          "delay": "drift", "route": "schedule_error"}
 # name, roles (bit mask), milliseconds, fault 1.5 s in
 FAULTS = [("guidance", 2, 3000, None), ("source_stall", 7, 4000, ("stall", 400)),
           ("consumer_stall", 7, 4000, ("stop", 300)), ("route", 7, 3000, ("route", 2)),
@@ -289,10 +281,6 @@ class Bench:
         self.session.check_private()
         for child in (self.source, self.consumer, self.capture):
             child.finish(self.events)
-        located = subprocess.run([str(o.program), "locate", str(self.root)], capture_output=True, text=True, check=False)
-        if located.returncode:
-            raise Blocked("cannot analyse the capture")
-        return json.loads(located.stdout)
 
     def close(self):
         for child in self.children:
@@ -305,7 +293,9 @@ class Bench:
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("program", type=Path)
-    parser.add_argument("--transport", choices=("socket", "pipewire"), required=True)
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--transport", choices=("socket", "pipewire"))
+    mode.add_argument("--judge", type=Path, help="rebuild evidence from --keep without playback")
     parser.add_argument("--seconds", type=int, default=0, help="steady playback of a long run")
     parser.add_argument("--trace", choices=("r1", "r4", "r6"), default="r4", help="recorded arrival pattern")
     parser.add_argument("--depth-ms", type=int, default=120, help="mixer buffer")
@@ -313,22 +303,34 @@ def main():
     parser.add_argument("--block", type=int, default=8192, help="largest PCM block in bytes")
     parser.add_argument("--quantum", type=int, default=0, help="force the graph's cycle, in frames")
     parser.add_argument("--inject", choices=tuple(INJECT),
-                        help="check the judge: succeed only if it fails this fault and nothing else")
+                        help="check the judge: succeed only if it fails this fault")
     parser.add_argument("--keep", type=Path, help="keep the raw files in this new directory")
     options = parser.parse_args()
     options.program = options.program.resolve()
     if options.seconds < 0 or (options.inject and options.seconds):
         parser.error("--seconds takes a positive duration, and not with --inject")
+    settings = {key: getattr(options, key) for key in ("transport", "trace", "depth_ms", "window", "block", "quantum", "seconds")}
+    settings["long_enough_for_section_4_3"] = options.seconds >= 9000
+    if options.judge and (options.keep or options.inject or options.seconds):
+        parser.error("--judge takes only the saved directory and program")
     root = Path(tempfile.mkdtemp(prefix="aab-"))  # mode 0700
     bench = None
+    (root / "log").touch()
     try:
-        with open(root / "log", "w", encoding="utf-8") as log:
-            bench = Bench(options, root, log)
-            located = bench.play()
-        evidence = {"plan": bench.plan, "events": bench.events, "cpu": bench.cpu, "quantum": options.quantum, "inject": options.inject}
+        if options.judge:
+            evidence = json.loads((options.judge / "run.json").read_text())["run"]
+            for name in ("capture.idx", "capture.pcm", "packets.csv", "states.csv", "timeline.csv"):
+                (root / name).symlink_to((options.judge / name).resolve(strict=True))
+        else:
+            with open(root / "log", "w", encoding="utf-8") as log:
+                bench = Bench(options, root, log)
+                bench.play()
+            evidence = {"plan": bench.plan, "events": bench.events, "cpu": bench.cpu, "quantum": options.quantum,
+                        "inject": options.inject, "settings": settings}
+        located = json.loads(subprocess.check_output([options.program, "locate", root]))
         (root / "run.json").write_text(json.dumps({"run": evidence, "located": located}))
         result = judge.score(root, evidence, located)
-    except (Blocked, OSError, subprocess.SubprocessError) as error:
+    except (Blocked, OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
         print(json.dumps({"verdict": "not_run", "reason": str(error),
                           "log": (root / "log").read_text(errors="replace")[-2000:]}))
         return 2
@@ -340,13 +342,16 @@ def main():
             for file in (*root.glob("*.csv"), *root.glob("capture.*"), *root.glob("run.json"), root / "log"):
                 shutil.copy(file, options.keep)
         shutil.rmtree(root)
-    settings = {key: getattr(options, key) for key in ("transport", "trace", "depth_ms", "window", "block", "quantum", "seconds")}
-    settings["long_enough_for_section_4_3"] = options.seconds >= 9000
+    settings = evidence.get("settings", {"settings": "not recorded"})
     peak = {"locate": located["peak_mb"], "judge": resource.getrusage(resource.RUSAGE_SELF).ru_maxrss // 1024}
-    print(json.dumps({**settings, "inject": options.inject, **result, "analysis_peak_mb": peak}, indent=1))
+    print(json.dumps({**settings, "inject": evidence["inject"], **result, "analysis_peak_mb": peak}, indent=1))
     if options.inject:
         failed = {name for name, x in result["limits"].items() if x["verdict"] == "fail"}
-        return 0 if failed == {INJECT[options.inject]} else 1
+        required = {INJECT[options.inject]}
+        if options.inject == "route":
+            required.add("observed_position")
+        # The unmodified replay also runs dry during its recorded drought.
+        return 0 if required <= failed <= required | {"drift"} else 1
     return 0 if result["verdict"] == "pass" else 1
 
 

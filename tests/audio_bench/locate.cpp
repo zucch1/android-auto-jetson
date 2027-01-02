@@ -48,7 +48,7 @@ struct Capture {
             if (!next || next->at >= end) break;
             b = *std::exchange(next, {});
             const auto old = size();
-            const bool jump = index.empty() || b.at > index.back().at + (old - index.back().first) * 1'000'000'000 / rate + ms;
+            const bool jump = index.empty() || b.at > index.back().at + (old - index.back().first) * 1'000'000'000 / rate + 1'000'000'000 / rate / 2;
             if (jump && (gaps.empty() || gaps.back().second != old)) gaps.emplace_back(old, old);
             index.push_back({old, b.at, b.sink});
             pcm.resize(2 * (old + b.frames));
@@ -68,6 +68,10 @@ struct Capture {
             [](std::size_t value, const auto& entry) { return value < entry.first; }));
     }
     Id time(std::size_t i) const { return block(i).at + (i - block(i).first) * 1'000'000'000 / rate; }
+    std::size_t remaining(std::size_t i) const {
+        const auto* after = &block(i) + 1;
+        return (after == index.data() + index.size() ? size() : after->first) - i;
+    }
     std::size_t near(Id at) const {
         const auto it = std::lower_bound(index.begin(), index.end(), at,
             [](const auto& entry, Id value) { return entry.at < value; });
@@ -80,6 +84,7 @@ struct Slice {
     Id position, epoch, first, content, phone, arrival;
     unsigned frames;  // at the role's rate
     Id at{};
+    unsigned sink{};
     std::array<std::size_t, 2> heard{};
 };
 struct Piece {
@@ -88,7 +93,6 @@ struct Piece {
 struct Silence {
     Id from, to;
     unsigned before, after;  // the sinks
-    Id awaited;  // the latest arrival among the slices it ended with
 };
 
 std::vector<int> samples(const Slice& s, unsigned channel) {
@@ -127,7 +131,7 @@ double likeness(const Capture& c, const std::vector<int>& slice, unsigned channe
 }
 
 // A lone channel is enough to find a slice. Each one is then judged by itself.
-void find(Capture& c, std::vector<Slice>& slices) {
+void find(Capture& c, const std::vector<Slice>& slices, std::vector<Slice>& all) {
     std::size_t next = 0;
     bool playing = false;
     for (auto& s : slices) {
@@ -150,18 +154,40 @@ void find(Capture& c, std::vector<Slice>& slices) {
                 if (const auto like = best_of(there); like > best) best = like, pieces = std::move(there);
             }
         }
-        if (pieces.empty()) continue;
-        s.at = c.time(pieces[0].at);
-        for (unsigned channel = 0; channel < 2; ++channel) {
-            if (!cut && likeness(c, slice[channel], channel, pieces) < 0.5) continue;
-            for (const auto& p : pieces) {
-                s.heard[channel] += p.to - p.from;
-                for (auto i = p.from; i < p.to; ++i) {
-                    auto& sample = c.pcm[2 * (p.at + i - p.from) + channel];
-                    sample = static_cast<std::int16_t>(sample - slice[channel][i]);
-                }
+        // Correlation needs long markers. Keep every continuous piece, even
+        // one repeat of a mono sample. All positions below count output frames.
+        const bool left = cut || likeness(c, slice[0], 0, pieces) >= 0.5;
+        const bool right = cut || likeness(c, slice[1], 1, pieces) >= 0.5;
+        const auto emit = [&](std::size_t from, std::size_t count, std::size_t at) {
+            auto part = s;
+            part.first = s.first * up(s.role) + from;
+            part.frames = static_cast<unsigned>(count);
+            const Id offset = from * 1'000'000'000 / rate;
+            part.content += offset;
+            part.phone += offset;
+            if (at < c.size()) {
+                part.at = c.time(at);
+                part.sink = c.block(at).sink;
+                part.heard = {left ? count : 0, right ? count : 0};
+                for (unsigned ch = 0; ch < 2; ++ch)
+                    for (std::size_t i = 0; i < part.heard[ch]; ++i) {
+                        auto& sample = c.pcm[2 * (at + i) + ch];
+                        sample = static_cast<std::int16_t>(sample - slice[ch][from + i]);
+                    }
+            }
+            all.push_back(part);
+        };
+        for (const auto& p : pieces) {
+            for (auto i = p.from; i < p.to;) {
+                const auto at = p.at + i - p.from;
+                const auto n = std::min(p.to - i, c.remaining(at));
+                emit(i, n, at);
+                i += n;
             }
         }
+        const auto found = pieces.empty() ? 0 : pieces.back().to;
+        if (found < size) emit(found, size - found, c.size());
+        if (pieces.empty()) continue;
         next = pieces.back().at + pieces.back().to - pieces.back().from;
         playing = true;
     }
@@ -197,7 +223,7 @@ int locate(const std::string& dir) {
                 size = whole.frames - at < 2 * step ? whole.frames - at : step;
                 const Id offset = Id{at} * up(whole.role) * 1'000'000'000 / rate;
                 auto s = whole;
-                s.position += at, s.first += at, s.content += offset, s.phone += offset, s.arrival += offset;
+                s.position += at, s.first += at, s.content += offset, s.phone += offset;
                 s.frames = size;
                 roles[whole.role].push_back(s);
             }
@@ -209,7 +235,7 @@ int locate(const std::string& dir) {
         for (const auto& [begin, end] : c.gaps) {
             if (begin && end < c.size())
                 silences.push_back({c.time(begin - 1) + 1'000'000'000 / rate, c.time(end), c.block(begin - 1).sink,
-                                    c.block(end).sink, 0});
+                                    c.block(end).sink});
         }
         if (c.size()) {
             const auto head = c.gaps.front().first == 0 ? c.gaps.front().second : 0;
@@ -218,24 +244,21 @@ int locate(const std::string& dir) {
         }
         std::vector<Slice> all;
         for (auto& [role, slices] : roles) {
-            find(c, slices);
-            all.insert(all.end(), slices.begin(), slices.end());
+            find(c, slices, all);
             slices = {};
         }
         std::sort(all.begin(), all.end(), [](const auto& a, const auto& b) {
             return std::tuple(a.at, a.role, a.first) < std::tuple(b.at, b.role, b.first);
         });
         for (const auto& s : all) {
-            for (auto& quiet : silences)
-                if (s.at + 50'000 > quiet.to && s.at < quiet.to + 50'000) quiet.awaited = std::max(quiet.awaited, s.arrival);
-            std::fprintf(out, "%s,%u,%lu,%lu,%u,%lu,%lu,%lu,%lu,%lu,%lu\n", name.c_str(), s.role, s.epoch, s.first, s.frames,
-                         s.heard[0] / up(s.role), s.heard[1] / up(s.role), s.content, s.phone, s.arrival, s.at);
+            std::fprintf(out, "%s,%u,%lu,%lu,%u,%lu,%lu,%lu,%lu,%lu,%u,%lu\n", name.c_str(), s.role, s.epoch, s.first, s.frames,
+                         s.heard[0], s.heard[1], s.content, s.phone, s.arrival, s.sink, s.at);
         }
         unexplained += std::count_if(c.pcm.begin(), c.pcm.end(), [](int x) { return std::abs(x) > 4; });
         std::printf("{\"name\":\"%s\",\"from\":%lu,\"to\":%lu,\"silences\":[", name.c_str(), from, to);
         for (std::size_t i = 0; i < silences.size(); ++i)
-            std::printf("%s[%lu,%lu,%u,%u,%lu]", i ? "," : "", silences[i].from, silences[i].to, silences[i].before,
-                        silences[i].after, silences[i].awaited);
+            std::printf("%s[%lu,%lu,%u,%u]", i ? "," : "", silences[i].from, silences[i].to, silences[i].before,
+                        silences[i].after);
         std::printf("]}%s", packet ? "," : "");
     }
     rusage usage{};

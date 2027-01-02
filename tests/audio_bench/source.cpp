@@ -276,8 +276,8 @@ class Source {
             managed::Fields fields;
             playback_.timeline.describe(fields, playback_.timeline.refresh());
             const auto told = [&](const char* what) {
-                return fields.at("route.1." + std::string(what)) != "unknown" ||
-                       fields.at("route.2." + std::string(what)) != "unknown";
+                const auto& selected = fields.at("route");
+                return selected != "0" && fields.at("route." + selected + "." + what) != "unknown";
             };
             const unsigned known = (told("scheduled") ? 1u : 0u) | (told("observed") ? 2u : 0u);
             const Id now = mono();

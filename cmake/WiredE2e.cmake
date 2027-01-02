@@ -384,7 +384,7 @@ if(AA_TEST_AUDIO_BENCH AND NOT CMAKE_CROSSCOMPILING)
             --transport ${transport})
         set_tests_properties(audio_bench_${transport} PROPERTIES TIMEOUT 180)
     endforeach()
-    foreach(fault schedule lifetime loss mute delay)
+    foreach(fault schedule lifetime loss mute delay route)
         add_test(NAME audio_bench_rejects_${fault} COMMAND "${Python3_EXECUTABLE}" -B
             "${CMAKE_SOURCE_DIR}/tests/audio_bench/bench.py" $<TARGET_FILE:aa-audio-bench>
             --transport socket --inject ${fault})

@@ -456,6 +456,43 @@ after that: their delay, their own clock, or sound they lose. Only the external 
 | CPU | the bench's AA side only | the real receiver |
 | A/V, paint and lighting | no | yes |
 
+#### Reading a loopback result
+
+The locator correlates long markers, then splits them at the exact sample where the monitor stops, restarts or
+changes sink. The judge streams one table in output order, with at most 1 ms of sound per row. Each row identifies
+the stream and source positions, both channels, the original packet arrival, the sink, and the schedule and observed
+position AA held then. Consecutive silent rows are stored as intervals. The three output repeats of each 16 kHz
+sample count separately. A lost channel, an unexplained sample or a hole in a presented prefix fails accounting.
+
+- Replay accepted changes on the selected route only. A barrier clears the old schedule immediately. Compare
+  observations retrospectively with the captured content they describe, using the same 5/10 ms checks. Require
+  a comparable observation for every playing role before and after a fault. Allow the first observation to arrive
+  within 100 ms of starting sound, then require continuous validity. Errors are weighted by channel samples.
+- Measure steady delay against phone time independently for each role. More than 5 ms of change or a silent
+  interruption outside a declared fault fails the drift check. A new anchor does not restart the measurement.
+- Suspend schedule and position checks only from the declared fault to the first resumed sample. Both states must
+  previously be known, become unknown within 100 ms (from running dry for a producer stall), and stay unknown
+  until fresh evidence exists. A new forward schedule may precede sound. A position requires captured sound.
+- Check latency through the last sample of every packet. Never subtract the interruption. Count queued rows
+  played after resumption separately under `recovery`. Their count has no pass limit and is marked `not_judged`.
+  The usual limits still apply. `recovery_beyond_cap` checks whether the challenge was exercised. Going over
+  700 ms fails `hold_cap` even in that challenge.
+
+These requirements prevent a clean pass in the current full plan. A sample already waiting when output stops for
+300 ms cannot leave within 200 ms without loss or continued output. The required hold beyond 700 ms also fails
+the cap by design. Changing the carrier alone cannot resolve these conflicts. An owner decision on recovery is
+still needed under #247.
+
+With the bench built, recheck a directory saved by `--keep` without starting a sound server or changing the files:
+
+```sh
+python3 -B tests/audio_bench/bench.py build/host-dev/aa-audio-bench --judge DIR
+```
+
+This rebuilds the table from `capture.idx`, `capture.pcm`, `packets.csv`, `timeline.csv`, `states.csv` and
+`run.json`. Earlier runs lack the command settings and sampled combined route flags every 4 ms. The accepted
+timeline and captured sink still identify the active route. State changes between polls cannot be proven.
+
 #### PipeWire gate
 
 Checked with small experiments on PipeWire 1.0.5 and WirePlumber 0.4.17 (x86-64 host, private session), sending 300
