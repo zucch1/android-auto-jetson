@@ -191,6 +191,88 @@ TEST(AudioRelay, ADeliveryOverTheLimitEndsThePhoneSession) {
     EXPECT_FALSE(r.say());
 }
 
+TEST(AudioRelay, TheSupervisorRefusesALinkOnce) {
+    Relay r;
+    r.worker.adopt({});
+    const auto end = r.supervisor.open();
+    const auto send = [&](aa::tools::AudioRelayHeader header, std::size_t pcm = 0) {
+        std::vector<std::byte> bytes(sizeof header + pcm);
+        std::memcpy(bytes.data(), &header, sizeof header);
+        EXPECT_EQ(::send(end.get(), bytes.data(), bytes.size(), 0), static_cast<ssize_t>(bytes.size()));
+    };
+    using Header = aa::tools::AudioRelayHeader;
+    send({.kind = Header::begin, .value = 1, .link = 1});
+    for (int i = 0; i < 3; ++i) send({.kind = Header::deliver, .role = 2, .link = 1}, 3201 * 2);
+    r.supervisor.poll();
+    Header header;
+    ASSERT_EQ(::recv(end.get(), &header, sizeof header, MSG_DONTWAIT), 48);
+    EXPECT_EQ(header.kind, Header::refuse);
+    EXPECT_LT(::recv(end.get(), &header, sizeof header, MSG_DONTWAIT), 0);
+    EXPECT_GE(r.supervisor.descriptor(), 0);
+}
+
+TEST(AudioRelay, AMessageOfTheWrongSizeClosesIt) {
+    using Header = aa::tools::AudioRelayHeader;
+    for (const auto& [kind, size] : {std::pair{Header::stop, 52UL}, {Header::end, 52UL}, {Header::focus_written, 47UL},
+                                     {Header::stop, 1UL}, {Header::deliver, 48UL}, {Header::deliver, 48UL + 19'201}}) {
+        SCOPED_TRACE(size);
+        Relay r;
+        const auto end = r.supervisor.open();
+        const Header begin{.kind = Header::begin, .value = 1, .link = 1}, bad{.kind = kind, .role = 1, .link = 1};
+        ASSERT_EQ(::send(end.get(), &begin, sizeof begin, 0), 48);
+        r.supervisor.poll();
+        ASSERT_NE(r.control.session(), 0U);
+        std::vector<std::byte> bytes(size);
+        std::memcpy(bytes.data(), &bad, std::min(size, sizeof bad));
+        ASSERT_EQ(::send(end.get(), bytes.data(), size, 0), static_cast<ssize_t>(size));
+        r.supervisor.poll();
+        EXPECT_LT(r.supervisor.descriptor(), 0);
+        EXPECT_EQ(r.control.session(), 0U);
+    }
+}
+
+// Every credit that can be withheld comes due in one revoke, while the worker
+// doesn't read: nothing is lost. A worker that stays stuck loses its relay.
+TEST(AudioRelay, AStuckWorkerGetsEveryCreditDueAtOnceButNotForever) {
+    Relay r;
+    const auto grant = r.grant();
+    std::size_t sent = 0;
+    const auto add = [&](int count) {
+        for (int i = 0; i < count; ++i)
+            for (audio::Byte role = 1; role <= 3; ++role) {
+                ++r.tokens;
+                ASSERT_TRUE(r.worker.deliver(r.link, role, r.tokens, 1'000'000 + r.tokens * 100'000,
+                                             std::vector<audio::Byte>(role == 1 ? 19'200 : 6'400), Clock::now()));
+                r.supervisor.poll();
+                ++sent;
+            }
+    };
+    // The capacity of 10 s, then the deliveries that wait outside it.
+    add(49 + 64);
+    ASSERT_NE(r.control.session(), 0U);
+    ASSERT_TRUE(r.core.revoke_resource(kOwner, kCore, "audio", grant, 5000, "other_app", Clock::now()));
+    r.supervisor.poll();
+    ASSERT_GE(r.supervisor.descriptor(), 0);
+    r.turn();
+    EXPECT_EQ(r.credits.size(), sent);
+
+    // The worker sends but never reads.
+    std::uint64_t taken = 0;
+    for (; taken < 5000 && r.supervisor.descriptor() >= 0; ++taken) {
+        ASSERT_TRUE(r.say(1, 2));
+        r.supervisor.poll();
+    }
+    EXPECT_LT(r.supervisor.descriptor(), 0);
+    EXPECT_GE(taken, AudioRelay::kMaxWaiting);
+    EXPECT_LT(taken, 2000U);
+    EXPECT_EQ(r.control.session(), 0U);
+    Map counts;
+    r.control.describe_resources(counts);
+    EXPECT_GE(std::stoull(counts.at("audio.ungranted.guidance")), taken);
+    r.worker.poll(Clock::now());
+    EXPECT_EQ(r.worker.failure(), aa::ErrorCode::transport_closed);
+}
+
 TEST(AudioRelay, AWorkerWithoutItsSupervisorFails) {
     Relay r;
     r.turn();

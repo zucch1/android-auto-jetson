@@ -140,8 +140,13 @@ focus requests go up. Credits and focus answers come down. Queue, counts, clock 
   rate depends on the way there and back.
 - **Neither side blocks on it.** What the socket doesn't take waits in the sender in order. The worker keeps the
   credit meanwhile and goes on serving the link, video and control.
-- **Bound:** 64 waiting messages in the worker. A phone that keeps to its one credit per role can't get near it. Beyond
+- **Bound up:** 64 waiting messages in the worker. A phone that keeps to its one credit per role can't get near it. Beyond
   it the phone ignored its window, and the session ends with a protocol error (§5).
+- **Bound down:** 256 waiting messages in the supervisor. At most 197 can come due at once: in each role the 64
+  deliveries that may wait outside the budget (§5) and the one that is owed, then a focus answer and a refusal. With
+  more the worker is stuck. The supervisor counts what it had handed over, closes the relay and settles the session, and
+  the worker ends when it reads the EOF.
+- A message of the wrong size closes the relay: only a delivery has sound behind its header.
 - A credit names the link and the channel generation it was taken in. The worker drops one of an older link or channel.
 - The time of a delivery is when the worker had all of it.
 - If either end dies, the other reads EOF. The worker then ends its session, as it does without its supervisor today.
@@ -842,8 +847,9 @@ it and the supervisor's `AudioControl`. The worker gets its end as the first pac
 arguments are unchanged. Standalone has no relay.
 
 - Sound without a grant is acknowledged and counted.
-- Until PR 4, Wi-Fi video is held for the receiver's own fixed time: 120 ms, or the saved `wireless.video_delay_ms`.
-  The grant's `idle_hold_ms` is checked but not used yet, and `wireless.video_pacing` does nothing.
+- Until PR 4, video is held for the receiver's own fixed time: 120 ms on Wi-Fi and 60 ms on USB, or the saved
+  `wireless.video_delay_ms` and `wired.video_delay_ms`. The grant's `idle_hold_ms` is checked but not used yet, and the
+  `video_pacing` settings do nothing.
 - **Tests:** the real supervisor and worker with a scripted link (`tests/managed_qa/wired_audio.py`); the worker killed
   with sound on its way; `audiod` stalled 0.3, 1.2 and 6 s, and the control bus still answering within its bounds; a
   stopped supervisor; a check that no `aa-*` client appears in PipeWire in managed mode; the worker has no descriptor of
