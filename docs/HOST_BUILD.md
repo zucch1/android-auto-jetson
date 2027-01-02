@@ -120,6 +120,14 @@ Some host suites need host setup that the helper itself enforces. Each need has 
 
 CTest adds a required preflight even under `-R`, `-L` or `-I` filters. When one fails, it prints the unmet need and the fix, and its dependent suites are reported as `Not Run`. Without it, the same problem surfaces only as obscure errors, such as the helper's "invalid provisioned identity policy" or a fixture daemon that exits at startup.
 
+## Worktree and Jetson gotchas
+
+- **A new worktree has no GoogleTest archive.** `.local/` is gitignored, so worktrees don't inherit it. Pass `-DAA_GOOGLETEST_ARCHIVE=/path/to/googletest-v1.15.2.tar.gz` or export `AA_GOOGLETEST_ARCHIVE`, pointing at a copy that is already staged.
+- **Measure with `host-release`.** Debug `host-dev` builds fail the 50 ms A/V gate on good code. See [the perf runbook](qualification/wired-perf-runbook.md#build).
+- **Unpack `git archive` with `tar -x -m`.** Without `-m`, files get the commit's time. Over an existing checkout that can be older than the objects, so Ninja keeps stale ones and the binaries mix old and new code. After header changes, also delete the build directory and rebuild.
+- **Use `wpctl` on the Jetson.** `pactl` is not installed there.
+- **`git worktree remove --force` fails with `Permission denied`.** Tests leave read-only fixtures behind. Run `chmod -R u+w <worktree>` first.
+
 ## Static analysis and linting
 
 Run format and tidy checks on project-owned sources:

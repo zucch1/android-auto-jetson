@@ -20,6 +20,15 @@ CODEOWNERS, a merge queue, or mandatory Conventional Commits.
   Do not commit, push, open a PR, or change repository rules without explicit
   authorization.
 
+### Pre-PR checklist (recurring defect classes)
+
+Reviews and fixes in December 2026 kept finding these four. Check your diff for each one before opening a PR:
+
+- **Unbounded wait on the control thread.** The thread that answers D-Bus must never wait without a limit for a worker, a device, a sound output or the disk. Bound each wait, and keep calling `bus.cycle(0)` while a worker opens, stops or retries (#510, #524, #527, #534, #545).
+- **Counter used as an admission token.** A counter that starts at 1 repeats after a restart, so stale input or an old client can match the new period. Draw a new `getrandom` token for each open period or incarnation, and refuse admission if the draw fails (#447).
+- **Held state kept as a count.** One lost or repeated event leaves a count wrong for good. Use sets or flags that are safe to apply twice. Test close and teardown while an operation is in flight (#523, #525).
+- **Error read as absence.** A daemon or command that timed out or failed may still have taken effect. Report `unavailable` or `indeterminate`, then check the real state before acting on it (#445, #448, #526).
+
 ## CI contexts and ARM64 cross-build
 
 The public CI workflow (`.github/workflows/ci.yml`) executes independent, nonmatrix public jobs. The workflow file is the authority for their names; today they are:

@@ -1156,6 +1156,25 @@ the qualification override admitted). The display or
 phone being absent is therefore an explicit, non-zero BLOCKED outcome — never a
 green smoke.
 
+### Clocks
+
+Record the clocks before comparing A/V figures between runs, above all across a
+reboot. `sudo jetson_clocks` pins the CPU, GPU and memory (EMC) until the next
+reboot. It leaves the video decoder (NVDEC) and image processor (VIC) alone, and
+their clocks matter more: at 1080p60 on `nvdec_cpu`, raising both minimum clocks
+to their maximum cut the time per decoded picture from 27.8 to 11.8 ms (#85).
+Since 2026-12-31 a udev rule from infotainment pins both on the test Jetson, so
+decode times from before and after that date are not comparable.
+
+```bash
+grep . /sys/class/devfreq/{*.gpu,bwmgr,15480000.nvdec,*.vic}/{min,max,cur}_freq \
+    /sys/devices/system/cpu/cpufreq/policy*/scaling_{min,max,cur}_freq
+```
+
+A clock whose minimum equals its maximum is pinned. Read them during the run as
+well, because an unpinned clock follows the load. The matrix reports record this
+themselves (#547); the performance and soak stages do not.
+
 ## What to record in the receipt
 
 ### Active window and continuity
