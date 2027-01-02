@@ -17,20 +17,23 @@ namespace aa::tools {
 
 // Managed mode: joins one phone link to AudioControl, which hands its sound to
 // infotainment (docs/audio-handoff.md §§3, 6, 8). No sound output is opened.
-// AudioControl's callbacks only queue here. service() writes to the phone.
-// Thread: the one that runs the session and AudioControl. Only service() can
+// `Control` is AudioControl itself on Wi-Fi. On USB it is the worker's end of
+// the relay to it (audio_relay.hpp). Its callbacks only queue here. service()
+// writes to the phone.
+// Thread: the one that runs the session and the control. Only service() can
 // take time: a write to a slow phone re-enters the transport's checkpoint.
-class ManagedAudio final {
+template <class Control>
+class PhoneAudio final {
 public:
     using Clock = std::chrono::steady_clock;
     using Log = std::function<void(const std::string&)>;
 
     // `window`: credits per role, 1 on USB and 4 on Wi-Fi.
-    ManagedAudio(std::uint32_t window, Log log) : window_(window), log_(std::move(log)) {}
-    ManagedAudio(const ManagedAudio&) = delete;
-    ManagedAudio& operator=(const ManagedAudio&) = delete;
+    PhoneAudio(Control& control, std::uint32_t window, Log log)
+        : control_(control), window_(window), log_(std::move(log)) {}
+    PhoneAudio(const PhoneAudio&) = delete;
+    PhoneAudio& operator=(const PhoneAudio&) = delete;
 
-    [[nodiscard]] ipc::AudioControl& control() noexcept { return control_; }
     void poll() { control_.poll(Clock::now()); }
 
     [[nodiscard]] core::Result<void> register_sinks(app::WiredSession& session) {
@@ -92,6 +95,8 @@ public:
     }
 
     [[nodiscard]] bool active() const noexcept { return link_.has_value(); }
+    // The phone waits for a credit.
+    [[nodiscard]] bool owes() const noexcept { return !unpaid_.empty() || !credits_.empty(); }
     // poll() is due soon: a link is up, or an old endpoint is still retiring.
     [[nodiscard]] bool pending() const noexcept { return active() || control_.has_endpoint(); }
 
@@ -102,7 +107,9 @@ private:
     // gone (StopSession). `link_` then stays, so that no second one begins.
     void begin() {
         if (link_) return;
-        link_ = control_.begin_session(window_, Clock::now());
+        link_ = control_.begin_session(window_, Clock::now(),
+                                       {[this](auto, auto token) { credit(token); },
+                                        [this](auto state, auto unsolicited) { return focus({state, unsolicited}); }});
         log_("{\"event\":\"audio_session\",\"state\":\"started\",\"session\":" + std::to_string(*link_) +
              ",\"window\":" + std::to_string(window_) + "}");
     }
@@ -143,6 +150,7 @@ private:
         return written;
     }
 
+    Control& control_;
     std::uint32_t window_;
     Log log_;
     std::optional<std::uint64_t> link_{}; // its AudioControl session
@@ -150,8 +158,8 @@ private:
     std::map<std::uint64_t, channels::AvDeliveryId> unpaid_{};
     std::deque<channels::AvDeliveryId> credits_{};
     std::optional<Focus> want_{}, written_{};
-    ipc::AudioControl control_{{[this](auto, auto token) { credit(token); },
-                                [this](auto state, auto unsolicited) { return focus({state, unsolicited}); }}};
 };
+
+using ManagedAudio = PhoneAudio<ipc::AudioControl>;
 
 } // namespace aa::tools

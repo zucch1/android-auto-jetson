@@ -15,6 +15,7 @@
 #include <map>
 #include <numbers>
 #include <optional>
+#include <string>
 #include <string_view>
 #include <utility>
 #include <vector>
@@ -25,99 +26,48 @@ using Ms = std::chrono::milliseconds;
 using Micros = std::chrono::microseconds;
 namespace p = aa::protocol;
 
-// The sound of the managed scripted phone (docs/scripted-phone.md): three tones
-// through the real AAP channels into AudioControl, with one credit per role.
-class Audio final {
+// The phone: three tones through the real AAP channels (docs/scripted-phone.md),
+// with one credit per role, as on USB.
+class Voices final {
 public:
     using Time = std::chrono::steady_clock::time_point;
     using Receive = std::function<void(std::uint8_t channel, std::vector<std::byte>)>;
-    static constexpr std::uint32_t kWindow = 1; // a wired phone
+    using Say = std::function<void(const std::string& json)>;
+    static constexpr std::uint32_t kWindow = 1;
     // What the A26 keeps while it can't send. Older sound is lost in the phone.
     static constexpr Micros kPhoneBuffer{341'000};
 
-    explicit Audio(aa::ipc::AudioControl& control) : control_(control) {}
-
-    [[nodiscard]] static std::vector<p::ServiceDescriptor> services() {
-        return {{p::ServiceKey{100}, p::ChannelRole::media_audio, p::AudioConfiguration{{{48000, 16, 2}}}},
-                {p::ServiceKey{102}, p::ChannelRole::guidance_audio, p::AudioConfiguration{{{16000, 16, 1}}}},
-                {p::ServiceKey{103}, p::ChannelRole::system_audio, p::AudioConfiguration{{{16000, 16, 1}}}}};
-    }
-
-    // --- The receiver's side ---
-    [[nodiscard]] bool register_sinks(aa::app::WiredSession& session) {
-        session_ = &session;
-        for (std::size_t i = 0; i < voices_.size(); ++i) {
-            const auto role = static_cast<aa::ipc::audio::Byte>(i + 1);
-            aa::channels::DeferredAvDelivery delivery{};
-            delivery.window = kWindow;
-            delivery.submit = [this, role](const p::MessageView& message, aa::channels::AvDeliveryId id)
-                -> aa::core::Result<void> {
-                const auto token = ++last_token_;
-                unpaid_.emplace(token, id);
-                const auto& pcm = message.payload;
-                const aa::ipc::audio::Bytes bytes{reinterpret_cast<const aa::ipc::audio::Byte*>(pcm.data()),
-                                                  pcm.size()};
-                if (!control_.deliver(audio_session_, role, token, message.header.peer_timestamp_us,
-                                      bytes, std::chrono::steady_clock::now()))
-                    return aa::Error{aa::ErrorCode::protocol_malformed_message};
-                return {};
-            };
-            delivery.invalidate = [this, role](p::ChannelRole, std::uint64_t) {
-                control_.stop(audio_session_, role, std::chrono::steady_clock::now());
-            };
-            if (!session.register_deferred_av_sink(voices_[i].role, std::move(delivery))) return false;
-        }
-        return true;
-    }
-
-    // AudioControl may not be called back from inside, so a credit waits for
-    // step(). Each token is paid once: a second or unknown one is a bug here.
-    void credit(std::uint64_t token) {
-        const auto found = unpaid_.find(token);
-        if (found == unpaid_.end()) {
-            broken_ = true;
-            return;
-        }
-        paid_.push_back(found->second);
-        unpaid_.erase(found);
-    }
-
-    [[nodiscard]] bool focus(std::uint32_t state, bool unsolicited) {
-        if (!session_->send_audio_focus({static_cast<p::AudioFocusState>(state), unsolicited})) return false;
-        std::cout << R"({"event":"audio_focus","state":)" << state << R"(,"unsolicited":)"
-                  << (unsolicited ? "true" : "false") << "}" << std::endl;
-        // This script's choice, like a player that pauses: music follows focus,
-        // prompts don't. It says nothing about what a real phone does.
-        playing_ = state == 1 || state == 2 || state == 4 || state == 6;
-        return true;
-    }
-
-    void phone_focus(std::uint32_t type) {
-        control_.phone_focus(audio_session_, type, std::chrono::steady_clock::now());
+    // `channels`: media, guidance, system.
+    Voices(std::array<std::uint8_t, 3> channels, Say say) : say_(std::move(say)) {
+        for (std::size_t i = 0; i < voices_.size(); ++i) voices_[i].channel = channels[i];
     }
 
     void begin(const Receive& receive) {
         for (const auto& voice : voices_)
             receive(voice.channel, p::encode(p::AvSinkSetup{p::AvSinkCodec::pcm}).value());
         start_ = std::chrono::steady_clock::now();
-        audio_session_ = control_.begin_session(kWindow, start_);
     }
-
-    ~Audio() { control_.end_session(audio_session_, std::chrono::steady_clock::now()); }
-
-    // --- The phone's side ---
-    // False once the receiver broke a rule that this phone can see.
-    [[nodiscard]] bool step(const Receive& receive) {
-        for (const auto& id : std::exchange(paid_, {})) {
-            if (!session_->complete_av_delivery(id, {})) return false;
-            auto& voice = voices_[id.role == p::ChannelRole::media_audio ? 0
-                                  : id.role == p::ChannelRole::guidance_audio ? 1 : 2];
-            // A restarted channel is not paid for the one before it.
-            if (id.session_id == voice.stream && voice.outstanding) --voice.outstanding;
-        }
+    // False for a credit that the phone didn't spend, or has back already.
+    // `heard`: the receiver has read all that the phone sent before then.
+    [[nodiscard]] bool credit(std::size_t role, std::int32_t stream, Time heard = Time::min()) {
+        auto& voice = voices_.at(role);
+        // A restarted channel is not paid for the one before it. Such a credit
+        // may only have crossed the restart on its way.
+        if (stream != voice.stream) return stream < voice.stream && heard <= start_ + voice.from;
+        if (!voice.outstanding) return false;
+        --voice.outstanding;
+        return true;
+    }
+    void focus(std::uint32_t state, bool unsolicited) {
+        say_(R"({"event":"audio_focus","state":)" + std::to_string(state) + R"(,"unsolicited":)" +
+             (unsolicited ? "true" : "false") + "}");
+        // This script's choice, like a player that pauses: music follows focus,
+        // prompts don't. It says nothing about what a real phone does.
+        playing_ = state == 1 || state == 2 || state == 4 || state == 6;
+    }
+    void step(const Receive& receive) {
         const auto now = std::chrono::duration_cast<Micros>(std::chrono::steady_clock::now() - start_);
         for (auto& voice : voices_) speak(voice, now, receive);
-        return !broken_;
     }
 
     // One command per line (docs/scripted-phone.md).
@@ -143,22 +93,21 @@ public:
             auto& voice = voices_[rest == "guidance" ? 1 : 2];
             if (!voice.open) voice.next = now;
         } else if (name == "counts" && rest.empty()) {
-            std::cout << R"({"event":"counts")";
+            std::string counts = R"({"event":"counts")";
             for (const auto& voice : voices_)
-                std::cout << ",\"" << voice.name << R"(":{"sent":)" << voice.sent << R"(,"lost":)"
-                          << voice.lost << R"(,"outstanding":)" << voice.outstanding << "}";
-            std::cout << "}" << std::endl;
+                counts += ",\"" + std::string{voice.name} + R"(":{"sent":)" + std::to_string(voice.sent) +
+                          R"(,"lost":)" + std::to_string(voice.lost) + R"(,"outstanding":)" +
+                          std::to_string(voice.outstanding) + "}";
+            say_(counts + "}");
         } else {
             ok = false;
         }
-        std::cout << (ok ? R"({"event":"ok"})" : R"({"event":"error","reason":"bad_command"})") << std::endl;
+        say_(ok ? R"({"event":"ok"})" : R"({"event":"error","reason":"bad_command"})");
     }
 
 private:
     struct Voice {
         std::string_view name;
-        p::ChannelRole role;
-        std::uint8_t channel;
         std::uint32_t rate, channels, frames; // frames of one delivery
         double hertz;
         Micros length, every; // one prompt, and the time from one to the next. 0: no end
@@ -169,6 +118,7 @@ private:
         std::uint64_t sent{}, lost{};
         std::uint32_t outstanding{};
         std::int32_t stream{};
+        std::uint8_t channel{};
     };
 
     static std::optional<std::int64_t> number(std::string_view text) {
@@ -238,19 +188,108 @@ private:
         receive(voice.channel, std::move(message));
     }
 
+    Say say_;
+    bool playing_{true};
+    Time start_{};
+    Micros stalled_{}, jump_{};
+    std::array<Voice, 3> voices_{{
+        {"media", 48000, 2, 2048, 500, {}, {}},
+        {"guidance", 16000, 1, 1024, 1000, Ms{1920}, Ms{5000}, Ms{1000}},
+        {"system", 16000, 1, 1024, 2000, Ms{256}, Ms{3000}, Ms{2000}},
+    }};
+};
+
+// The managed receiver around it: the phone's channels straight into AudioControl.
+class Audio final {
+public:
+    using Receive = Voices::Receive;
+    static constexpr std::uint32_t kWindow = Voices::kWindow;
+
+    explicit Audio(aa::ipc::AudioControl& control) : control_(control) {}
+
+    [[nodiscard]] static std::vector<p::ServiceDescriptor> services() {
+        return {{p::ServiceKey{100}, p::ChannelRole::media_audio, p::AudioConfiguration{{{48000, 16, 2}}}},
+                {p::ServiceKey{102}, p::ChannelRole::guidance_audio, p::AudioConfiguration{{{16000, 16, 1}}}},
+                {p::ServiceKey{103}, p::ChannelRole::system_audio, p::AudioConfiguration{{{16000, 16, 1}}}}};
+    }
+
+    // --- The receiver's side ---
+    [[nodiscard]] bool register_sinks(aa::app::WiredSession& session) {
+        session_ = &session;
+        for (std::size_t i = 0; i < kRoles.size(); ++i) {
+            const auto role = static_cast<aa::ipc::audio::Byte>(i + 1);
+            aa::channels::DeferredAvDelivery delivery{};
+            delivery.window = kWindow;
+            delivery.submit = [this, role](const p::MessageView& message, aa::channels::AvDeliveryId id)
+                -> aa::core::Result<void> {
+                const auto token = ++last_token_;
+                unpaid_.emplace(token, id);
+                const auto& pcm = message.payload;
+                const aa::ipc::audio::Bytes bytes{reinterpret_cast<const aa::ipc::audio::Byte*>(pcm.data()),
+                                                  pcm.size()};
+                if (!control_.deliver(audio_session_, role, token, message.header.peer_timestamp_us,
+                                      bytes, std::chrono::steady_clock::now()))
+                    return aa::Error{aa::ErrorCode::protocol_malformed_message};
+                return {};
+            };
+            delivery.invalidate = [this, role](p::ChannelRole, std::uint64_t) {
+                control_.stop(audio_session_, role, std::chrono::steady_clock::now());
+            };
+            if (!session.register_deferred_av_sink(kRoles[i], std::move(delivery))) return false;
+        }
+        return true;
+    }
+
+    // AudioControl may not be called back from inside, so a credit waits for
+    // step(). Each token is paid once: a second or unknown one is a bug here.
+    void credit(std::uint64_t token) {
+        const auto found = unpaid_.find(token);
+        if (found == unpaid_.end()) {
+            broken_ = true;
+            return;
+        }
+        paid_.push_back(found->second);
+        unpaid_.erase(found);
+    }
+
+    [[nodiscard]] bool focus(std::uint32_t state, bool unsolicited) {
+        if (!session_->send_audio_focus({static_cast<p::AudioFocusState>(state), unsolicited})) return false;
+        voices_.focus(state, unsolicited);
+        return true;
+    }
+
+    void phone_focus(std::uint32_t type) {
+        control_.phone_focus(audio_session_, type, std::chrono::steady_clock::now());
+    }
+
+    void begin(const Receive& receive) {
+        voices_.begin(receive);
+        audio_session_ = control_.begin_session(kWindow, std::chrono::steady_clock::now());
+    }
+
+    ~Audio() { control_.end_session(audio_session_, std::chrono::steady_clock::now()); }
+
+    // False once the receiver broke a rule that this phone can see.
+    [[nodiscard]] bool step(const Receive& receive) {
+        for (const auto& id : std::exchange(paid_, {}))
+            if (!session_->complete_av_delivery(id, {}) ||
+                !voices_.credit(static_cast<std::size_t>(std::find(kRoles.begin(), kRoles.end(), id.role) -
+                                                         kRoles.begin()), id.session_id)) return false;
+        voices_.step(receive);
+        return !broken_;
+    }
+    void command(std::string_view line, const Receive& receive) { voices_.command(line, receive); }
+
+private:
+    static constexpr std::array kRoles{p::ChannelRole::media_audio, p::ChannelRole::guidance_audio,
+                                       p::ChannelRole::system_audio};
     aa::ipc::AudioControl& control_;
     aa::app::WiredSession* session_{};
     std::uint64_t audio_session_{}, last_token_{};
     std::map<std::uint64_t, aa::channels::AvDeliveryId> unpaid_{};
     std::deque<aa::channels::AvDeliveryId> paid_{};
-    bool broken_{}, playing_{true};
-    Time start_{};
-    Micros stalled_{}, jump_{};
-    std::array<Voice, 3> voices_{{
-        {"media", p::ChannelRole::media_audio, 100, 48000, 2, 2048, 500, {}, {}},
-        {"guidance", p::ChannelRole::guidance_audio, 102, 16000, 1, 1024, 1000, Ms{1920}, Ms{5000}, Ms{1000}},
-        {"system", p::ChannelRole::system_audio, 103, 16000, 1, 1024, 2000, Ms{256}, Ms{3000}, Ms{2000}},
-    }};
+    bool broken_{};
+    Voices voices_{{100, 102, 103}, [](const std::string& json) { std::cout << json << std::endl; }};
 };
 
 } // namespace scripted

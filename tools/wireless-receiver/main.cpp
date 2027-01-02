@@ -12,6 +12,7 @@
 #include "WiredWorker.hpp"
 #include "WorkerStatus.hpp"
 #include "WirelessStartup.hpp"
+#include "../audio_relay.hpp"
 #include "../day_night_event.hpp"
 #include "../screen_description.hpp"
 #include <aa/app/WiredEnrolment.hpp>
@@ -456,8 +457,10 @@ int run_managed(const Options& options, trust::ApprovedPhoneStore& store, helper
     }
     WiredWorker probe;
     // The sound of a managed phone session goes to infotainment (#235).
-    tools::ManagedAudio managed_audio{audio::kWirelessCreditWindow, log_line_nonblocking};
-    auto& audio_control = managed_audio.control();
+    // One AudioControl, whichever transport has the phone.
+    ipc::AudioControl audio_control;
+    tools::ManagedAudio managed_audio{audio_control, audio::kWirelessCreditWindow, log_line_nonblocking};
+    tools::AudioRelay audio_relay{audio_control}; // to the wired worker
     auto bus = ipc::ControlBusService::start({ipc::current_uid(), true, mode_policy},
         {ids, directory, &receiver.confirmation(),
          projection_idr_gate(receiver, wired), &policy, {}, &margins, true, &day_night, &resource_hooks,
@@ -558,8 +561,11 @@ int run_managed(const Options& options, trust::ApprovedPhoneStore& store, helper
     };
     Supervisor supervisor{SupervisorPorts{
         [&](core::Milliseconds wait) -> core::Result<void> {
-            const std::array<int, 1> wake{audio_control.descriptor()};
+            // A wired phone has one credit, so its next sound waits for this thread.
+            const std::array<int, 2> wake{audio_relay.descriptor(), audio_control.descriptor()};
             if (auto step = bus.value().cycle(wait, wake); !step) return step.error();
+            audio_relay.poll();
+            audio_control.poll(Runtime::Clock::now());
             return {};
         },
         [&]() -> ipc::ControlService& { return bus.value().service(); },
@@ -579,12 +585,15 @@ int run_managed(const Options& options, trust::ApprovedPhoneStore& store, helper
             wired_fix_time = 0;
             wired_day_night = day_night.generation();
             wired_idr = runtime_settings.idr_recovery(ipc::RuntimeSettings::Transport::wired);
+            const auto worker_audio = managed_mode ? audio_relay.open() : ipc::SharedFd{};
+            if (managed_mode && worker_audio.get() < 0) return false;
             // The worker logs the screen_description it advertises. A screen
             // that misses the pane floor in this offer is never launched.
             if (!screen || !wired.start(wired_executable, candidate, store_path,
                                         sockets->input.native_handle(), profiles, *screen,
                                         day_night.night(), runtime_settings.wired_worker_arguments(),
-                                        screen_baseline.descriptor())) {
+                                        screen_baseline.descriptor(), worker_audio.get())) {
+                audio_relay.finish();
                 margins.end();
                 video_settings.end_phone();
                 return false;
@@ -598,6 +607,7 @@ int run_managed(const Options& options, trust::ApprovedPhoneStore& store, helper
         },
         [&] {
             if (wired.running()) return true;
+            audio_relay.finish();
             bus.value().service().report_navigation_request(std::nullopt);
             margins.end();
             video_settings.end_phone();
@@ -606,6 +616,7 @@ int run_managed(const Options& options, trust::ApprovedPhoneStore& store, helper
         },
         [&] {
             wired.stop();
+            audio_relay.finish();
             bus.value().service().report_navigation_request(std::nullopt);
             margins.end();
             video_settings.end_phone();
@@ -731,7 +742,7 @@ int run_managed(const Options& options, trust::ApprovedPhoneStore& store, helper
         const auto remaining = std::chrono::ceil<std::chrono::milliseconds>(
             deadline - Runtime::Clock::now()).count();
         // An old endpoint can still be retiring between phone sessions.
-        managed_audio.poll();
+        audio_control.poll(Runtime::Clock::now());
         const std::int64_t slice_cap =
             (sockets && video_broker.has_pending_handshake(sockets->video)) ? 5
             : audio_control.has_endpoint()                                 ? 20 : 50;
@@ -757,12 +768,14 @@ int run_managed(const Options& options, trust::ApprovedPhoneStore& store, helper
         if (const auto exit = supervisor.step(wait)) {
             supervisor.stop_approval();
             wired.stop();
+            audio_relay.finish();
             settle_approval(bus.value());
             return *exit;
         }
     }
     supervisor.stop_approval();
     wired.stop();
+    audio_relay.finish();
     settle_approval(bus.value());
     bus.value().service().shutdown();
     log_line("{\"event\":\"stopping\"}");

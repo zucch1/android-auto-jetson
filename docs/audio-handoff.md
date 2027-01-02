@@ -1,8 +1,7 @@
 # Audio handoff: Android Auto's separate streams to infotainment's `audiod` (#235, #269)
 
-> **Status: draft. Of §11, PR 1 and PR 2 exist, and the Wi-Fi half of PR 3.** [aa-scripted-phone](scripted-phone.md#managed-sound)
-> and the uninstalled `aa-qa-*` programs offer it in managed mode. Over USB the `aa-qa-*` programs still play the sound
-> themselves. **The transport is settled** (2027-01-01): our registration-bound `AF_UNIX` `SOCK_SEQPACKET` socket passed
+> **Status: draft. PR 1 to PR 3 of §11 exist.** [aa-scripted-phone](scripted-phone.md#managed-sound) and the
+> uninstalled `aa-qa-*` programs offer it in managed mode, over Wi-Fi and USB. **The transport is settled** (2027-01-01): our registration-bound `AF_UNIX` `SOCK_SEQPACKET` socket passed
 > the 2.5 h loopback bench on the Jetson (§9). The contract is **frozen only after one external line capture** passes
 > on it (§12). Until then a receiver offers it only under a draft key (§2).
 
@@ -124,14 +123,33 @@ retired: AA closes the endpoint, the grant is `granted` again (cause `attach_tim
 An EOF or a bad first record ends the attempt the same way at once (`attach_eof`, `attach_protocol`), without waiting
 for the 2 s. `ResourceChanged(granted)` carries the same word as its reason.
 `OpenAudio` may be called again for the same grant and session. Each attempt has its own operation number, so a late
-answer from the worker can't touch the next one.
+answer can't touch the next one.
 
 **ATTACH too late.** One that AA reads after a revoke, a session end or a raised barrier changes nothing. The grant
 core already refuses it: `confirm_acquired` needs the live operation, which each of these ends.
 
-The fd is connected, non-blocking and close-on-exec. AA makes the pair in the supervisor. On Wi-Fi the supervisor
-keeps AA's end. For USB it passes that end to the worker over the existing handoff channel and closes its own copy, so
-a dead worker is an EOF for `audiod` too.
+The fd is connected, non-blocking and close-on-exec. AA makes the pair in the supervisor and **keeps its own end there,
+on Wi-Fi and on USB**. No other AA process ever holds it, so a dead supervisor is an EOF for `audiod` at once.
+
+**On USB a worker process talks to the phone**, and its sound crosses one more hop inside AA: the *relay*, a private
+`SOCK_SEQPACKET` pair that the supervisor makes for each worker (`tools/audio_relay.hpp`). Deliveries, channel stops and
+focus requests go up. Credits and focus answers come down. Queue, counts, clock and schedule stay in the supervisor.
+`audiod` and the controller see none of this. Its rules:
+
+- **The supervisor wakes on the relay and on the endpoint**, not on its next tick. USB has one credit, so the phone's
+  rate depends on the way there and back.
+- **Neither side blocks on it.** What the socket doesn't take waits in the sender in order. The worker keeps the
+  credit meanwhile and goes on serving the link, video and control.
+- **Bound up:** 64 waiting messages in the worker. A phone that keeps to its one credit per role can't get near it. Beyond
+  it the phone ignored its window, and the session ends with a protocol error (§5).
+- **Bound down:** 256 waiting messages in the supervisor. At most 197 can come due at once: in each role the 64
+  deliveries that may wait outside the budget (§5) and the one that is owed, then a focus answer and a refusal. With
+  more the worker is stuck. The supervisor counts what it had handed over, closes the relay and settles the session, and
+  the worker ends when it reads the EOF.
+- A message of the wrong size closes the relay: only a delivery has sound behind its header.
+- A credit names the link and the channel generation it was taken in. The worker drops one of an older link or channel.
+- The time of a delivery is when the worker had all of it.
+- If either end dies, the other reads EOF. The worker then ends its session, as it does without its supervisor today.
 
 There is no path to connect to, no second registration and no same-UID attach. Holding the fd is the authority.
 
@@ -555,13 +573,14 @@ last 32 settled ones. It answers during and after the grant, for the last 64 gra
 | Screen hidden, `screen` revoked | None. The audio path doesn't read the gate or the attachment |
 | Screen app crash | None. The fd is between AA and `audiod`, and the controller holds the registration |
 | Session end, reconnect | The session's streams are settled. A new session has new streams |
-| USB worker dies | The supervisor settles the counts from the worker's last notes (below) |
+| USB worker dies | The supervisor reads the relay to its end and counts that, then settles the session (below) |
 | Receiver dies | AA's counts are gone, `submitted` included. `audiod`'s received and presented counts are all there is. What lay beyond them is unknown, in size too, and the controller records it so |
 
-**The worker's notes** live in a shared page the supervisor made, like the video `state_fd`. The page is internal to
-AA and not part of this protocol. The worker writes the end of the range it is about to send **before** `send` and the
-result **after** it. If it dies in between, that range is `unreported`, never `aa_cancel`: `audiod` may have played
-it. Only what lies beyond the intent was surely not sent.
+**A dead USB worker** loses only what it had received and not yet handed to the relay. Nobody can count that, so AA
+doesn't claim it: `submitted` begins where the supervisor takes a delivery in. **It is at most one delivery per role,**
+because the phone gets its next credit only after the supervisor has counted the last one. A channel that the phone has
+just set up again has a new credit, and then it can be two. Everything beyond the relay is counted exactly, since the
+supervisor does all sends to `audiod` itself.
 
 *Prototype:* every START uses one of 64 epochs per grant and none is ever freed. Each guidance prompt that the phone
 starts and stops takes one, and at the limit credits stop for good. Settled streams must fold into the role totals.
@@ -597,7 +616,8 @@ Schedules and focus are fenced from step 1 on. Reports read after it change only
 **Two separate proofs, in any order.** Infotainment proves that its output is quiet. AA's proof is all of these:
 
 - admission is closed, and owed credits are returned or their channel is gone;
-- the focus `loss` is sent or the link is gone (after a session end: the link is gone);
+- the focus `loss` is sent or the link is gone (after a session end: the link is gone). On USB "sent" is the worker's
+  word that it wrote the message to the phone, or the worker's death;
 - every frame is settled (§6.1);
 - no AA process holds the endpoint:
 
@@ -605,7 +625,7 @@ Schedules and focus are fenced from step 1 on. Reports read after it change only
 |---|---|---|
 | Never opened | Always | Not needed |
 | Opened, ATTACH not accepted | AA closed its end | Not needed: no sound was sent |
-| Attached | AA read EOF and closed its end, or closed it itself after a fault, or its worker was reaped | Needed |
+| Attached | AA read EOF and closed its end, or closed it itself after a fault | Needed |
 
 Confirming where no confirmation is needed, or twice, succeeds and does nothing. What `ConfirmAudioRetired` refuses:
 
@@ -639,7 +659,7 @@ starts meanwhile, its sound waits in AA's queue while the grant is live, and is 
 | `ReleaseAll` (sleep) | A revoke of `audio` with the barrier up. `released` is required before sleep | Confirm like any revoke. After `ResumeGrants`, grant again |
 | `audiod` dies | State `eof`. Queues until full, then withholds credits. No discard until the revoke | The controller checks that the process and its output streams are gone, revokes, confirms `cancelled`, grants again with the new `audiod` |
 | Controller dies or unregisters | The session ends at once and everything is revoked (RH §8 Q1). END 3, EOF | `audiod` fades out and closes within 1 s without being told. The next registration confirms |
-| USB worker dies | The session ends. EOF without END. Reaping it is AA's proof | As for a session end |
+| USB worker dies | The supervisor takes in what the relay still holds and ends the session: END 3, then shutdown | As for a session end |
 | Receiver dies | EOF without END | Retire the old endpoint before granting `audio` in the new incarnation |
 
 **One exception to the ownership rule.** When registration A ends while its attached endpoint still has to be retired, the
@@ -656,8 +676,9 @@ registration.
 Every resource starts `unproven`. For `screen`, `tools/wireless-receiver/ScreenBaseline.hpp` (#558) proves that no
 older media process lives: each one holds the same bound abstract socket.
 
-**`audio` uses the same lease** (`AudioBaseline.hpp`). The processes that can hold an audio endpoint are exactly those that hold this socket, the
-supervisor and its worker, so a second socket would prove nothing more. `AudioBaseline::poll()` reports clean when all
+**`audio` uses the same lease** (`AudioBaseline.hpp`). Only the supervisor can hold an audio endpoint, and it
+holds this socket. So does its worker, which has no endpoint but may still be reading the phone. A second socket would
+prove nothing more. `AudioBaseline::poll()` reports clean when all
 of this holds:
 
 - this process holds the lease (`ScreenBaseline::descriptor() >= 0`);
@@ -675,9 +696,8 @@ controller's to retire, as with the decoder.
 - **Release** is answered by AA with `loss` at once, and the signal is information. Nothing is left to decide.
 - **Gain** needs `ReplyAudioFocus` with an AAP focus state, 1–7. A new request replaces the open one, and a reply to
   an older one is `Error.StaleState`. Every id must match.
-- **The ids are checked again where the message is written to the phone**, in the worker too. A revoke puts its `loss`
-  into the same ordered channel behind any answer already on its way, and after a `loss` the worker writes no gain of
-  an older grant. So a late gain can't undo a revoke.
+- **The ids are checked again where the message is written to the phone**, on USB in the worker. There every answer has a number
+  that only grows, only the newest is written, and one for an older link is dropped. So a late gain can't undo a revoke.
 - No answer within 2 s: AA answers `loss` and counts `focus.timeouts`. Infotainment's rule today is to allow every
   request, so answer at once.
 - `SetAudioFocus` is for infotainment's own reasons: a call, its own music, or a grant that came after the phone had
@@ -821,24 +841,43 @@ relay, then the [scripted phone](scripted-phone.md#managed-sound) and the granto
 
 ### PR 3. The real transports
 
-In two parts. **Wi-Fi is done:** `tools/managed_audio.hpp` joins the phone session to `AudioControl`, and the managed
-path opens no `AudioRenderWorker`. **USB is next.** Until then the managed wired worker plays through `pulsesink`, and a
-USB session has no audio session: `audio.session` stays 0 and `OpenAudio` fails `StaleState`.
+Done, in two parts. `tools/managed_audio.hpp` joins a phone session to `AudioControl`, and the managed path opens no
+`AudioRenderWorker`. On USB the same class runs in the worker, with the relay of §2.3 (`tools/audio_relay.hpp`) between
+it and the supervisor's `AudioControl`. The worker gets its end as the first packet on the handoff channel, so its
+arguments are unchanged. Standalone has no relay.
 
 - Sound without a grant is acknowledged and counted.
-- Until PR 4, Wi-Fi video is held for the receiver's own fixed time: 120 ms, or the saved `wireless.video_delay_ms`.
-  The grant's `idle_hold_ms` is checked but not used yet, and `wireless.video_pacing` does nothing.
-- **Code, USB:** the fd and the shared count page over the handoff channel, and no `AudioRenderWorker` in the managed
-  worker.
-- **Tests:** the real supervisor and worker with a scripted link; worker killed at each step, and between `send` and
-  the note of its result; `audiod` stalled 0.3, 1.2 and 6 s, and the control bus still answering within its bounds; a
-  check that no `aa-*` client appears in PipeWire in managed mode; the whole standalone audio suite and the wired
-  worker's argument list unchanged.
+- Until PR 4, video is held for the receiver's own fixed time: 120 ms on Wi-Fi and 60 ms on USB, or the saved
+  `wireless.video_delay_ms` and `wired.video_delay_ms`. The grant's `idle_hold_ms` is checked but not used yet, and the
+  `video_pacing` settings do nothing.
+- **Tests:** the real supervisor and worker with a scripted link (`tests/managed_qa/wired_audio.py`); the worker killed
+  with sound on its way; `audiod` stalled 0.3, 1.2 and 6 s, and the control bus still answering within its bounds; a
+  stopped supervisor; a check that no `aa-*` client appears in PipeWire in managed mode; the worker has no descriptor of
+  `audiod`'s socket; the whole standalone audio suite and the wired worker's argument list unchanged.
+- **Measured** on an x86 laptop, never on the Jetson, with sound in all roles and location updates (2027-01-02):
+
+  | | Median | p99 | Worst |
+  |---|---|---|---|
+  | Worker has a delivery, to its credit back in the worker | | 5.5 ms | 5.6 ms |
+  | `PushLocation` withdrawn, until the worker confirms | 0.8 ms | 1.1 ms | 1.1 ms |
+
+  The first is the worker's 5 ms wait on USB, during which it can't see the relay.
+- **Known limit: the supervisor still waits inside some calls**, and the sound waits with it. It doesn't serve
+  `AudioControl` or the relay meanwhile. Nothing is lost: the phone's credits and `audiod`'s depth cover it or the sound
+  stops for that long.
+
+  | Wait | At most |
+  |---|---|
+  | Location withdrawn, and the worker can't confirm because the phone doesn't read | 1 s, then the worker is stopped |
+  | Stopping a wired worker or probe | 800 ms, and the session is over anyway |
+  | Saving a setting or an approved phone on a slow disk | 250 ms |
+
 - **Infotainment can start:** the same `audiod` with a real phone on the bench through `aa-qa-receiver`.
 
 ### PR 4. Video on the speaker timeline, and the judges
 
-- **Code:** the shared clock and schedule feed `VideoOutlet`'s hold in managed mode. `VideoContentClock` stays for
+- **Code:** the shared clock and schedule feed `VideoOutlet`'s hold in managed mode. On USB the hold is in the worker and
+  the schedule in the supervisor, so the relay must carry it down. `VideoContentClock` stays for
   standalone and for the stamps on `video.sock`. The loopback bench drives this library instead of the prototype,
   which is removed. `managed_qa.py` gets the audio rows below.
 - **Tests:** each rule of §4.4, above all video with no sound at all; a restart from a 600 ms to a 120 ms hold;

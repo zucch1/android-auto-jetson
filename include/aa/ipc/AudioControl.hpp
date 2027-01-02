@@ -67,15 +67,19 @@ public:
     static constexpr std::size_t kMaxWaiting = 64;
     static constexpr int kRecordsPerTurn = 64;
 
-    explicit AudioControl(AudioPhone phone) : phone_(std::move(phone)) {}
+    explicit AudioControl(AudioPhone phone = {}) : phone_(std::move(phone)) {}
 
     // --- Transport side. Every call names the session it belongs to. ---
     // `window` is the credits per role: 1 on USB, 4 on Wi-Fi.
     std::uint64_t begin_session(std::uint32_t window, Time now);
+    // The same, and from here credits and focus go to `phone`.
+    std::uint64_t begin_session(std::uint32_t window, Time now, AudioPhone phone);
     void end_session(std::uint64_t session, Time now); // the link is gone
-    // False is a protocol error of the phone, and ends its session.
+    // False is a protocol error of the phone, and ends its session. `arrived`
+    // is when the transport took it from the phone, if that was earlier.
     [[nodiscard]] bool deliver(std::uint64_t session, audio::Byte role, std::uint64_t token,
-                               std::uint64_t phone_us, audio::Bytes pcm, Time now);
+                               std::uint64_t phone_us, audio::Bytes pcm, Time now,
+                               Time arrived = Time::max());
     void stop(std::uint64_t session, audio::Byte role, Time now);
     void phone_focus(std::uint64_t session, std::uint32_t type, Time now);
     // Reads reports, sends, checks deadlines. Call when descriptor() is

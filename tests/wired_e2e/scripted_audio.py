@@ -22,7 +22,7 @@ import dbus
 from dbus.mainloop.glib import DBusGMainLoop
 
 NAME = 'org.custom.ScriptedConsumer'
-PHONE, FIXTURE, GRANTOR, CONSUMER = sys.argv[1:5]
+PHONE, FIXTURE, GRANTOR, CONSUMER = (sys.argv + 4 * [None])[1:5]
 RECEIVER = 'org.custom.AndroidAutoReceiver1'
 HEADER = struct.Struct('<BBBBIHHI7QII')
 ATTACH = struct.Struct('<BBHI5Q')
@@ -52,6 +52,7 @@ class Audiod:
         self.sent = self.read = 0
         self.streams, self.samples = {}, {role: array.array('h') for role in ROLES}
         self.error, self.ending = None, None
+        self.stalled = False  # reads nothing and says nothing
         self.write(ATTACH, 3, 16, 0, payload, 1, *ids, 0)
         self.thread = threading.Thread(target=self.run, daemon=True)
         self.thread.start()
@@ -68,6 +69,9 @@ class Audiod:
     def run(self):
         try:
             while self.ending != 'killed':
+                if self.stalled:
+                    time.sleep(.01)
+                    continue
                 if select.select([self.socket], [], [], .02)[0] and not self.take():
                     break
                 self.report(time.monotonic_ns())
@@ -180,10 +184,10 @@ class Phone:
 
 
 class Controller:
-    def __init__(self):
+    def __init__(self, name=NAME):
         loop = DBusGMainLoop()
         self.bus = dbus.SessionBus(private=True, mainloop=loop)
-        self.bus.request_name(NAME)
+        self.bus.request_name(name)
         receiver = self.bus.get_object('org.custom.AndroidAutoReceiver', '/org/custom/AndroidAutoReceiver',
                                        introspect=False)
         self.api = dbus.Interface(receiver, RECEIVER)
@@ -191,7 +195,7 @@ class Controller:
         for member in ('AudioStateChanged', 'AudioFocusRequested'):
             self.bus.add_signal_receiver(lambda *values, member=member: self.signals.append((member, *values)),
                                          signal_name=member, dbus_interface=RECEIVER)
-        self.registration = self.api.RegisterConsumer(NAME)
+        self.registration = self.api.RegisterConsumer(name)
         caps = self.api.GetExtendedCapabilities()
         assert caps['audio.handoff.draft'] == '1' and caps['audio.handoff.video'] == 'idle'
         self.incarnation = u64(int(caps['resources.incarnation']))
@@ -524,5 +528,6 @@ def test_grantor():
         assert '"event":"drained"' in grantor.stderr.read().replace(' ', '')
 
 
-{'reset': receiver_dies, 'life': whole_life, 'frames': every_frame, 'screen': screen_across_sessions,
- 'grantor': test_grantor}[sys.argv[5]]()
+if __name__ == '__main__':
+    {'reset': receiver_dies, 'life': whole_life, 'frames': every_frame, 'screen': screen_across_sessions,
+     'grantor': test_grantor}[sys.argv[5]]()

@@ -15,6 +15,7 @@
 #include <cerrno>
 #include <chrono>
 #include <csignal>
+#include <cstdlib>
 #include <filesystem>
 #include <fcntl.h>
 #include <fstream>
@@ -36,7 +37,13 @@ struct WiredCandidate final {
     std::string port;
 };
 
+#ifdef AA_MANAGED_QA
+// A test shows the bench supervisor a device list of its own.
+inline const std::filesystem::path kUsbDevices{
+    std::getenv("AA_QA_USB_DEVICES") ? std::getenv("AA_QA_USB_DEVICES") : "/sys/bus/usb/devices"};
+#else
 inline const std::filesystem::path kUsbDevices{"/sys/bus/usb/devices"};
+#endif
 
 inline std::string usb_attribute(const std::filesystem::path& device, const char* name) {
     std::ifstream file{device / name};
@@ -240,12 +247,19 @@ public:
                              const config::Screen& screen = {},
                              bool night = false,
                              const std::vector<std::string>& runtime_arguments = {},
-                             int screen_lease = -1) {
+                             int screen_lease = -1,
+                             int audio_relay = -1) { // managed: the worker's end
         const bool managed_screen_gate = screen_lease >= 0;
         if (alive()) return false;
         close_handoff();
         int handoff[2]{-1, -1};
         if (::socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, handoff) != 0) {
+            return false;
+        }
+        // Waits in the channel, so that it is the first thing the worker reads.
+        if (audio_relay >= 0 && !tools::send_video_handoff_audio(handoff[0], audio_relay)) {
+            ::close(handoff[0]);
+            ::close(handoff[1]);
             return false;
         }
         std::vector<std::string> arguments{

@@ -527,6 +527,7 @@ struct RuntimeFixture final {
     std::optional<ipc::DayNightSettings> day_night;
     // The supervisor's runtime settings (#221) when a test sets them before start().
     std::optional<ipc::RuntimeSettings> runtime_settings;
+    ipc::AudioControl audio_control;
     std::optional<aa::tools::ManagedAudio> handoff;
     std::unique_ptr<wr::Media> media;
     std::unique_ptr<app::WirelessReceiver> receiver;
@@ -643,7 +644,7 @@ struct RuntimeFixture final {
         diagnostics = std::make_unique<aa::diagnostics::Diagnostics>(*diag_out);
         phones = std::make_unique<aa::trust::PairingPolicy>(store, trust_clock);
         if (use_managed_audio) {
-            handoff.emplace(audio::kWirelessCreditWindow, [](const std::string& line) { wr::log_line(line); });
+            handoff.emplace(audio_control, audio::kWirelessCreditWindow, [](const std::string& line) { wr::log_line(line); });
             media = std::make_unique<wr::Media>(*handoff, aa::tools::kWirelessVideoCreditWindow, diagnostic_timing);
         } else {
             media = std::make_unique<wr::Media>(*audio_worker, aa::tools::kWirelessVideoCreditWindow,
@@ -678,7 +679,7 @@ struct RuntimeFixture final {
                                    {}, nullptr, false,
                                    day_night ? &*day_night : nullptr,
                                    managed_wifi ? &*managed_wifi : nullptr,
-                                   handoff ? &handoff->control() : nullptr});
+                                   handoff ? &audio_control : nullptr});
         ASSERT_TRUE(bus_res);
         bus = std::move(bus_res).value();
         if (screen_token_source) {
@@ -1466,7 +1467,7 @@ TEST(WirelessManagedAudio, AnUnattachedGrantIsRevokedOnlyOnceThePhoneWasTold) {
         if (revoke != 1) return;
         auto& service = s.f.bus->service();
         auto& grants = *service.resource_grants();
-        auto& control = s.f.handoff->control();
+        auto& control = s.f.audio_control;
         EXPECT_TRUE(control.set_focus(ManagedSound::kCore, s.grant, s.session, 1));
         control.poll(Clock::now());
         EXPECT_TRUE(grants.revoke_resource(service.registered_consumer(), ManagedSound::kCore, "audio", s.grant, 5000,

@@ -12001,6 +12001,7 @@ static void verify_managed_wired_video(const char* test_name, ManagedWiredCase s
 
         // Move parent-side handoff[0] and temporary duplicates above fd 4 before
         // installing child fd 3 (handoff) and fd 4 (input listener).
+        aa::ipc::SharedFd audio_relay;
         const auto install_worker_fds = [&] {
             const int parent = ::fcntl(handoff[0], F_DUPFD_CLOEXEC, 10);
             const int child = ::fcntl(handoff[1], F_DUPFD_CLOEXEC, 10);
@@ -12011,6 +12012,14 @@ static void verify_managed_wired_video(const char* test_name, ManagedWiredCase s
             if (::dup2(child, 3) != 3 || ::dup2(input, 4) != 4) { ::_exit(16); }
             ::close(child);
             ::close(input);
+            if (managed_stop) {
+                // The supervisor's end of the sound relay; the worker's goes first.
+                int pair[2];
+                if (::socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, pair) != 0) ::_exit(70);
+                audio_relay = aa::ipc::SharedFd{pair[0]};
+                const aa::ipc::SharedFd theirs{pair[1]};
+                if (!aa::tools::send_video_handoff_audio(parent, theirs.get())) ::_exit(71);
+            }
             return parent;
         };
         int handoff_parent = install_worker_fds();
