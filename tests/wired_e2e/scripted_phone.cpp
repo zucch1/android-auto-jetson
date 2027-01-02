@@ -4,6 +4,7 @@
 #include "../../tools/aa-test-receiver/annexb_units.hpp"
 #include "../../tools/wireless-receiver/ManagedVideo.hpp"
 #include "../session/Fakes.hpp"
+#include "ScriptedAudio.hpp"
 #include "harness.hpp"
 #include <aa/app/AvAudioRegistration.hpp>
 #include <aa/ipc/ControlBusService.hpp>
@@ -14,9 +15,11 @@
 #include <fstream>
 #include <iostream>
 #include <numbers>
+#include <poll.h>
 #include <source_location>
 #include <stdexcept>
 #include <thread>
+#include <unistd.h>
 
 namespace {
 using namespace std::chrono_literals;
@@ -102,8 +105,9 @@ struct Projection {
     wiredtest::ScriptedTransport transport;
     aa::wired_receiver::VideoOutlet outlet{[](const std::string &) {}};
     std::optional<aa::audio::AudioRenderWorker> audio;
+    std::optional<scripted::Audio> managed_audio;
 
-    aa::app::WiredSession session{{trust, clock, diagnostics}};
+    aa::app::WiredSession session;
     wiredtest::FakeHandshakeCipher *cipher{};
     aa::tools::ScreenGate gate;
     std::optional<ipc::InputEndpoint> endpoint;
@@ -126,10 +130,33 @@ struct Projection {
         }
     }
 
-    explicit Projection(bool managed) : gate(managed) {
-        // Like the wired worker, open the sink before display admission.
-        // Only negotiated phone channels can supply PCM.
-        if (!managed) {
+    scripted::Audio::Receive sink() {
+        return [this](std::uint8_t channel, std::vector<std::byte> payload) {
+            receive(channel, std::move(payload));
+        };
+    }
+
+    // Managed mode has no sound output of its own: `control` takes it.
+    static aa::app::WiredSessionConfig session_config(ipc::AudioControl *control,
+                                                      std::optional<scripted::Audio> &audio) {
+        aa::app::WiredSessionConfig config;
+        if (control)
+            config.on_audio_focus = [control, &audio](p::AudioFocusRequestType type)
+                -> aa::core::Result<void> {
+                audio->phone_focus(static_cast<std::uint32_t>(type));
+                return {};
+            };
+        return config;
+    }
+
+    explicit Projection(ipc::AudioControl *control)
+        : session{{trust, clock, diagnostics}, session_config(control, managed_audio)},
+          gate(control != nullptr) {
+        if (control) {
+            managed_audio.emplace(*control);
+        } else {
+            // Like the wired worker, open the sink before display admission.
+            // Only negotiated phone channels can supply PCM.
             audio.emplace(aa::audio::pcm_router_config());
             check(audio->ready());
         }
@@ -144,9 +171,11 @@ struct Projection {
         const auto screen = margins.begin(margins.supported(), false);
         check(screen);
         video.screen = *screen;
-        if (managed)
+        if (managed) {
             services.erase(services.begin() + 1);
-        else {
+            for (auto &service : scripted::Audio::services())
+                services.push_back(std::move(service));
+        } else {
             services.push_back({p::ServiceKey{102}, p::ChannelRole::guidance_audio,
                                 p::AudioConfiguration{{{16000, 16, 1}}}});
             services.push_back({p::ServiceKey{103}, p::ChannelRole::system_audio,
@@ -156,6 +185,8 @@ struct Projection {
         check(session.register_av_sink(p::ChannelRole::video, outlet));
         if (audio)
             check(aa::app::register_deferred_audio_sinks(session, *audio));
+        if (managed_audio)
+            check(managed_audio->register_sinks(session));
         session.attach_transport(&transport);
         auto owned = std::make_unique<wiredtest::FakeHandshakeCipher>();
         cipher = owned.get();
@@ -168,8 +199,8 @@ struct Projection {
         check(session.authenticated());
         transport.push_inbound(wiredtest::discovery_request_frame());
         check(session.poll_transport());
-        for (int id : {99, 100, 101}) {
-            if (managed && id == 100)
+        for (int id : {99, 100, 101, 102, 103}) {
+            if (!managed && id > 101)
                 continue;
             transport.push_inbound(wiredtest::open_request_frame(id));
             check(session.poll_transport());
@@ -188,8 +219,10 @@ struct Projection {
                                      return session.request_video_idr();
                                  },
                                  [] { return Clock::now(); }});
-        if (managed)
+        if (managed) {
             managed_input.emplace(server);
+            managed_audio->begin(sink());
+        }
         start = Clock::now();
         negotiated = true;
     }
@@ -272,6 +305,8 @@ struct Projection {
         input(server);
         if (audio)
             check(aa::app::service_audio_completions(session, *audio));
+        if (managed_audio)
+            check(managed_audio->step(sink()));
         const auto elapsed = Clock::now() - start;
         if (audio && elapsed >= next_audio && !audio->outstanding()) {
             receive(100, pcm);
@@ -292,6 +327,25 @@ struct Projection {
         transport.clear_sent();
     }
 };
+
+// Complete lines that are there now. Nothing is read once stdin has ended.
+std::vector<std::string> commands() {
+    static std::string buffer;
+    static bool open = true;
+    std::vector<std::string> lines;
+    for (pollfd in{STDIN_FILENO, POLLIN, 0}; open && ::poll(&in, 1, 0) > 0;) {
+        char chunk[256];
+        const auto size = ::read(STDIN_FILENO, chunk, sizeof chunk);
+        if (size < 0 && errno == EINTR)
+            continue;
+        open = size > 0 && buffer.size() < 4096;
+        if (open)
+            buffer.append(chunk, static_cast<std::size_t>(size));
+    }
+    for (std::size_t end; (end = buffer.find('\n')) != std::string::npos; buffer.erase(0, end + 1))
+        lines.push_back(buffer.substr(0, end));
+    return lines;
+}
 } // namespace
 
 int main(int argc, char **argv) try {
@@ -315,16 +369,20 @@ int main(int argc, char **argv) try {
     ipc::ControlBusService::Config config{uid, true};
     if (managed)
         config.resource_mode = {ipc::ResourceMode::managed, argv[4]};
+    // Both are called only while a phone session is up.
+    scripted::Audio *sound{};
+    ipc::AudioControl audio{{[&](ipc::audio::Byte, std::uint64_t token) { sound->credit(token); },
+                             [&](std::uint32_t state, bool unsolicited) {
+                                 return sound->focus(state, unsolicited);
+                             }}};
     std::optional<Projection> projection;
-    auto bus =
-        ipc::ControlBusService::start(config, {directory,
-                                               directory,
-                                               nullptr,
-                                               [&] { return projection && projection->negotiated; },
-                                               &policy,
-                                               {},
-                                               &margins,
-                                               true});
+    ipc::ControlBusService::Deps deps{directory, directory};
+    deps.session_active = [&] { return projection && projection->negotiated; };
+    deps.projection_policy = &policy;
+    deps.content_margins = &margins;
+    deps.wired_margins_next_session = true;
+    deps.audio = managed ? &audio : nullptr;
+    auto bus = ipc::ControlBusService::start(config, deps);
     check(bus);
     auto &control = bus.value().service();
     if (auto *grants = control.resource_grants()) {
@@ -345,14 +403,17 @@ int main(int argc, char **argv) try {
         const bool active = control.state().projection == ipc::ProjectionState::projecting;
         if (projection && (!active || selected != control.selected_session())) {
             projection.reset();
+            sound = nullptr;
             check(broker.release_connection(&video.value()));
             margins.end();
             policy.active_transport.reset();
         }
         if (active && !projection) {
             selected = control.selected_session();
-            projection.emplace(managed);
+            projection.emplace(managed ? &audio : nullptr);
+            sound = managed ? &*projection->managed_audio : nullptr;
         }
+        audio.poll(Clock::now());
         broker.poll(video.value());
         // Match --require-video-consumer. Admission latches for this worker:
         // losing the display after negotiation must not interrupt music.
@@ -360,6 +421,24 @@ int main(int argc, char **argv) try {
             (managed || broker.has_connection() || control.screen_generation() != 0)) {
             projection->negotiate(margins, input.value());
             policy.active_transport = ipc::ProjectionTransport::wired;
+        }
+        if (managed) {
+            for (const auto &line : commands()) {
+                const bool up = projection && projection->negotiated;
+                if (up && line == "reconnect") {
+                    // The link drops. The next turn brings the same phone back.
+                    projection.reset();
+                    sound = nullptr;
+                    check(broker.release_connection(&video.value()));
+                    margins.end();
+                    policy.active_transport.reset();
+                    std::cout << R"({"event":"ok"})" << std::endl;
+                } else if (up) {
+                    projection->managed_audio->command(line, projection->sink());
+                } else {
+                    std::cout << R"({"event":"error","reason":"no_session"})" << std::endl;
+                }
+            }
         }
         aa::wireless_receiver::sync_managed_video_broker(broker, control, active);
         if (projection && projection->negotiated)

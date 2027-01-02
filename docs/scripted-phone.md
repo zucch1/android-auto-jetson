@@ -43,7 +43,50 @@ Read newline-delimited JSON on stdout continuously. Wait for `{"event":"ready"}`
 * **Managed.** Append the controller's well-known bus name as the fourth argument. Register, read the incarnation and barrier from `GetResources`, then call `ResumeGrants`. Use the approved wired entry from `ListAttachedPhones` with `StartSession`. Grant `screen` and attach video. Once the gate opens, bind the first input record to `screen.open_token`. Reconnect input with the new token after every reopen. Never log tokens.
 * **Managed UI loss.** Close the UI sockets while keeping the controller registered. The replacement picture waits for `ConfirmScreenRetired` with the old grant and attachment. Confirm only once decoder and GPU work have ended. To end the session and release grants, call `ReleaseAll`, confirm any outstanding retirement and check `barrier.outcome`.
 
-The host fixture uses an in-memory wired transport and test handshake with one preapproved synthetic peer. It exercises the production control service, session and media paths without device discovery, pairing or hardware. Managed mode exercises screen handoff only. It produces no audio pending separate managed streams in [#235](https://github.com/zucch1/android-auto-jetson/issues/235).
+The host fixture uses an in-memory wired transport and test handshake with one preapproved synthetic peer. It exercises the production control service, session and media paths without device discovery, pairing or hardware. Managed mode exercises the screen handoff and the draft audio handoff. It never opens a sound output.
+
+## Managed sound
+
+Managed mode is the end-to-end seam for `audiod` and `infotainmentd` (#235). [audio-handoff.md](audio-handoff.md) has the
+whole protocol, and only this program offers it so far: `audio.handoff.draft=1`, `audio.handoff.video=idle`. So `audio`
+grants need the two terms of its §2.2. [scripted_audio.py](../tests/wired_e2e/scripted_audio.py) is a complete small
+controller and `audiod` in Python, and [aa-audio-consumer](../tools/audio-consumer/README.md) is a silent `audiod`.
+
+The phone speaks as soon as its session starts, with one credit per role, as on USB:
+
+| Role | Sound | When |
+|---|---|---|
+| Media | 500 Hz, 48 kHz stereo, 2048 frames per delivery | Always, except after an audio focus `loss` (states 3, 5 and 7). A gain starts it again as a new stream |
+| Guidance | 1000 Hz, 16 kHz mono, 1024 frames | A prompt of 1.92 s every 5 s |
+| System | 2000 Hz, 16 kHz mono, 1024 frames | A sound of 256 ms every 3 s |
+
+A revoke sends the phone a `loss`. So after a new grant the music waits for your `SetAudioFocus` with 1. That pause is this
+script's choice. It is no evidence of what a real phone does. Like the A26 it buffers 341 ms while it can't send, and what
+doesn't fit is lost in the phone: the stamps jump and the receiver reports it as `suspected`.
+
+Write one command per line on stdin. Each is answered on stdout by `{"event":"ok"}`, or `{"event":"error","reason":…}`
+with `bad_command` or `no_session`.
+
+| Command | Effect |
+|---|---|
+| `focus gain`, `transient`, `duck` or `release` | The phone asks for the focus. Each answer or change it gets appears as `{"event":"audio_focus","state":1,"unsolicited":false}` |
+| `stall MS` | The phone sends no sound for that long, then what its buffer kept |
+| `jump MS` | Its clock steps, back with a negative number. Sound goes on |
+| `prompt guidance` or `prompt system` | One starts now, unless it is already speaking |
+| `reconnect` | The link drops and the same phone comes back: a new audio session under the same grants |
+| `counts` | `{"event":"counts","media":{"sent":…,"lost":…,"outstanding":…},…}`: frames the phone sent and lost, and deliveries it has no credit for yet |
+
+Per role, `sent` equals `submitted` of all grants plus `audio.ungranted.<role>`, read while the phone is stalled.
+Use `StopProjection` or `StartSession` with phone 0 to end a session from the controller's side. The same checks run with
+
+```sh
+cmake --build --preset host-dev --target aa-scripted-phone aa-test-grantor aa-audio-consumer
+ctest --preset host-dev -R '^scripted_audio'
+```
+
+By hand, `aa-test-grantor --consumer-name NAME` does the controller's part: `grant audio 0 0 capacity_ms=4000
+idle_hold_ms=60`, `start wired 7`, `resources` for the session, then `audio-open GRANT SESSION build/host-dev/aa-audio-consumer`,
+`audio-focus GRANT SESSION 1`, `revoke audio GRANT 5000 other_app` and `audio-confirm GRANT SESSION drained`.
 
 ## Differences from the packaged supervisor
 
