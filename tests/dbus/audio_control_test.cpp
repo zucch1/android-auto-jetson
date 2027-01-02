@@ -875,7 +875,8 @@ TEST(AudioBus, ConfirmRightAfterTheClose) {
             other.close();
             EXPECT_TRUE(rig.audio.confirm_retired(rig.bus->service().registered_consumer(), kIncarnation, next, session, "cancelled", rig.now()));
         }
-        EXPECT_EQ(rig.state(), bad ? "active" : "granted");
+        // The bus daemon may hold its copy of a new descriptor a moment longer, and AA sees the end only then.
+        EXPECT_TRUE(rig.until([&] { return rig.state() == (bad ? "active" : "granted"); }));
         EXPECT_TRUE(rig.revoke(next));
         EXPECT_TRUE(rig.until([&] { return rig.state() == "idle"; }));
     }
