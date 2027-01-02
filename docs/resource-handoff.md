@@ -625,7 +625,7 @@ receiver methods takes the next receiver minor when it lands. Rows marked "helpe
 | 5 | Screen gate on both transports; start without a video consumer; two consumers | receiver | Hide and show, and kill the UI 10 times: same AAP session, no transport or audio reset, no decode or input while hidden, fresh frames on return. A disconnected but live UI, and a crash with GPU work pending: the new attachment waits for the confirmation |
 | 6 | `wifi` grant, `release_ap`, proof, `GetBaselineV1` | receiver, helper | Revoke at 1, 5 and 30 min: time to proof; uplink return; re-grant bootstrap |
 | 7 | Bluetooth managed: no agent or quiet, named observation, adoption, `LookupPhone` | receiver, helper | An infotainment-paired A26 adopted; a second bonded device present; `bluetooth` revoke during a session (profile stays registered and refuses the phone, #535) |
-| 8 | Loopback bench to choose the transport, then the external line capture on it, then the audio document, then the audio implementation | receiver, audio ABI | The bench criteria of §4.3 |
+| 8 | Loopback bench to choose the transport, then the [audio document](audio-handoff.md) (draft), then the audio implementation, then the external line capture before the contract is frozen | receiver, audio ABI | The bench criteria of §4.3 |
 | 9 | `ReleaseAll`, `ResumeGrants`, sleep | receiver | Suspend and resume with a live session; consecutive sleep and abort cycles; a delayed old `ResumeGrants`; a receiver restart under the barrier |
 | 10 | Allow managed in production | — | Full managed run with infotainment |
 
