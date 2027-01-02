@@ -20,7 +20,7 @@
 
 namespace bench {
 namespace {
-constexpr Id validity = 80 * ms, refresh = 30 * ms, margin = 10 * ms;
+constexpr Id validity = 80 * ms, refresh = 30 * ms, margin = 10 * ms, lead = 20 * ms;
 
 // Content positions and output positions count 48 kHz frames.
 struct Chunk {
@@ -112,8 +112,10 @@ class Consumer {
             if (&r == &route()) {
                 if (!slip) played_.clear();  // nobody knows when those leave now
                 moved_ = true;
-                shift_ += count;
-                begin_ = std::max(begin_, r.position) + count;
+                // AA must know the new times before the first sound (docs/audio-handoff.md section 10).
+                const Id wait = count + lead * rate / 1'000'000'000;
+                shift_ += wait;
+                begin_ = std::max(begin_, r.position) + wait;
             }
         } else if (&r == &route() && mapped_) {
             const Id before = std::max(begin_, r.position), first = before - shift_;
