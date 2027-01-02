@@ -48,10 +48,12 @@ public:
         start_ = std::chrono::steady_clock::now();
     }
     // False for a credit that the phone didn't spend, or has back already.
-    [[nodiscard]] bool credit(std::size_t role, std::int32_t stream) {
+    // `heard`: the receiver has read all that the phone sent before then.
+    [[nodiscard]] bool credit(std::size_t role, std::int32_t stream, Time heard = Time::min()) {
         auto& voice = voices_.at(role);
-        // A restarted channel is not paid for the one before it.
-        if (stream != voice.stream) return stream < voice.stream;
+        // A restarted channel is not paid for the one before it. Such a credit
+        // may only have crossed the restart on its way.
+        if (stream != voice.stream) return stream < voice.stream && heard <= start_ + voice.from;
         if (!voice.outstanding) return false;
         --voice.outstanding;
         return true;

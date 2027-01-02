@@ -168,13 +168,14 @@ private:
         if (channel >= 100 && channel <= 102 && message[0] == std::byte{0x80} && message[1] == std::byte{0x04}) {
             for (std::int32_t stream = 1; stream < 10'000; ++stream) {
                 if (message != p::encode_av_sink_ack(stream).value()) continue;
-                if (!voices_.credit(channel - 100U, stream)) say(R"({"event":"credit_twice"})");
+                if (!voices_.credit(channel - 100U, stream, heard_)) say(R"({"event":"wrong_credit"})");
                 break;
             }
         } else if (channel == 0 && message[1] == std::byte{19} && message.size() > 3) {
             voices_.focus(static_cast<std::uint32_t>(message[3]), message.size() > 5 && message[5] == std::byte{1});
         } else if (const auto pong = p::decode_ping_response(message); channel == 0 && pong) {
             ++answered_;
+            heard_ = Clock::time_point{Clock::duration{pong.value().timestamp}};
             worst_ = std::max(worst_, std::chrono::duration_cast<std::chrono::milliseconds>(
                                           Clock::now().time_since_epoch() -
                                           Clock::duration{pong.value().timestamp}));
@@ -195,6 +196,7 @@ private:
     std::string buffer_;
     wiredtest::FakeHandshakeCipher cipher_{1};
     std::uint64_t answered_{};
+    Clock::time_point heard_{}; // when the newest answered ping was sent
     std::chrono::milliseconds worst_{};
     scripted::Voices voices_{{100, 101, 102}, [this](const std::string& json) { say(json); }};
 };

@@ -68,7 +68,7 @@ class Phone:
 
 class Bench:
     def __init__(self, folder):
-        self.folder = folder
+        self.folder, self.phones = folder, []
         usb = folder / 'usb/1-1'
         usb.mkdir(parents=True)
         for name, value in (('serial', 'TEST0001'), ('idVendor', '18d1'), ('idProduct', '4ee1'),
@@ -116,7 +116,8 @@ class Bench:
         return found
 
     def phone(self):
-        return Phone(self.listener)
+        self.phones.append(Phone(self.listener))
+        return self.phones[-1]
 
     def begin(self):
         grant = self.controller.grant()
@@ -154,9 +155,10 @@ def bench():
         running = Bench(Path(folder))
         try:
             yield running
-            # Nothing that plays was ever opened, and no credit came back twice.
-            for event in ('audio_sink_selected', 'audio_sink_failure', 'credit_twice'):
+            # Nothing that plays was ever opened. No credit came back twice, or for an older stream.
+            for event in ('audio_sink_selected', 'audio_sink_failure'):
                 assert not running.records(event), event
+            assert not [e for phone in running.phones for e in phone.events if e['event'] == 'wrong_credit']
         except BaseException:
             print(running.text()[-6000:], file=sys.stderr)
             raise
@@ -325,6 +327,15 @@ def audiod_stalls():
         audiod.kill()
         controller.signal('AudioStateChanged', lambda s: s[4:] == ('eof', 'eof'))
         run.alive()
+        # The music restarts while AA holds its credit back. The new stream is not paid for the old one.
+        withheld = int(controller.totals(grant)['media.withheld_ms'])
+        wait(lambda: int(controller.totals(grant)['media.withheld_ms']) > withheld + 200, 'withheld credit')
+        for state in (3, 1):
+            controller.api.SetAudioFocus(run.incarnation, grant, u64(session), u32(state))
+            phone.event('audio_focus')
+            time.sleep(.1)
+        pings = phone.ask('pings')['answered']
+        wait(lambda: phone.ask('pings')['answered'] > pings + 2, 'answers')
         run.revoke(grant)
         phone.event('audio_focus')
         controller.confirm(grant, session)
